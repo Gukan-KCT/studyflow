@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { AlignLeft, FileStack, RefreshCw, Loader2, Sparkles } from 'lucide-react';
 import { api, ApiError } from '../api.js';
-import { Button, Card, ErrorState, Badge } from './ui.jsx';
+import { Button, Card, ErrorState, Badge, ProgressBar } from './ui.jsx';
 import MarkdownLite from './MarkdownLite.jsx';
 
 const KINDS = [
