@@ -33,6 +33,30 @@ function sdkError(status, message) {
   return err;
 }
 
+/** Real @google/genai ApiError shape: httpStatus + JSON-string message. */
+function sdkApiError(httpStatus, innerMessage) {
+  const err = new Error(JSON.stringify({ error: { code: httpStatus, message: innerMessage } }));
+  err.httpStatus = httpStatus;
+  return err;
+}
+
+/** undici-style failure: TypeError('fetch failed') with the cause chain. */
+function networkError(code, extra = {}) {
+  const cause = Object.assign(new Error(`${code} failure`), { code, ...extra });
+  const err = new TypeError('fetch failed');
+  err.cause = cause;
+  return err;
+}
+
+/** Happy-Eyeballs shape: fetch failed → AggregateError([Error(ECONNREFUSED), …]). */
+function aggregatedNetworkError(code, extra = {}) {
+  const inner = Object.assign(new Error(`${code} failure`), { code, ...extra });
+  const aggregate = new AggregateError([inner, inner], `All attempts failed: ${code}`);
+  const err = new TypeError('fetch failed');
+  err.cause = aggregate;
+  return err;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   GoogleGenAI.mockImplementation(() => ({ models: { generateContent: vi.fn() } }));
@@ -134,5 +158,104 @@ describe('chatCompletion — gemini provider', () => {
   it('still validates key and model before calling the SDK', async () => {
     await expect(chatCompletion({ ...CFG, apiKey: '' })).rejects.toThrow(/No API key/);
     await expect(chatCompletion({ ...CFG, model: '' })).rejects.toThrow(/No model/);
+  });
+
+  it('reads httpStatus (the real ApiError field) when status/code are absent', async () => {
+    GoogleGenAI.mockImplementation(() => ({
+      models: { generateContent: vi.fn().mockRejectedValue(sdkApiError(429, 'Resource has been exhausted')) },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('rate_limit');
+    expect(err.status).toBe(429);
+  });
+
+  it('extracts the human message from JSON-string ApiError bodies', async () => {
+    GoogleGenAI.mockImplementation(() => ({
+      models: { generateContent: vi.fn().mockRejectedValue(sdkApiError(400, 'API key not valid. Please pass a valid API key.')) },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('auth');
+    expect(err.message).not.toMatch(/^\{/); // not the raw JSON blob
+  });
+
+  it.each([
+    ['ENOTFOUND', /DNS lookup failed/, 'network'],
+    ['ECONNREFUSED', /Connection refused/, 'network'],
+    ['ETIMEDOUT', /timed out/, 'network'],
+    ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', /certificate/i, 'network'],
+  ])('maps undici "fetch failed" with cause %s to an actionable message', async (code, pattern, kind) => {
+    GoogleGenAI.mockImplementation(() => ({
+      models: { generateContent: vi.fn().mockRejectedValue(networkError(code, code === 'ENOTFOUND' ? { hostname: 'api.example.com' } : {})) },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err).toBeInstanceOf(AiProviderError);
+    expect(err.kind).toBe(kind);
+    expect(err.message).toMatch(pattern);
+    expect(err.message).not.toContain(CFG.apiKey);
+    expect(err.message).not.toBe('Gemini request failed: fetch failed');
+  });
+
+  it('unwraps Happy-Eyeballs AggregateError causes (dual-stack connection refused)', async () => {
+    GoogleGenAI.mockImplementation(() => ({
+      models: { generateContent: vi.fn().mockRejectedValue(aggregatedNetworkError('ECONNREFUSED', { address: '::1', port: 4010 })) },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('network');
+    expect(err.message).toMatch(/Connection refused/);
+    expect(err.message).toMatch(/port 4010/);
+  });
+
+  it('surfaces codeless transport causes (e.g. undici "bad port") instead of a bare fetch failed', async () => {
+    const err = new TypeError('fetch failed');
+    err.cause = new Error('bad port');
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent: vi.fn().mockRejectedValue(err) } }));
+    const result = await chatCompletion(CFG).catch((e) => e);
+    expect(result.kind).toBe('network');
+    expect(result.message).toMatch(/bad port/);
+    expect(result.message).not.toBe('Gemini request failed: fetch failed');
+  });
+
+  it('retries once on a transient network error (ECONNRESET) and succeeds', async () => {
+    const generateContent = vi
+      .fn()
+      .mockRejectedValueOnce(networkError('ECONNRESET'))
+      .mockResolvedValueOnce(geminiResponse('recovered'));
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent } }));
+
+    const result = await chatCompletion(CFG);
+    expect(result.text).toBe('recovered');
+    expect(generateContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up after one retry on persistent transient failures', async () => {
+    const generateContent = vi.fn().mockRejectedValue(networkError('ETIMEDOUT'));
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent } }));
+
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('network');
+    expect(generateContent).toHaveBeenCalledTimes(2); // initial + single retry
+  });
+
+  it('never retries configuration or auth errors', async () => {
+    for (const rejection of [
+      sdkApiError(401, 'Request had invalid authentication credentials'),
+      sdkApiError(404, 'models/gemini-nope is not found for API version v1beta'),
+      sdkApiError(400, 'API key not valid. Please pass a valid API key.'),
+    ]) {
+      const generateContent = vi.fn().mockRejectedValue(rejection);
+      GoogleGenAI.mockImplementation(() => ({ models: { generateContent } }));
+      const err = await chatCompletion(CFG).catch((e) => e);
+      expect(err).toBeInstanceOf(AiProviderError);
+      expect(generateContent).toHaveBeenCalledTimes(1); // no retry
+    }
+  });
+
+  it('does not retry ECONNREFUSED/ENOTFOUND (persistent configuration problems)', async () => {
+    for (const code of ['ECONNREFUSED', 'ENOTFOUND']) {
+      const generateContent = vi.fn().mockRejectedValue(networkError(code));
+      GoogleGenAI.mockImplementation(() => ({ models: { generateContent } }));
+      await chatCompletion(CFG).catch(() => {});
+      expect(generateContent).toHaveBeenCalledTimes(1);
+    }
   });
 });

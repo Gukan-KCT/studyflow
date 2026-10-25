@@ -11,11 +11,90 @@ import { badGateway, badRequest } from '../../errors.js';
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export class AiProviderError extends Error {
-  constructor(message, { status, kind } = {}) {
+  constructor(message, { status, kind, transient } = {}) {
     super(message);
     this.status = status ?? 502;
     this.kind = kind ?? 'provider'; // 'auth' | 'rate_limit' | 'timeout' | 'provider' | 'network'
+    this.transient = Boolean(transient); // safe to retry once (network hiccups, 503s)
   }
+}
+
+/**
+ * Node's undici wraps socket-level failures in a generic TypeError
+ * ("fetch failed") and hides the real reason in err.cause — on dual-stack
+ * hosts often inside an AggregateError.errors array. describeNetworkFailure
+ * searches that whole chain for the first system-level code and turns it into
+ * an actionable, secret-free hint.
+ */
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'ECONNRESET',
+  'UND_ERR_SOCKET',
+  'EPIPE',
+  'EPROTO',
+  'EAI_AGAIN',
+]);
+
+const NETWORK_CAUSE_HINTS = [
+  [
+    /^(ENOTFOUND|EAI_AGAIN)$/,
+    (c) =>
+      `DNS lookup failed for "${c.hostname || c.host || 'the provider host'}" — check the base URL spelling or your DNS resolution`,
+  ],
+  [
+    /^ECONNREFUSED$/,
+    (c) =>
+      `Connection refused by ${c.address || c.host || 'the endpoint'}${c.port ? ` on port ${c.port}` : ''} — nothing is listening there. Is the base URL correct and the server running?`,
+  ],
+  [
+    /^(ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)$/,
+    () => 'The connection to the AI provider timed out — the endpoint is unreachable, slow, or blocked by a firewall/proxy',
+  ],
+  [/^(ECONNRESET|UND_ERR_SOCKET|EPIPE)$/, () => 'The connection to the AI provider was reset mid-request'],
+  [
+    /^EPROTO$/,
+    () => 'TLS/protocol mismatch while connecting — the base URL must be https:// and the endpoint must support TLS',
+  ],
+  [
+    /CERT|SELF_SIGNED|TLS|LEAF_SIGNATURE|EEXPIRED/i,
+    (c) => `TLS certificate problem (${c.code}) — check the endpoint certificate or the system CA store`,
+  ],
+];
+
+function describeNetworkFailure(err) {
+  const queue = [err?.cause].filter(Boolean);
+  const seen = new Set();
+  let firstMessage = null;
+
+  while (queue.length) {
+    const node = queue.shift();
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (typeof node.code === 'string') {
+      for (const [re, describe] of NETWORK_CAUSE_HINTS) {
+        if (re.test(node.code)) {
+          return { code: node.code, hint: describe(node), transient: TRANSIENT_NETWORK_CODES.has(node.code) };
+        }
+      }
+      return {
+        code: node.code,
+        hint: `Network error while reaching the AI provider (${node.code})`,
+        transient: TRANSIENT_NETWORK_CODES.has(node.code),
+      };
+    }
+    // Codeless transport errors (e.g. undici's "bad port") still carry a clue
+    if (!firstMessage && typeof node.message === 'string' && node.message.trim()) {
+      firstMessage = node.message;
+    }
+    if (Array.isArray(node.errors)) queue.push(...node.errors);
+    if (node.cause) queue.push(node.cause);
+  }
+
+  if (firstMessage) {
+    return { code: null, hint: `the transport reported "${firstMessage.slice(0, 120)}" — check the base URL`, transient: false };
+  }
+  return null;
 }
 
 function normalizeProviderError(status, bodyText, provider) {
@@ -64,6 +143,13 @@ async function fetchJson(url, options) {
       );
     }
     if (err instanceof AiProviderError) throw err;
+    const net = describeNetworkFailure(err);
+    if (net) {
+      throw new AiProviderError(
+        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${net.hint}`,
+        { status: 502, kind: 'network', transient: net.transient }
+      );
+    }
     throw new AiProviderError(`Could not reach the AI provider: ${err.message}`, {
       status: 502,
       kind: 'network',
@@ -73,20 +159,47 @@ async function fetchJson(url, options) {
   }
 }
 
-/** Map a @google/genai SDK failure to a normalized AiProviderError. */
+/** Map a @google/genai SDK failure to a normalized, actionable AiProviderError. */
 function normalizeGeminiError(err, apiKey) {
   // Never let the key (or its fragments) surface in an error message
   const scrub = (msg) => String(msg ?? '').split(apiKey).join('***');
-  const status = Number(err?.status ?? err?.code ?? err?.httpStatusCode ?? NaN);
-  const message = scrub(err?.message ?? err?.error?.message ?? '');
 
-  if (err?.name === 'AbortError' || /aborted/i.test(message)) {
-    throw new AiProviderError('The Gemini request was aborted — try again', { status: 504, kind: 'timeout' });
+  // @google/genai ApiError exposes the HTTP status as `httpStatus` (also as
+  // `code` on some transports); fetch-level failures have none.
+  const status = Number(err?.httpStatus ?? err?.status ?? err?.code ?? err?.httpStatusCode ?? NaN);
+
+  let message = scrub(err?.message ?? err?.error?.message ?? '');
+  // The SDK stringifies Google's JSON error body into .message — extract the
+  // human-readable part so regex matching and short excerpts stay useful.
+  if (message.startsWith('{')) {
+    try {
+      message = scrub(JSON.parse(message)?.error?.message ?? message);
+    } catch { /* keep raw */ }
   }
+  if (message.length > 220) message = message.slice(0, 220);
+
+  if (err?.name === 'AbortError' || /\babort(ed)?\b/i.test(message)) {
+    return new AiProviderError('The Gemini request was aborted — try again', { status: 504, kind: 'timeout' });
+  }
+
+  // Network-level failure: undici's "fetch failed" hides the real cause in
+  // err.cause (ENOTFOUND / ECONNREFUSED / ETIMEDOUT / TLS errors / …).
+  const net = describeNetworkFailure(err);
+  if (net) {
+    return new AiProviderError(`Could not reach Gemini${net.code ? ` (${net.code})` : ''}: ${net.hint}`, {
+      status: 502,
+      kind: 'network',
+      transient: net.transient,
+    });
+  }
+
   if (status === 401 || status === 403 || /API key not valid|API_KEY_INVALID|permission denied|unauthenticated/i.test(message)) {
-    return new AiProviderError('Invalid Gemini API key or insufficient permissions', { status: 502, kind: 'auth' });
+    return new AiProviderError('Invalid Gemini API key or insufficient permissions — check the key in Settings', {
+      status: 502,
+      kind: 'auth',
+    });
   }
-  if (status === 404 || /model .*not found|not supported|is not available/i.test(message)) {
+  if (status === 404 || /model .*not found|not supported|is not available|NOT_FOUND/i.test(message)) {
     return new AiProviderError(
       `Gemini model not found${message ? `: ${message.slice(0, 160)}` : ''} — check the model ID in Settings`,
       { status: 502, kind: 'provider' }
@@ -98,13 +211,13 @@ function normalizeGeminiError(err, apiKey) {
       { status: 429, kind: 'rate_limit' }
     );
   }
-  if (status >= 500 || /overloaded|internal error|unavailable|deadline/i.test(message)) {
+  if (status >= 500 || /overloaded|internal error|unavailable|deadline exceeded/i.test(message)) {
     return new AiProviderError(
       `Gemini is temporarily unavailable${message ? `: ${message.slice(0, 160)}` : ''} — try again shortly`,
-      { status: 502, kind: 'provider' }
+      { status: 502, kind: 'provider', transient: status === 503 || status === 502 }
     );
   }
-  return new AiProviderError(`Gemini request failed${message ? `: ${message.slice(0, 200)}` : ''}`, {
+  return new AiProviderError(`Gemini request failed${message ? `: ${message}` : ' with no details'}`, {
     status: 502,
     kind: 'provider',
   });
@@ -112,54 +225,74 @@ function normalizeGeminiError(err, apiKey) {
 
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
 async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json }) {
-  const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
-  const controller = new AbortController();
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(), timeout);
-
   const contents = messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
 
-  try {
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          ...(system ? { systemInstruction: system } : {}),
-          temperature,
-          maxOutputTokens: maxTokens,
-          ...(json ? { responseMimeType: 'application/json' } : {}),
-          abortSignal: controller.signal,
-        },
-      }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new AiProviderError(
-          `Gemini did not respond within ${Math.round(timeout / 1000)}s — try again or pick a faster model`,
-          { status: 504, kind: 'timeout' }
-        )), timeout)
-      ),
-    ]);
+  const attempt = async () => {
+    const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            ...(system ? { systemInstruction: system } : {}),
+            temperature,
+            maxOutputTokens: maxTokens,
+            ...(json ? { responseMimeType: 'application/json' } : {}),
+            abortSignal: controller.signal,
+          },
+        }),
+        new Promise((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new AiProviderError(
+                  `Gemini did not respond within ${Math.round(timeout / 1000)}s — try again or pick a faster model`,
+                  { status: 504, kind: 'timeout' }
+                )
+              ),
+            timeout
+          )
+        ),
+      ]);
 
-    const candidate = response?.candidates?.[0];
-    if (!candidate || !response.text) {
-      const reason = candidate?.finishReason ?? 'EMPTY_RESPONSE';
-      if (/SAFETY|BLOCK/i.test(String(reason))) {
-        throw new AiProviderError('Gemini blocked this request for safety reasons — rephrase and try again', {
-          status: 502,
-          kind: 'provider',
-        });
+      const candidate = response?.candidates?.[0];
+      if (!candidate || !response.text) {
+        const reason = candidate?.finishReason ?? 'EMPTY_RESPONSE';
+        if (/SAFETY|BLOCK/i.test(String(reason))) {
+          throw new AiProviderError('Gemini blocked this request for safety reasons — rephrase and try again', {
+            status: 502,
+            kind: 'provider',
+          });
+        }
+        throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
       }
-      throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
+      return { text: response.text, model: response.modelVersion ?? model };
+    } catch (err) {
+      if (err instanceof AiProviderError) throw err;
+      throw normalizeGeminiError(err, apiKey);
+    } finally {
+      clearTimeout(timer);
     }
-    return { text: response.text, model: response.modelVersion ?? model };
-  } catch (err) {
-    if (err instanceof AiProviderError) throw err;
-    throw normalizeGeminiError(err, apiKey);
-  } finally {
-    clearTimeout(timer);
+  };
+
+  // One retry, and only for transient network hiccups (reset/timeout/DNS
+  // flake/provider 502-503). Auth, config, quota and model errors fail fast
+  // with their real reason instead of being retried blindly.
+  const maxAttempts = 2;
+  for (let attemptNo = 1; ; attemptNo++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      if (attemptNo >= maxAttempts || !(err instanceof AiProviderError) || !err.transient) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    }
   }
 }
 /**

@@ -40,9 +40,11 @@ export async function retrieveChunks({ userId, documentId, question, limit = RES
     .split(/\s+/)
     .filter((t) => t.length > 2 && !['the', 'and', 'for', 'with', 'what', 'how', 'does', 'did', 'are', 'was'].includes(t));
 
-  // Ranked FTS query scoped to this user's chunks. Empty/stopword-only
-  // questions fall back to the document's first chunks so the tutor can still
-  // give an overview instead of failing.
+  // Ranked FTS query scoped to this user's chunks. Parameters are explicitly
+  // cast to uuid — pg sends untyped strings, which otherwise fail with
+  // "operator does not exist: uuid = text". Empty/stopword-only questions fall
+  // back to the document's first chunks so the tutor can still give an
+  // overview instead of failing.
   const rows = await prisma.$queryRaw`
     SELECT c.id           AS "chunkId",
            c.content,
@@ -51,8 +53,8 @@ export async function retrieveChunks({ userId, documentId, question, limit = RES
            ts_rank(c.search_vector, query) AS score
       FROM "DocumentChunk" c
       CROSS JOIN websearch_to_tsquery('english', ${websearch}) query
-     WHERE c."userId" = ${userId}
-       AND c."documentId" = ${documentId}
+     WHERE c."userId" = ${userId}::uuid
+       AND c."documentId" = ${documentId}::uuid
        AND c.search_vector @@ query
      ORDER BY score DESC
      LIMIT ${Math.min(limit, MAX_CANDIDATES)}
