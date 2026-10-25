@@ -3,6 +3,7 @@ import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { retrieveChunks } from '../retrieval.js';
 import { newOperationId } from '../usage.js';
+import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 
 const MAX_CONTEXT_CHARS = 12_000;
 const MAX_HISTORY_MESSAGES = 8;
@@ -20,14 +21,7 @@ function pageTag(chunk, unit) {
  * dropped, so a citation never points at a page that wasn't in the context.
  */
 export async function tutorAnswer({ userId, documentId, question, history = [] }) {
-  const doc = await prisma.document.findFirst({ where: { id: documentId, userId } });
-  if (!doc) throw new Error('Document not found');
-  if (doc.status === 'NEEDS_OCR') {
-    throw new Error('This document has no extractable text (scanned images only), so the tutor cannot read it');
-  }
-  if (doc.status !== 'READY') {
-    throw new Error('This document has not been processed successfully yet');
-  }
+  const { doc } = await loadDocumentSource({ userId, documentId });
 
   const retrieved = await retrieveChunks({ userId, documentId, question });
   if (retrieved.length === 0) throw new Error('This document has no extracted text to answer from');
@@ -85,6 +79,7 @@ export async function tutorAnswer({ userId, documentId, question, history = [] }
     temperature: 0.3,
   });
 
+  assertGrounded(text, 'tutor answer');
   // Keep only citations that actually map to provided sources
   const usedRefs = new Set([...String(text).matchAll(/\[S(\d+)\]/g)].map((m) => `S${m[1]}`));
   const citations = sources.filter((s) => usedRefs.has(s.ref));

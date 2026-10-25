@@ -3,6 +3,7 @@ import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
+import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -75,23 +76,10 @@ function buildBatches(chunks) {
 }
 
 export async function generateQuiz({ userId, documentId, questionCount = 8, title }) {
-  const doc = await prisma.document.findFirst({ where: { id: documentId, userId } });
-  if (!doc) throw new Error('Document not found');
-  if (doc.status === 'NEEDS_OCR') {
-    throw new Error('This document has no extractable text (scanned images only), so a quiz cannot be generated');
-  }
-  if (doc.status !== 'READY') {
-    throw new Error('This document has not been processed successfully yet');
-  }
-
-  const chunks = await prisma.documentChunk.findMany({
-    where: { documentId },
-    orderBy: { idx: 'asc' },
-    select: { content: true, pageStart: true, pageEnd: true },
-  });
-  if (chunks.length === 0) throw new Error('Document has no extracted text to build a quiz from');
+  const { doc, chunks } = await loadDocumentSource({ userId, documentId });
 
   const cfg = await resolveAiConfig(userId);
+  const meta = { userId, feature: 'quizzes', operationId: newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const target = Math.max(3, Math.min(20, questionCount));
   const batches = buildBatches(chunks);
@@ -119,6 +107,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
       json: true,
       meta,
     });
+    assertGrounded(text, 'quiz generation');
     try {
       const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
       pooled.push(...parsed.questions);

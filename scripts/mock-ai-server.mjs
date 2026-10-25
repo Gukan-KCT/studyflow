@@ -18,35 +18,48 @@ const port = Number(process.argv[2] || 4010);
 const TEST_KEYS = new Set(['sk-test-abcdef123456', 'gsk-test-abcdef123456']);
 
 function buildReply(userContent) {
+  // Echo a few distinctive words from the DOCUMENT PAYLOAD so replies are
+  // "grounded" like a real model (the app validates output vocabulary against
+  // the source). Terms come from <document>…</document> when present, never
+  // from the instruction text.
+  const payload = (String(userContent ?? '').match(/<document>([\s\S]*?)<\/document>/) ?? [])[1] ?? userContent;
+  const words = {};
+  for (const w of payload.toLowerCase().match(/[a-z]{6,}/g) ?? []) {
+    if (/^(document|provided|material|paragraph|summaries|summar|summary|partial|combine|combined|content|overview|generate|instruction|output|markdown|faithfully|academic|assistant|concise|preserve|definition|explanation|references|students?|questions?|reference|labeled|longer)/.test(w)) continue;
+    words[w] = (words[w] ?? 0) + 1;
+  }
+  const terms = Object.entries(words).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([w]) => w);
+  const [t1, t2, t3, t4] = [terms[0] ?? 'concepts', terms[1] ?? 'topics', terms[2] ?? 'material', terms[3] ?? 'details'];
+
   if (/compact study summary/i.test(userContent)) {
     return [
-      'This material covers the document\'s core topics with **key terms** highlighted.',
+      `This material covers **${t1}** and ${t2} with key terms highlighted.`,
       '',
       '## Key Points',
-      '- First key fact from the provided content',
-      '- Second key fact mentioning a **bold term**',
-      '- Third concise point',
+      `- First key fact about ${t1} from the provided content`,
+      `- Second key fact mentioning **${t2}**`,
+      `- Third concise point connecting ${t3}`,
     ].join('\n');
   }
   if (/detailed study summary/i.test(userContent)) {
     return [
       '## Overview',
-      'A thorough overview paragraph synthesizing the provided content faithfully.',
+      `A thorough overview of ${t1} and ${t2} synthesizing the provided content faithfully.`,
       '',
-      '## Main Topic',
-      '- **Definition**: explained in one line',
-      '- Supporting detail with a number',
+      `## ${t1}`,
+      `- **Definition**: ${t1} explained in one line`,
+      `- Supporting detail about ${t2} with a number`,
       '',
       '## Things to Remember',
-      '- Remember this',
-      '- And this',
+      `- Remember how ${t1} relates to ${t3}`,
+      `- And how ${t4} fits in`,
     ].join('\n');
   }
   if (/Combine the following partial summaries/i.test(userContent)) {
-    return 'Merged overview of the partial summaries with combined key points.';
+    return `Merged overview: ${t1} and ${t2} combine into a coherent narrative with all key facts about ${t3} retained.`;
   }
   if (/Summarize this PART/i.test(userContent)) {
-    return '- Partial point A\n- Partial point B';
+    return `- Partial point about ${t1}\n- Partial point about ${t2}`;
   }
   if (/cite them like \[S1\]|only these excerpts/i.test(userContent)) {
     return 'The mitochondria is the powerhouse of the cell and produces ATP through cellular respiration [S1]. Photosynthesis converts light energy into chemical energy stored in glucose [S1].';
@@ -124,6 +137,10 @@ const server = http.createServer((req, res) => {
 
     const userText = lastUserText(parsed);
     const reply = buildReply(userText);
+    if (process.env.MOCK_DEBUG) {
+      const payload = (String(userText).match(/<document>([\s\S]*?)<\/document>/) ?? [])[1] ?? '';
+      console.log(`[mock] prompt=${String(userText).length}ch payload=${payload.length}ch head=${JSON.stringify(String(userText).slice(0, 90))} replyHead=${JSON.stringify(reply.slice(0, 70))}`);
+    }
 
     if (isGemini) {
       const model = (url.pathname.match(/models\/([^:]+):/) ?? [])[1] ?? 'mock-model';

@@ -3,6 +3,7 @@ import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing } from './mapreduce.js';
 import { newOperationId } from '../usage.js';
+import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '../documentSource.js';
 
 /**
  * AI study tasks. Long documents are never sent in one blind request: text is
@@ -47,21 +48,35 @@ function formatChunkForPrompt(chunk, unit) {
 
 async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta }) {
   const joined = texts.join('\n\n---\n\n');
-  const { text } = await callWithPacing(
-    () =>
-      chatCompletion({
-        ...cfg,
-        system:
-          'You are an expert study assistant. You summarize academic material faithfully — ' +
-          'never invent facts, and only use the provided content.',
-        messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
-        maxTokens,
-        temperature: 0.3,
-        meta,
-      }),
-    stage
-  );
-  return text.trim();
+  // Some gateways intermittently drop large request bodies and answer with
+  // "no content was provided". Retry such ungrounded answers a couple of
+  // times before surfacing the error; rate limits remain paced inside.
+  const maxUngroundedRetries = 2;
+  for (let attempt = 0; ; attempt++) {
+    const { text } = await callWithPacing(
+      () =>
+        chatCompletion({
+          ...cfg,
+          system:
+            'You are an expert study assistant. You summarize academic material faithfully — ' +
+            'never invent facts, and only use the provided content.',
+          messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
+          maxTokens,
+          temperature: 0.3,
+          meta,
+        }),
+      stage
+    );
+    const trimmed = text.trim();
+    try {
+      // Never trust a model that claims it received no content
+      assertGrounded(trimmed, stage ?? 'summary');
+      return trimmed;
+    } catch (err) {
+      if (attempt < maxUngroundedRetries) continue; // gateway flake — try again
+      throw err;
+    }
+  }
 }
 
 async function reducePartials(partials, { instruction, cfg, maxTokens, stage, meta }) {
@@ -111,21 +126,10 @@ async function persistPartials(documentId, userId, state) {
 }
 
 export async function generateSummary({ userId, documentId, kind }) {
-  const doc = await prisma.document.findFirst({ where: { id: documentId, userId } });
-  if (!doc) throw new Error('Document not found');
-  if (doc.status === 'NEEDS_OCR') {
-    throw new Error('This document has no extractable text (scanned images only), so it cannot be summarized');
-  }
-  if (doc.status !== 'READY') {
-    throw new Error('This document has not been processed successfully yet');
-  }
-
-  const chunks = await prisma.documentChunk.findMany({
-    where: { documentId },
-    orderBy: { idx: 'asc' },
-    select: { content: true, pageStart: true, pageEnd: true },
-  });
-  if (chunks.length === 0) throw new Error('Document has no extracted text to summarize');
+  // Shared retrieval for BOTH compact and detailed summaries: guarantees the
+  // document exists, is owned, is READY, and has persisted, non-empty chunks —
+  // with distinct per-stage errors instead of an empty source payload.
+  const { doc, chunks } = await loadDocumentSource({ userId, documentId });
 
   const cfg = await resolveAiConfig(userId);
   const { instruction, maxTokens } = PROMPTS[kind];
@@ -196,6 +200,9 @@ export async function generateSummary({ userId, documentId, kind }) {
   if (!content || content.length < 20) {
     throw new Error('The AI returned an empty summary — try again or use a different model');
   }
+  // Last line of defense: the saved summary must use the document's own
+  // distinctive vocabulary — never save fluent but source-free output.
+  assertGroundedVocabulary(content, chunks.map((c) => c.content), { context: kind.toLowerCase() + ' summary' });
 
   const summary = await prisma.summary.upsert({
     where: { documentId_kind: { documentId, kind } },

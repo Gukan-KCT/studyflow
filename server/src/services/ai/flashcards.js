@@ -3,6 +3,7 @@ import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
+import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -67,21 +68,7 @@ function dedupe(cards) {
 }
 
 export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12 }) {
-  const doc = await prisma.document.findFirst({ where: { id: documentId, userId } });
-  if (!doc) throw new Error('Document not found');
-  if (doc.status === 'NEEDS_OCR') {
-    throw new Error('This document has no extractable text (scanned images only), so flashcards cannot be generated');
-  }
-  if (doc.status !== 'READY') {
-    throw new Error('This document has not been processed successfully yet');
-  }
-
-  const chunks = await prisma.documentChunk.findMany({
-    where: { documentId },
-    orderBy: { idx: 'asc' },
-    select: { content: true, pageStart: true, pageEnd: true },
-  });
-  if (chunks.length === 0) throw new Error('Document has no extracted text to build flashcards from');
+  const { doc, chunks } = await loadDocumentSource({ userId, documentId });
 
   const cfg = await resolveAiConfig(userId);
   const meta = { userId, feature: 'flashcards', operationId: newOperationId() };
@@ -115,6 +102,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
       json: true,
       meta,
     });
+    assertGrounded(text, 'flashcard generation');
 
     try {
       const parsed = GeneratedCardsSchema.parse(parseModelJson(text));
