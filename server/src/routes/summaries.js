@@ -18,10 +18,32 @@ async function findOwnedDocument(req) {
 summariesRouter.get('/documents/:id/summaries', async (req, res, next) => {
   try {
     await findOwnedDocument(req);
-    const summaries = await prisma.summary.findMany({
+    const rows = await prisma.summary.findMany({
       where: { documentId: req.params.id },
       orderBy: { createdAt: 'asc' },
     });
+    const summaries = rows.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      content: s.content,
+      provider: s.provider,
+      model: s.model,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      // A null content with partials means an interrupted map-reduce run:
+      // expose resume progress instead of the batch internals.
+      ...(s.content == null && s.partials
+        ? {
+            content: null,
+            progress: {
+              done: Object.keys(s.partials.batches ?? {}).length,
+              total: s.partials.total ?? null,
+              provider: s.partials.provider ?? null,
+              model: s.partials.model ?? null,
+            },
+          }
+        : {}),
+    }));
     res.json({ summaries });
   } catch (err) {
     next(err);

@@ -169,9 +169,13 @@ model Summary {
   document   Document    @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   kind       SummaryKind
-  content    String      @db.Text
+  content    String?     @db.Text // null while a map-reduce run is in progress (partials)
   provider   String?
   model      String?
+
+  // Resumable map-reduce state for long documents:
+  // { provider, model, total, batches: { [idx]: { sig, text } } }
+  partials   Json?
 
   createdAt  DateTime    @default(now())
   updatedAt  DateTime    @updatedAt

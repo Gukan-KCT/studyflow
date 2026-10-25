@@ -1,11 +1,15 @@
 import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
+import { buildBatches, batchSignature, callWithPacing } from './mapreduce.js';
 
 /**
  * AI study tasks. Long documents are never sent in one blind request: text is
  * summarized per chunk-batch (map) and the partials are reduced recursively
- * under the same char budget until a single summary fits.
+ * under the same char budget until a single summary fits. Detailed summaries
+ * persist per-batch partials, so a rate-limited or crashed run resumes where
+ * it stopped instead of repeating successful batches. Summaries are plain
+ * text — the structured-JSON response mode is reserved for flashcards/quizzes.
  */
 const DIRECT_CHAR_LIMIT = 14_000;
 const MAP_CHAR_LIMIT = 12_000;
@@ -40,21 +44,25 @@ function formatChunkForPrompt(chunk, unit) {
   return `${label}${chunk.content}`;
 }
 
-async function summarizeTexts(texts, { instruction, cfg, maxTokens }) {
+async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage }) {
   const joined = texts.join('\n\n---\n\n');
-  const { text } = await chatCompletion({
-    ...cfg,
-    system:
-      'You are an expert study assistant. You summarize academic material faithfully — ' +
-      'never invent facts, and only use the provided content.',
-    messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
-    maxTokens,
-    temperature: 0.3,
-  });
+  const { text } = await callWithPacing(
+    () =>
+      chatCompletion({
+        ...cfg,
+        system:
+          'You are an expert study assistant. You summarize academic material faithfully — ' +
+          'never invent facts, and only use the provided content.',
+        messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
+        maxTokens,
+        temperature: 0.3,
+      }),
+    stage
+  );
   return text.trim();
 }
 
-async function reducePartials(partials, { instruction, cfg, maxTokens }) {
+async function reducePartials(partials, { instruction, cfg, maxTokens, stage }) {
   if (partials.length === 1) return partials[0];
   // Batch partials under the char budget; recurse until one summary remains
   const batches = [];
@@ -76,13 +84,28 @@ async function reducePartials(partials, { instruction, cfg, maxTokens }) {
     'Merge duplicates, keep every distinct key fact, and follow the same output format:\n' +
     instruction;
   const combined = [];
+  let reduceRound = 1;
   for (const batch of batches) {
     combined.push(
-      await summarizeTexts(batch.map((p) => `Partial summary:\n${p}`), { instruction: reduceInstruction, cfg, maxTokens })
+      await summarizeTexts(batch.map((p) => `Partial summary:\n${p}`), {
+        instruction: reduceInstruction,
+        cfg,
+        maxTokens,
+        stage: `${stage} (combine pass ${reduceRound++} of ${batches.length})`,
+      })
     );
   }
   if (combined.length === 1) return combined[0];
-  return reducePartials(combined, { instruction, cfg, maxTokens });
+  return reducePartials(combined, { instruction, cfg, maxTokens, stage });
+}
+
+/** Persist resumable per-batch state under the DETAILED summary row. */
+async function persistPartials(documentId, userId, state) {
+  await prisma.summary.upsert({
+    where: { documentId_kind: { documentId, kind: 'DETAILED' } },
+    create: { documentId, userId, kind: 'DETAILED', content: null, partials: state },
+    update: { content: null, partials: state },
+  });
 }
 
 export async function generateSummary({ userId, documentId, kind }) {
@@ -113,38 +136,55 @@ export async function generateSummary({ userId, documentId, kind }) {
       instruction,
       cfg,
       maxTokens,
+      stage: 'summarizing the document',
     });
   } else {
-    // Map: summarize chunk batches; Reduce: merge partials recursively
-    const batches = [];
-    let current = [];
-    let size = 0;
-    for (const c of chunks) {
-      if (current.length && size + c.content.length > MAP_CHAR_LIMIT) {
-        batches.push(current);
-        current = [];
-        size = 0;
-      }
-      current.push(c);
-      size += c.content.length;
-    }
-    if (current.length) batches.push(current);
+    // Map: summarize chunk batches with resumable partials; Reduce: merge.
+    const texts = chunks.map((c) => formatChunkForPrompt(c, unit));
+    const batches = buildBatches(texts, MAP_CHAR_LIMIT);
+
+    // Resume state: reuse partial results whose input signature still matches
+    // (provider + model + exact batch contents). A provider/model switch or
+    // re-processed document invalidates them automatically.
+    const existingRow = await prisma.summary.findUnique({
+      where: { documentId_kind: { documentId, kind: 'DETAILED' } },
+      select: { partials: true },
+    });
+    let state =
+      existingRow?.partials && existingRow.partials.provider === cfg.provider && existingRow.partials.model === cfg.model
+        ? { ...existingRow.partials, batches: { ...(existingRow.partials.batches ?? {}) } }
+        : { provider: cfg.provider, model: cfg.model, total: batches.length, batches: {} };
 
     const mapInstruction =
       `Summarize this PART of a longer study document (${unit}s may be labeled like [${unit} 3]). ` +
       'Preserve key facts, definitions, terms, numbers and examples in concise Markdown bullets. ' +
       'This partial summary will later be merged with others.';
-    const partials = [];
-    for (const batch of batches) {
-      partials.push(
-        await summarizeTexts(batch.map((c) => formatChunkForPrompt(c, unit)), {
+
+    const partialTexts = [];
+    for (let i = 0; i < batches.length; i++) {
+      const batchTexts = batches[i].indices.map((idx) => texts[idx]);
+      const sig = batchSignature(batchTexts, cfg.provider, cfg.model);
+      let text = state.batches[i]?.sig === sig ? state.batches[i].text : null;
+      if (!text) {
+        text = await summarizeTexts(batchTexts, {
           instruction: mapInstruction,
           cfg,
           maxTokens: 1200,
-        })
-      );
+          stage: `summarizing batch ${i + 1} of ${batches.length}`,
+        });
+        state.batches[i] = { sig, text };
+        // Persist after every successful batch so rate limits / crashes resume
+        await persistPartials(documentId, userId, state);
+      }
+      partialTexts.push(text);
     }
-    content = await reducePartials(partials, { instruction, cfg, maxTokens });
+
+    content = await reducePartials(partialTexts, {
+      instruction,
+      cfg,
+      maxTokens,
+      stage: 'combining batch summaries',
+    });
   }
 
   if (!content || content.length < 20) {
@@ -153,8 +193,8 @@ export async function generateSummary({ userId, documentId, kind }) {
 
   const summary = await prisma.summary.upsert({
     where: { documentId_kind: { documentId, kind } },
-    create: { userId, documentId, kind, content, provider: cfg.provider, model: cfg.model },
-    update: { content, provider: cfg.provider, model: cfg.model },
+    create: { userId, documentId, kind, content, provider: cfg.provider, model: cfg.model, partials: null },
+    update: { content, provider: cfg.provider, model: cfg.model, partials: null },
   });
   return summary;
 }

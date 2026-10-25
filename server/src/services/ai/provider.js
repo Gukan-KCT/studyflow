@@ -12,11 +12,12 @@ import { PROVIDER_DEFAULT_BASE_URLS } from './config.js';
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export class AiProviderError extends Error {
-  constructor(message, { status, kind, transient } = {}) {
+  constructor(message, { status, kind, transient, retryAfterMs } = {}) {
     super(message);
     this.status = status ?? 502;
     this.kind = kind ?? 'provider'; // 'auth' | 'rate_limit' | 'timeout' | 'provider' | 'network'
     this.transient = Boolean(transient); // safe to retry once (network hiccups, 503s)
+    if (retryAfterMs) this.retryAfterMs = retryAfterMs; // provider Retry-After hint (429)
   }
 }
 
@@ -98,7 +99,8 @@ function describeNetworkFailure(err) {
   return null;
 }
 
-function normalizeProviderError(status, bodyText, provider) {
+/** retryAfterMs carries the provider's Retry-After hint (429s) so long jobs pace themselves. */
+function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
   let detail = '';
   try {
     const parsed = JSON.parse(bodyText);
@@ -106,6 +108,7 @@ function normalizeProviderError(status, bodyText, provider) {
   } catch {
     detail = bodyText.slice(0, 200);
   }
+  const retryAfterMs = Number.isFinite(Number(retryAfterSec)) ? Math.round(Number(retryAfterSec) * 1000) : undefined;
   if (status === 401 || status === 403) {
     return new AiProviderError(`Invalid ${provider} API key or insufficient permissions — check the key in Settings`, {
       status: 502,
@@ -114,8 +117,8 @@ function normalizeProviderError(status, bodyText, provider) {
   }
   if (status === 429) {
     return new AiProviderError(
-      `${provider} rate limit or quota was hit${detail ? `: ${detail.slice(0, 160)}` : ''}. Wait a moment and try again.`,
-      { status: 429, kind: 'rate_limit' }
+      `${provider} rate limit or quota was hit${detail ? `: ${detail.slice(0, 160)}` : ''}. The request pauses and retries automatically; keep this open or retry in a minute.`,
+      { status: 429, kind: 'rate_limit', retryAfterMs }
     );
   }
   if (status === 404) {
@@ -143,7 +146,9 @@ async function fetchJson(url, options) {
   try {
     const res = await fetch(url, { ...init, signal: controller.signal });
     const text = await res.text();
-    if (!res.ok) throw normalizeProviderError(res.status, text, init.providerLabel ?? 'AI provider');
+    if (!res.ok) {
+      throw normalizeProviderError(res.status, text, init.providerLabel ?? 'AI provider', res.headers?.get?.('retry-after'));
+    }
     return text ? JSON.parse(text) : {};
   } catch (err) {
     if (err.name === 'AbortError') {

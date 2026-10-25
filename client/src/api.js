@@ -1,8 +1,10 @@
 export class ApiError extends Error {
-  constructor(status, message, details) {
+  constructor(status, message, details, kind, stage) {
     super(message);
     this.status = status;
     this.details = details;
+    this.kind = kind; // auth | rate_limit | timeout | network | provider (AI errors)
+    this.stage = stage; // e.g. "summarizing batch 3 of 11" for long generations
   }
 }
 
@@ -27,7 +29,13 @@ async function request(path, options = {}) {
     }
     if (!res.ok) {
       const message = payload?.error?.message || `Request failed (${res.status})`;
-      throw new ApiError(res.status, message, payload?.error?.details ?? payload?.error?.issues);
+      throw new ApiError(
+        res.status,
+        message,
+        payload?.error?.details ?? payload?.error?.issues,
+        payload?.error?.kind,
+        payload?.error?.stage
+      );
     }
     return payload;
   } catch (err) {

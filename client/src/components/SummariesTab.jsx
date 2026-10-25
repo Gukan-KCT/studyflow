@@ -42,6 +42,27 @@ function SummaryCard({ summary, onRegenerate, regenerating }) {
   );
 }
 
+function ResumeCard({ progress, onGenerate, generating }) {
+  const pct = progress?.total ? Math.round((progress.done / progress.total) * 100) : null;
+  return (
+    <Card className="flex flex-col items-start p-5">
+      <div className="mb-3 grid size-10 place-items-center rounded-lg bg-amber-50 text-amber-600">
+        <Loader2 aria-hidden className="size-5" />
+      </div>
+      <h3 className="text-sm font-semibold text-slate-900">Detailed summary — partially generated</h3>
+      <p className="mt-1 text-sm text-slate-500">
+        A previous run stopped early (usually a provider rate limit). {progress?.done ?? 0} of {progress?.total ?? '?'} batches
+        are already saved and will be reused — resuming only processes the rest.
+      </p>
+      {pct != null && <ProgressBar value={progress.done} max={progress.total} className="mt-3" tone="amber" />}
+      <Button className="mt-4" onClick={onGenerate} loading={generating}>
+        {!generating && <Sparkles aria-hidden className="size-4" />}
+        {generating ? 'Generating…' : 'Resume generation'}
+      </Button>
+    </Card>
+  );
+}
+
 function GenerateCard({ meta, onGenerate, generating, disabled }) {
   const Icon = meta.icon;
   return (
@@ -65,6 +86,7 @@ function GenerateCard({ meta, onGenerate, generating, disabled }) {
 export default function SummariesTab({ document }) {
   const queryClient = useQueryClient();
   const [error, setError] = useState('');
+  const [failedStage, setFailedStage] = useState(null);
 
   const summariesQuery = useQuery({
     queryKey: ['summaries', document.id],
@@ -76,9 +98,13 @@ export default function SummariesTab({ document }) {
       api.post(`/documents/${document.id}/summaries/generate`, { kind }, { timeoutMs: 300_000 }),
     onSuccess: () => {
       setError('');
+      setFailedStage(null);
       queryClient.invalidateQueries({ queryKey: ['summaries', document.id] });
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : 'Summary generation failed'),
+    onError: (err) => {
+      setError(err instanceof ApiError ? err.message : 'Summary generation failed');
+      setFailedStage(err instanceof ApiError ? err.stage ?? null : null);
+    },
   });
 
   if (summariesQuery.status === 'pending') {
@@ -101,7 +127,11 @@ export default function SummariesTab({ document }) {
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
-          <Button variant="ghost" size="sm" className="ml-2" onClick={() => setError('')}>
+          {failedStage && <span className="block text-xs opacity-80">Failed while: {failedStage}.</span>}
+          <span className="block text-xs opacity-80">
+            Completed batches are saved — generating again resumes instead of restarting.
+          </span>
+          <Button variant="ghost" size="sm" className="mt-1" onClick={() => setError('')}>
             Dismiss
           </Button>
         </div>
@@ -123,7 +153,19 @@ export default function SummariesTab({ document }) {
 
       <div className="grid gap-4 lg:grid-cols-2">
         {KINDS.map((meta) => {
-          const existing = saved.find((s) => s.kind === meta.kind);
+          const existing = saved.find((s) => s.kind === meta.kind && s.content != null);
+          // Interrupted detailed run: content is null, progress carries state
+          const interrupted = saved.find((s) => s.kind === meta.kind && s.content == null);
+          if (interrupted) {
+            return (
+              <ResumeCard
+                key={meta.kind}
+                progress={interrupted.progress}
+                generating={busyKind === meta.kind}
+                onGenerate={() => generate.mutate(meta.kind)}
+              />
+            );
+          }
           return existing ? (
             <SummaryCard
               key={meta.kind}

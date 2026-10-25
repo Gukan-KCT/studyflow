@@ -120,7 +120,7 @@ docker compose up --build -d
 ## Design notes
 
 - **Retrieval is pgvector-ready.** `server/src/services/retrieval.js` is the only file that knows how documents are searched; it returns scored chunks. Adding semantic search later means blending an embedding-column cosine ranking into that one module — no route or UI changes.
-- **Long documents are never sent in one blind request.** Summaries, flashcards and quizzes process chunk batches (map) and merge partial results (reduce) under strict character budgets.
+- **Long documents are never sent in one blind request.** Summaries, flashcards and quizzes process chunk batches (map) and merge partial results (reduce) under strict character budgets. Detailed summaries persist per-batch partials: rate-limited or interrupted runs resume from the last completed batch instead of restarting, progress (X/Y batches) is shown in the UI, and provider rate limits are waited out automatically using the provider's `Retry-After` hint. Plain-text summaries never use the structured-JSON response mode (that is reserved for flashcards/quizzes).
 - **AI output is schema-validated** (Zod) before persistence; invalid model responses are retried per-batch or reported honestly, never silently dropped.
 - **Scanned PDFs are reported honestly** with a `NEEDS_OCR` status — OCR is not available, and the app says so instead of pretending success.
 - **Quiz answers never leak.** Correct indices and reference answers are stripped from pre-submission API responses; grading happens server-side.

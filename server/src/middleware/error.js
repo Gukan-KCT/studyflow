@@ -2,6 +2,7 @@ import { ZodError } from 'zod';
 import { Prisma } from '@prisma/client';
 import { logger } from '../logger.js';
 import { AppError } from '../errors.js';
+import { AiProviderError } from '../services/ai/provider.js';
 
 export function notFoundHandler(_req, res) {
   res.status(404).json({ error: { message: 'Route not found' } });
@@ -24,6 +25,22 @@ export function errorHandler(err, req, res, _next) {
     if (err.code === 'P2025') {
       return res.status(404).json({ error: { message: 'Record not found' } });
     }
+  }
+
+  // Provider/network failures carry their own status, kind (auth / rate_limit /
+  // timeout / network / provider) and generation stage. Surface them usefully
+  // instead of a generic 500; the message is already key-scrubbed upstream.
+  if (err instanceof AiProviderError) {
+    logger.warn('ai provider error', {
+      path: req.path,
+      kind: err.kind,
+      status: err.status,
+      stage: err.stage ?? null,
+      message: err.message,
+    });
+    return res.status(err.status).json({
+      error: { message: err.message, kind: err.kind, ...(err.stage ? { stage: err.stage } : {}) },
+    });
   }
 
   if (err instanceof AppError) {
