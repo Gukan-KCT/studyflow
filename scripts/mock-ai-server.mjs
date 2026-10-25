@@ -15,7 +15,7 @@
 import http from 'node:http';
 
 const port = Number(process.argv[2] || 4010);
-const TEST_KEY = 'sk-test-abcdef123456';
+const TEST_KEYS = new Set(['sk-test-abcdef123456', 'gsk-test-abcdef123456']);
 
 function buildReply(userContent) {
   if (/compact study summary/i.test(userContent)) {
@@ -109,8 +109,8 @@ const server = http.createServer((req, res) => {
 
     const isGemini = /:generateContent/.test(url.pathname) || url.pathname.includes('/models/');
     const authOk = isGemini
-      ? req.headers['x-goog-api-key'] === TEST_KEY || url.searchParams.get('key') === TEST_KEY
-      : req.headers.authorization === `Bearer ${TEST_KEY}`;
+      ? TEST_KEYS.has(req.headers['x-goog-api-key']) || TEST_KEYS.has(url.searchParams.get('key'))
+      : req.headers.authorization.startsWith('Bearer ') && TEST_KEYS.has(req.headers.authorization.slice(7));
 
     const sendError = (status, message) => {
       res.writeHead(status, { 'content-type': 'application/json' });

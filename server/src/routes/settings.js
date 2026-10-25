@@ -26,12 +26,25 @@ const SaveSchema = z.object({
 });
 
 function publicSettings(settings) {
+  // Per-provider saved configuration (masked) so the UI can restore each
+  // provider's model/key-hint when switching — ciphertext never leaves.
+  const providers = {};
+  for (const [name, cfg] of Object.entries(settings?.aiProviderConfigs ?? {})) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    providers[name] = {
+      hasApiKey: Boolean(cfg.apiKeyEncrypted),
+      apiKeyHint: cfg.apiKeyHint ?? null,
+      model: cfg.model ?? null,
+      baseUrl: cfg.baseUrl ?? null,
+    };
+  }
   return {
     aiProvider: settings?.aiProvider ?? null,
     aiModel: settings?.aiModel ?? null,
     aiBaseUrl: settings?.aiBaseUrl ?? null,
     hasApiKey: Boolean(settings?.aiApiKeyEncrypted),
     apiKeyHint: settings?.aiApiKeyHint ?? null,
+    providers,
   };
 }
 
@@ -44,24 +57,65 @@ settingsRouter.get('/settings/ai', async (req, res, next) => {
   }
 });
 
+/**
+ * Saving keeps every provider's credentials independently: switching from
+ * Gemini to Groq (or back) archives the previous provider's key/model into
+ * aiProviderConfigs and restores the new one's saved entry, so keys are never
+ * lost or re-entered when switching. apiApiKey === '' clears the current
+ * provider's key; omitting the field keeps whichever key applies.
+ */
 settingsRouter.put('/settings/ai', async (req, res, next) => {
   try {
     const data = SaveSchema.parse(req.body);
+    const existing = await prisma.settings.findUnique({ where: { userId: req.user.id } });
+    const configs = { ...(existing?.aiProviderConfigs ?? {}) };
+    const prevProvider = existing?.aiProvider;
+
+    if (prevProvider && prevProvider !== data.aiProvider) {
+      configs[prevProvider] = {
+        ...(configs[prevProvider] ?? {}),
+        apiKeyEncrypted: existing.aiApiKeyEncrypted,
+        apiKeyHint: existing.aiApiKeyHint,
+        model: existing.aiModel,
+        baseUrl: existing.aiBaseUrl,
+      };
+    }
+
+    const entry = configs[data.aiProvider] ?? {};
+    let keyEncrypted;
+    let apiKeyHint;
+    if (data.aiApiKey !== undefined) {
+      if (data.aiApiKey === '') {
+        keyEncrypted = null;
+        apiKeyHint = null;
+      } else {
+        keyEncrypted = encryptSecret(data.aiApiKey);
+        apiKeyHint = secretHint(data.aiApiKey);
+      }
+    } else if (prevProvider === data.aiProvider) {
+      keyEncrypted = existing?.aiApiKeyEncrypted ?? null;
+      apiKeyHint = existing?.aiApiKeyHint ?? null;
+    } else {
+      keyEncrypted = entry.apiKeyEncrypted ?? null;
+      apiKeyHint = entry.apiKeyHint ?? null;
+    }
 
     const update = {
       aiProvider: data.aiProvider,
       aiModel: data.aiModel,
       aiBaseUrl: data.aiBaseUrl || null,
+      aiApiKeyEncrypted: keyEncrypted,
+      aiApiKeyHint: apiKeyHint,
+      aiProviderConfigs: {
+        ...configs,
+        [data.aiProvider]: {
+          apiKeyEncrypted: keyEncrypted,
+          apiKeyHint,
+          model: data.aiModel,
+          baseUrl: data.aiBaseUrl || null,
+        },
+      },
     };
-    if (data.aiApiKey !== undefined) {
-      if (data.aiApiKey === '') {
-        update.aiApiKeyEncrypted = null;
-        update.aiApiKeyHint = null;
-      } else {
-        update.aiApiKeyEncrypted = encryptSecret(data.aiApiKey);
-        update.aiApiKeyHint = secretHint(data.aiApiKey);
-      }
-    }
 
     const settings = await prisma.settings.upsert({
       where: { userId: req.user.id },

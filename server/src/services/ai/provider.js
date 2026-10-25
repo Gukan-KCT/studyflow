@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { config } from '../../config.js';
 import { badGateway, badRequest } from '../../errors.js';
+import { PROVIDER_DEFAULT_BASE_URLS } from './config.js';
 
 /**
  * Backend-only AI provider adapter. API keys never reach the frontend; every
@@ -106,19 +107,28 @@ function normalizeProviderError(status, bodyText, provider) {
     detail = bodyText.slice(0, 200);
   }
   if (status === 401 || status === 403) {
-    return new AiProviderError('Invalid API key or insufficient permissions', { status: 502, kind: 'auth' });
+    return new AiProviderError(`Invalid ${provider} API key or insufficient permissions — check the key in Settings`, {
+      status: 502,
+      kind: 'auth',
+    });
   }
   if (status === 429) {
     return new AiProviderError(
-      `The AI provider rate limit was hit${detail ? `: ${detail}` : ''}. Wait a moment and try again.`,
+      `${provider} rate limit or quota was hit${detail ? `: ${detail.slice(0, 160)}` : ''}. Wait a moment and try again.`,
       { status: 429, kind: 'rate_limit' }
     );
   }
   if (status === 404) {
-    return new AiProviderError(`Model or endpoint not found on ${provider}${detail ? `: ${detail}` : ''}`, {
+    return new AiProviderError(`Model or endpoint not found on ${provider}${detail ? `: ${detail.slice(0, 160)}` : ''} — check the model ID in Settings`, {
       status: 502,
       kind: 'provider',
     });
+  }
+  if (status === 502 || status === 503) {
+    return new AiProviderError(
+      `${provider} is temporarily unavailable${detail ? `: ${detail.slice(0, 160)}` : ''} — try again shortly or select a different model`,
+      { status: 502, kind: 'provider', transient: true }
+    );
   }
   return new AiProviderError(
     `${provider} request failed (${status})${detail ? `: ${detail}` : ''}`,
@@ -365,29 +375,52 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
     return { text, model: data.model ?? model };
   }
 
-  // openai + openai-compatible share the chat-completions wire format
-  const url = `${baseUrl || 'https://api.openai.com/v1'}/chat/completions`;
-  const data = await fetchJson(url, {
-    method: 'POST',
-    providerLabel: 'OpenAI-compatible provider',
-    timeoutMs,
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature,
-      max_tokens: maxTokens,
-      ...(json ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        ...(system ? [{ role: 'system', content: system }] : []),
-        ...messages.map((m) => ({ role: m.role, content: m.content })),
-      ],
-    }),
-  });
-  const text = data.choices?.[0]?.message?.content ?? '';
-  return { text, model: data.model ?? model };
+  // openai + openai-compatible + groq share the chat-completions wire format.
+  // Groq's official API (https://api.groq.com/openai/v1) is OpenAI-compatible,
+  // so the same client serves it — requests stay on the server.
+  const label = provider === 'groq' ? 'Groq' : 'OpenAI-compatible provider';
+  const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
+
+  const attempt = () =>
+    fetchJson(url, {
+      method: 'POST',
+      providerLabel: label,
+      timeoutMs,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        max_tokens: maxTokens,
+        ...(json ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          ...(system ? [{ role: 'system', content: system }] : []),
+          ...messages.map((m) => ({ role: m.role, content: m.content })),
+        ],
+      }),
+    });
+
+  // Same retry policy as the Gemini branch: one retry, only for transient
+  // failures that answered quickly (network hiccup / fast 502-503). Auth,
+  // quota, model and configuration errors fail fast with their real reason.
+  const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxAttempts = 2;
+  for (let attemptNo = 1; ; attemptNo++) {
+    const attemptStarted = Date.now();
+    try {
+      const data = await attempt();
+      const text = data.choices?.[0]?.message?.content ?? '';
+      return { text, model: data.model ?? model };
+    } catch (err) {
+      const elapsed = Date.now() - attemptStarted;
+      const retryable =
+        err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
+      if (attemptNo >= maxAttempts || !retryable) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    }
+  }
 }
 
 export const DEFAULT_TIMEOUT_MS_EXPORT = DEFAULT_TIMEOUT_MS;

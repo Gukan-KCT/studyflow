@@ -72,11 +72,16 @@ model Settings {
   userId    String   @unique @db.Uuid
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  aiProvider String? // openai | anthropic | openai-compatible
+  aiProvider String? // openai | anthropic | openai-compatible | gemini | groq
   aiModel    String?
   aiBaseUrl  String?
   aiApiKeyEncrypted String? // AES-256-GCM ciphertext, never returned to client
   aiApiKeyHint     String? // e.g. "…7f2a" for UI display only
+
+  // Per-provider saved credentials so users can keep several providers
+  // configured at once and switch without re-entering keys:
+  // { groq: {apiKeyEncrypted, apiKeyHint, model, baseUrl}, gemini: {...} }
+  aiProviderConfigs Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

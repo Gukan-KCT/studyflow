@@ -13,9 +13,10 @@ const PROVIDERS = [
   { value: 'anthropic', label: 'Anthropic', hint: 'e.g. claude-sonnet-4-5 — key from console.anthropic.com' },
   { value: 'openai-compatible', label: 'OpenAI-compatible (custom)', hint: 'Any server exposing /chat/completions — set the base URL' },
   { value: 'gemini', label: 'Google Gemini', hint: 'e.g. gemini-3.8-flash — key from aistudio.google.com' },
+  { value: 'groq', label: 'Groq', hint: 'e.g. llama-3.3-70b-versatile — key from console.groq.com/keys' },
 ];
 
-const DEFAULT_MODEL_BY_PROVIDER = { gemini: 'gemini-3.8-flash' };
+const DEFAULT_MODEL_BY_PROVIDER = { gemini: 'gemini-3.8-flash', groq: 'llama-3.3-70b-versatile' };
 
 // Titles for the failure kinds reported by the backend connection test
 const FAILURE_KIND_TITLE = {
@@ -27,11 +28,29 @@ const FAILURE_KIND_TITLE = {
 };
 // Placeholder/default models safe to swap out when switching providers; a
 // custom model ID typed by the user is never clobbered.
-const SWAPPABLE_PLACEHOLDER_MODELS = new Set(['gpt-4o-mini', 'mock-model', 'gemini-3.8-flash']);
+const SWAPPABLE_PLACEHOLDER_MODELS = new Set([
+  'gpt-4o-mini',
+  'mock-model',
+  'gemini-3.8-flash',
+  'llama-3.3-70b-versatile',
+]);
+
+// Current Groq production chat models (console.groq.com/docs/models) offered
+// as suggestions; any supported model ID can still be typed.
+const GROQ_MODEL_SUGGESTIONS = [
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'moonshotai/kimi-k2-instruct',
+  'qwen/qwen3-32b',
+];
 
 const BASE_URL_HINTS = {
   'openai-compatible': 'Leave empty for api.openai.com/v1. Point at OpenRouter, Azure, Ollama, LM Studio…',
   gemini: 'Leave empty for the official Google API. Only set this to route Gemini through your own proxy.',
+  groq: 'Leave empty for Groq’s official endpoint (api.groq.com/openai/v1). Only set this for a proxy.',
 };
 
 export default function Settings() {
@@ -103,6 +122,13 @@ export default function Settings() {
 
   const providerHint = PROVIDERS.find((p) => p.value === form?.aiProvider)?.hint;
   const showBaseUrl = form?.aiProvider !== 'openai' && form?.aiProvider !== 'anthropic';
+  // Saved key state for the provider currently selected in the form (may
+  // differ from the persisted active provider until Save is clicked)
+  const selectedSaved =
+    form && s
+      ? s.providers?.[form.aiProvider] ??
+        (s.aiProvider === form.aiProvider ? { hasApiKey: s.hasApiKey, apiKeyHint: s.apiKeyHint } : {})
+      : {};
 
   return (
     <PageShell title="Settings" description="Configure your AI provider and account">
@@ -118,21 +144,36 @@ export default function Settings() {
           />
           {form && (
             <form onSubmit={submit} className="space-y-4 p-5">
-              <Field label="Provider" required>
+              <Field
+                label="Provider"
+                required
+                hint={
+                  form && s?.providers?.[form.aiProvider]?.hasApiKey
+                    ? `Saved for this provider: key ${s.providers[form.aiProvider].apiKeyHint ?? ''}${
+                        s.providers[form.aiProvider].model ? `, model ${s.providers[form.aiProvider].model}` : ''
+                      } — each provider keeps its own key.`
+                    : 'Each provider keeps its own saved key; switching never deletes the other.'
+                }
+              >
                 <Select
                   value={form.aiProvider}
                   onChange={(e) => {
                     const provider = e.target.value;
+                    // Restore this provider's saved model/base URL when it has
+                    // one; otherwise prefill the provider's default model.
+                    const saved = s?.providers?.[provider];
                     setForm((f) => ({
                       ...f,
                       aiProvider: provider,
-                      // Prefill the provider's default model when unset or when
-                      // the current value is another provider's placeholder
-                      ...(DEFAULT_MODEL_BY_PROVIDER[provider] &&
-                      (!f.aiModel.trim() || SWAPPABLE_PLACEHOLDER_MODELS.has(f.aiModel.trim()))
-                        ? { aiModel: DEFAULT_MODEL_BY_PROVIDER[provider] }
-                        : {}),
+                      aiModel:
+                        saved?.model ||
+                        (DEFAULT_MODEL_BY_PROVIDER[provider] &&
+                        (!f.aiModel.trim() || SWAPPABLE_PLACEHOLDER_MODELS.has(f.aiModel.trim()))
+                          ? DEFAULT_MODEL_BY_PROVIDER[provider]
+                          : f.aiModel),
+                      aiBaseUrl: saved?.baseUrl ?? '',
                     }));
+                    setApiKeyInput('');
                   }}
                 >
                   {PROVIDERS.map((p) => (
@@ -146,7 +187,15 @@ export default function Settings() {
                   value={form.aiModel}
                   onChange={(e) => setForm((f) => ({ ...f, aiModel: e.target.value }))}
                   placeholder={DEFAULT_MODEL_BY_PROVIDER[form?.aiProvider] ?? 'gpt-4o-mini'}
+                  list={form?.aiProvider === 'groq' ? 'groq-model-suggestions' : undefined}
                 />
+                {form?.aiProvider === 'groq' && (
+                  <datalist id="groq-model-suggestions">
+                    {GROQ_MODEL_SUGGESTIONS.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                )}
               </Field>
 
               {showBaseUrl && (
@@ -163,14 +212,18 @@ export default function Settings() {
               )}
 
               <Field
-                label={s?.hasApiKey ? `API key (saved ${s.apiKeyHint ?? ''})` : 'API key'}
-                hint={s?.hasApiKey ? 'Leave empty to keep the saved key. Type a new one to replace it.' : 'Paste your secret key — it is encrypted before storage.'}
+                label={selectedSaved?.hasApiKey ? `API key (saved ${selectedSaved.apiKeyHint ?? ''})` : 'API key'}
+                hint={
+                  selectedSaved?.hasApiKey
+                    ? 'Leave empty to keep this provider’s saved key. Type a new one to replace it.'
+                    : 'Paste your secret key for this provider — it is encrypted before storage.'
+                }
               >
                 <Input
                   type="password"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder={s?.hasApiKey ? '•••••••• (unchanged)' : 'sk-…'}
+                  placeholder={selectedSaved?.hasApiKey ? '•••••••• (unchanged)' : 'gsk_…'}
                   autoComplete="off"
                 />
               </Field>

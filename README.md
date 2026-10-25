@@ -10,7 +10,7 @@ Built for single-user local use first, with a clear path to secure online deploy
 - **Backend:** Node.js + Express REST API + Zod validation
 - **Database:** PostgreSQL with Prisma migrations (full-text search via `tsvector` + GIN; retrieval is isolated in one module so pgvector can be added later without rewrites)
 - **Storage:** pluggable driver — local filesystem or any S3-compatible bucket (AWS S3, MinIO, R2)
-- **AI:** backend-only provider adapter for OpenAI, Anthropic, Google Gemini (official `@google/genai` SDK), and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio, Azure, …)
+- **AI:** backend-only provider adapter for OpenAI, Anthropic, Google Gemini (official `@google/genai` SDK), Groq (official `api.groq.com/openai/v1` endpoint), and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio, Azure, …). Each provider's key is stored independently and encrypted at rest — switch providers without re-entering credentials.
 
 ## Security model
 
@@ -93,6 +93,16 @@ Gemini is a first-class provider via the official `@google/genai` SDK (server-si
 
 All features — compact/detailed summaries (chunked map-reduce for long documents), flashcards and quizzes (JSON response mode + Zod validation), short-answer grading, and the document-grounded tutor with page citations — work identically through the Gemini branch. Errors are normalized to friendly messages: invalid key, unknown model, quota/rate limits, safety blocks, overload, network failures, and timeouts. The Base URL field is optional (empty = official Google endpoint; set it only to route through your own proxy).
 
+### Groq
+
+Groq is supported through its official OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`) using the shared backend client — all requests stay server-side:
+
+1. Get an API key from [console.groq.com/keys](https://console.groq.com/keys).
+2. In **Settings**, pick Provider *Groq* — the model field defaults to `llama-3.3-70b-versatile` with current production models ([catalog](https://console.groq.com/docs/models)) offered as suggestions; any supported Groq model ID can be typed.
+3. Paste your key (`gsk_…`, AES-256-GCM encrypted like every provider) and **Test connection**.
+
+Groq keys are stored **independently** of Gemini keys: switching providers archives and restores each provider's credentials automatically, so you can alternate without re-entering keys. Groq keys are never sent to any Google endpoint (and vice versa). Rate limits (429), invalid keys, unknown models, overload and timeouts all map to actionable, kind-tagged messages; fast transient failures are retried once, configuration errors never are.
+
 ## Deployment (Docker Compose)
 
 ```bash
@@ -117,6 +127,6 @@ docker compose up --build -d
 
 ## What's tested
 
-`npm test` (42 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, the flashcard/quiz Zod schemas, and the Gemini adapter (role mapping, JSON mode, baseUrl passthrough, error normalization for auth/quota/model/timeout/safety, and no-key-leak guarantees). API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
+`npm test` (67 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, the flashcard/quiz Zod schemas, the Gemini adapter (role mapping, JSON mode, baseUrl passthrough, error normalization for auth/quota/model/timeout/safety, and no-key-leak guarantees), and the Groq branch (official endpoint targeting, JSON mode, per-provider error mapping, retry semantics, network-cause reporting, and a guarantee that Groq keys are never sent to Google endpoints). API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
 
 **Known gaps / future work:** automated end-to-end browser test suite (manual verification only so far), password-change UI (endpoint exists), OCR integration, background job queue for very large uploads (currently processed inline per upload), multi-user hardening pass, i18n.
