@@ -68,6 +68,30 @@ model User {
   usageLogs    AiUsageLog[]
 }
 
+// Cached local Markdown representation of a document (no AI involved).
+// Idempotent: a row with matching contentHash + converterVersion + READY is
+// reused and never reconverted until the source file or version changes.
+model DocumentMarkdown {
+  id               String   @id @default(uuid()) @db.Uuid
+  documentId       String   @unique @db.Uuid
+  document         Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId           String   @db.Uuid
+
+  contentHash      String // sha256 of the source file bytes
+  converterVersion String
+  status           String // PENDING | READY | FAILED
+  errorMessage     String?
+
+  markdown         String   @db.Text
+  pages            Json?    // [{page, offset}] for citation lookups
+  diagnostics      Json?    // {originalChars, markdownChars, headings, chunks, noiseRemoved, elapsedMs}
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([userId, status])
+}
+
 model AiUsageLog {
   id          String   @id @default(uuid()) @db.Uuid
   userId      String   @db.Uuid
@@ -173,6 +197,7 @@ model Document {
   decks      Deck[]
   quizzes    Quiz[]
   chatSessions ChatSession[]
+  markdown   DocumentMarkdown?
 
   @@index([userId, status, createdAt])
   @@index([userId, subjectId])
@@ -189,6 +214,8 @@ model DocumentChunk {
   pageStart  Int?
   pageEnd    Int?
   charCount  Int
+  source     String   @default("legacy") // legacy (plain text) | markdown (structure-aware)
+  heading    String?  // section heading when markdown-sourced
 
   createdAt  DateTime @default(now())
 

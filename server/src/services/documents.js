@@ -65,6 +65,10 @@ export async function processDocument(documentId) {
       },
     });
     logger.info('document processed', { documentId, chunks: chunks.length, chars: extracted.charCount });
+    // Fire-and-forget local Markdown preparation (no AI); failures are logged
+    // and can be retried via the prepare endpoint without affecting READY.
+    const { queueMarkdownPreparation } = await import('./markdownPrep.js');
+    queueMarkdownPreparation(documentId);
   } catch (err) {
     const message = err?.expose ? err.message : 'Document processing failed — the file may be corrupt or unsupported';
     logger.error('document processing failed', { documentId, error: err?.message });

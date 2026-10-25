@@ -29,11 +29,20 @@ export async function loadDocumentSource({ userId, documentId, minChunks = 1 }) 
     throw new AppError(422, 'This document has not finished processing yet — try again in a moment');
   }
 
-  const chunks = await prisma.documentChunk.findMany({
-    where: { documentId },
+  // Prefer structure-aware Markdown chunks once prepared; plain-text legacy
+  // chunks remain the fallback so nothing breaks before conversion runs.
+  let chunks = await prisma.documentChunk.findMany({
+    where: { documentId, source: 'markdown' },
     orderBy: { idx: 'asc' },
     select: { idx: true, content: true, pageStart: true, pageEnd: true, charCount: true },
   });
+  if (chunks.length === 0) {
+    chunks = await prisma.documentChunk.findMany({
+      where: { documentId },
+      orderBy: { idx: 'asc' },
+      select: { idx: true, content: true, pageStart: true, pageEnd: true, charCount: true },
+    });
+  }
   const usable = chunks.filter((c) => (c.content ?? '').trim().length > 0);
   if (usable.length < minChunks) {
     // READY without persisted chunks = stale or interrupted processing record

@@ -9,6 +9,7 @@ import { notFound, badRequest, payloadTooLarge } from '../errors.js';
 import { storage, generateStorageKey } from '../services/storage.js';
 import { detectKind, SUPPORTED_EXTENSIONS, MIME_BY_EXT, EXT_BY_MIME } from '../services/extract/index.js';
 import { queueDocumentProcessing } from '../services/documents.js';
+import { prepareDocumentMarkdown } from '../services/markdownPrep.js';
 
 export const documentsRouter = Router();
 documentsRouter.use(attachUser, requireAuth);
@@ -188,6 +189,51 @@ documentsRouter.delete('/documents/:id', async (req, res, next) => {
     });
     await prisma.document.delete({ where: { id: doc.id } }); // cascades chunks/summaries/decks/quizzes/chats
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Prepare (or return cached) Markdown representation — local, no AI calls. */
+documentsRouter.post('/documents/:id/prepare-markdown', async (req, res, next) => {
+  try {
+    const doc = await findOwnedDocument(req);
+    if (doc.status === 'NEEDS_OCR') {
+      return res.status(422).json({ error: { message: 'Scanned document without extractable text — OCR is not available, so Markdown cannot be prepared' } });
+    }
+    if (doc.status !== 'READY') {
+      return res.status(422).json({ error: { message: 'Document has not finished processing yet — try again in a moment' } });
+    }
+    const { cached, row } = await prepareDocumentMarkdown(doc.id);
+    res.json({
+      cached,
+      markdown: {
+        status: row.status,
+        converterVersion: row.converterVersion,
+        diagnostics: row.diagnostics,
+        // preview only — full markdown stays server-side; AI features read it
+        preview: row.markdown.slice(0, 400),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+documentsRouter.get('/documents/:id/markdown', async (req, res, next) => {
+  try {
+    const doc = await findOwnedDocument(req);
+    const row = await prisma.documentMarkdown.findUnique({ where: { documentId: doc.id } });
+    if (!row) return res.status(404).json({ error: { message: 'No Markdown representation yet — call prepare-markdown first' } });
+    res.json({
+      markdown: {
+        status: row.status,
+        converterVersion: row.converterVersion,
+        diagnostics: row.diagnostics,
+        content: row.status === 'READY' ? row.markdown : null,
+        errorMessage: row.errorMessage,
+      },
+    });
   } catch (err) {
     next(err);
   }
