@@ -16,6 +16,15 @@ const PROVIDERS = [
 ];
 
 const DEFAULT_MODEL_BY_PROVIDER = { gemini: 'gemini-3.8-flash' };
+
+// Titles for the failure kinds reported by the backend connection test
+const FAILURE_KIND_TITLE = {
+  timeout: 'Timed out.',
+  network: 'Network problem.',
+  auth: 'Invalid API key.',
+  rate_limit: 'Rate / quota limit.',
+  provider: 'Provider error.',
+};
 // Placeholder/default models safe to swap out when switching providers; a
 // custom model ID typed by the user is never clobbered.
 const SWAPPABLE_PLACEHOLDER_MODELS = new Set(['gpt-4o-mini', 'mock-model', 'gemini-3.8-flash']);
@@ -214,7 +223,15 @@ export default function Settings() {
                       </>
                     ) : (
                       <>
-                        <span className="font-semibold">Connection failed.</span> {testResult.error}
+                        <span className="font-semibold">
+                          {FAILURE_KIND_TITLE[testResult.kind] ?? 'Connection failed.'}
+                        </span>{' '}
+                        {testResult.error}
+                        {testResult.kind === 'timeout' && testResult.elapsedMs != null && (
+                          <span className="block text-xs opacity-70">
+                            Gave up after {(testResult.elapsedMs / 1000).toFixed(0)}s — the endpoint never responded.
+                          </span>
+                        )}
                       </>
                     )}
                   </div>

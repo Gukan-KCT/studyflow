@@ -179,7 +179,14 @@ function normalizeGeminiError(err, apiKey) {
   if (message.length > 220) message = message.slice(0, 220);
 
   if (err?.name === 'AbortError' || /\babort(ed)?\b/i.test(message)) {
-    return new AiProviderError('The Gemini request was aborted — try again', { status: 504, kind: 'timeout' });
+    // The backend has no user-cancellation path for AI calls — an AbortError
+    // here is always our own deadline aborting a hung request. Report it as
+    // the timeout it is, never as a mysterious "aborted".
+    return new AiProviderError(
+      `Gemini timed out — the endpoint did not respond within the request deadline. ` +
+        `Check the base URL and network reachability, then try again`,
+      { status: 504, kind: 'timeout' }
+    );
   }
 
   // Network-level failure: undici's "fetch failed" hides the real cause in
@@ -234,33 +241,46 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
   const attempt = async () => {
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
+
     try {
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model,
-          contents,
-          config: {
-            ...(system ? { systemInstruction: system } : {}),
-            temperature,
-            maxOutputTokens: maxTokens,
-            ...(json ? { responseMimeType: 'application/json' } : {}),
-            abortSignal: controller.signal,
-          },
-        }),
-        new Promise((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new AiProviderError(
-                  `Gemini did not respond within ${Math.round(timeout / 1000)}s — try again or pick a faster model`,
-                  { status: 504, kind: 'timeout' }
-                )
-              ),
-            timeout
-          )
-        ),
-      ]);
+      // Single deadline: reject with the clear timeout reason FIRST, then
+      // abort the socket. (A previous version raced an abort timer against a
+      // reject timer — the abort's microtask always won and every timeout
+      // surfaced as a misleading "request was aborted".)
+      const response = await new Promise((resolve, reject) => {
+        const deadline = setTimeout(() => {
+          reject(
+            new AiProviderError(
+              `Gemini did not respond within ${Math.round(timeout / 1000)}s — the endpoint is unreachable or too slow. ` +
+                `Check the base URL and network, then try again`,
+              { status: 504, kind: 'timeout' }
+            )
+          );
+          controller.abort(); // release the hung socket after the rejection won
+        }, timeout);
+        ai.models
+          .generateContent({
+            model,
+            contents,
+            config: {
+              ...(system ? { systemInstruction: system } : {}),
+              temperature,
+              maxOutputTokens: maxTokens,
+              ...(json ? { responseMimeType: 'application/json' } : {}),
+              abortSignal: controller.signal,
+            },
+          })
+          .then(
+            (value) => {
+              clearTimeout(deadline);
+              resolve(value);
+            },
+            (err) => {
+              clearTimeout(deadline);
+              reject(err);
+            }
+          );
+      });
 
       const candidate = response?.candidates?.[0];
       if (!candidate || !response.text) {
@@ -271,14 +291,19 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
             kind: 'provider',
           });
         }
+        if (/MAX_TOKENS/i.test(String(reason))) {
+          throw new AiProviderError(
+            'Gemini spent its whole output-token budget without producing visible text ' +
+              '(thinking models can do this with small limits) — raise the token limit or use a non-thinking model',
+            { status: 502, kind: 'provider' }
+          );
+        }
         throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
       }
       return { text: response.text, model: response.modelVersion ?? model };
     } catch (err) {
       if (err instanceof AiProviderError) throw err;
       throw normalizeGeminiError(err, apiKey);
-    } finally {
-      clearTimeout(timer);
     }
   };
 

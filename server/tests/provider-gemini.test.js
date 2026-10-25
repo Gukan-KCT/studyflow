@@ -137,13 +137,40 @@ describe('chatCompletion — gemini provider', () => {
     expect(err.message).toMatch(/temporarily unavailable/);
   });
 
-  it('surfaces a timeout error when Gemini never responds', async () => {
+  it('surfaces a clear timeout (never "aborted") when Gemini never responds', async () => {
     GoogleGenAI.mockImplementation(() => ({
       models: { generateContent: vi.fn().mockImplementation(() => new Promise(() => {})) },
     }));
     const err = await chatCompletion({ ...CFG, timeoutMs: 60 }).catch((e) => e);
     expect(err).toBeInstanceOf(AiProviderError);
     expect(err.kind).toBe('timeout');
+    expect(err.message).toMatch(/did not respond within/);
+    expect(err.message).not.toMatch(/abort/i);
+  });
+
+  it('maps SDK AbortErrors (our deadline) to a timeout, not a mystery abort', async () => {
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    GoogleGenAI.mockImplementation(() => ({
+      models: { generateContent: vi.fn().mockRejectedValue(abortErr) },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('timeout');
+    expect(err.message).toMatch(/timed out/i);
+  });
+
+  it('reports token-budget starvation (thinking models, empty text) distinctly', async () => {
+    GoogleGenAI.mockImplementation(() => ({
+      models: {
+        generateContent: vi.fn().mockResolvedValue({
+          text: undefined,
+          candidates: [{ finishReason: 'MAX_TOKENS' }],
+        }),
+      },
+    }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err.kind).toBe('provider');
+    expect(err.message).toMatch(/token budget|token limit/i);
   });
 
   it('reports safety blocks and empty responses instead of pretending success', async () => {

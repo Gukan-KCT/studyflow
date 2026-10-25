@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { logger } from '../logger.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { encryptSecret, secretHint } from '../services/crypto.js';
 import { resolveAiConfig, AI_PROVIDERS } from '../services/ai/config.js';
@@ -79,13 +80,15 @@ settingsRouter.put('/settings/ai', async (req, res, next) => {
  * tests. Returns latency and a useful message; never echoes the key.
  */
 settingsRouter.post('/settings/ai/test', async (req, res, next) => {
+  const started = Date.now();
   try {
     const cfg = await resolveAiConfig(req.user.id);
-    const started = Date.now();
     const { text } = await chatCompletion({
       ...cfg,
       messages: [{ role: 'user', content: 'Reply with exactly the word: OK' }],
-      maxTokens: 16,
+      // Thinking-capable models can burn very small budgets on internal
+      // reasoning before emitting any text; 64 keeps the probe tiny but safe.
+      maxTokens: 64,
       temperature: 0,
       timeoutMs: 30_000,
     });
@@ -98,8 +101,24 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
     });
   } catch (err) {
     if (err?.kind || err?.status >= 500) {
-      // Provider/network problems are expected test outcomes, not server faults
-      return res.json({ ok: false, error: err.message });
+      // Provider/network problems are expected test outcomes, not server
+      // faults. kind + elapsedMs let the UI distinguish timeout / network /
+      // auth / model / quota at a glance. The adapter scrubs secrets before
+      // the message reaches here; the log line is for server-side diagnosis.
+      const elapsedMs = Date.now() - started;
+      logger.warn('ai connection test failed', {
+        userId: req.user.id,
+        kind: err.kind ?? 'provider',
+        status: err.status,
+        elapsedMs,
+        message: err.message, // already key-scrubbed by the provider adapter
+      });
+      return res.json({
+        ok: false,
+        error: err.message,
+        kind: err.kind ?? 'provider',
+        elapsedMs,
+      });
     }
     next(err);
   }
