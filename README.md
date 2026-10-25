@@ -1,0 +1,112 @@
+# StudyFlow
+
+A RemNote-inspired personal AI study platform. Upload study documents (PDF, DOCX, PPTX, TXT/MD), generate compact/detailed AI summaries, create and review flashcards with spaced repetition, take auto-graded quizzes, and chat with an AI tutor that answers **only from your document** with page citations.
+
+Built for single-user local use first, with a clear path to secure online deployment.
+
+## Stack
+
+- **Frontend:** React 19 + Vite + Tailwind CSS v4 + TanStack Query + React Router
+- **Backend:** Node.js + Express REST API + Zod validation
+- **Database:** PostgreSQL with Prisma migrations (full-text search via `tsvector` + GIN; retrieval is isolated in one module so pgvector can be added later without rewrites)
+- **Storage:** pluggable driver — local filesystem or any S3-compatible bucket (AWS S3, MinIO, R2)
+- **AI:** backend-only provider adapter for OpenAI, Anthropic, and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio, Azure, …)
+
+## Security model
+
+- AI API keys are stored **encrypted at rest** (AES-256-GCM) with a master key from `APP_ENCRYPTION_KEY`; the browser only ever sees a masked hint like `…3456`.
+- All AI calls run server-side — keys never reach frontend JavaScript.
+- Uploads are validated by extension **and** magic-byte content sniffing, size-limited, and stored under server-generated keys (path traversal impossible by construction).
+- Every record is scoped to the authenticated owner; cross-user access returns 404.
+- Session cookies are httpOnly + SameSite=Lax (Secure in production).
+- Expensive endpoints (AI generation, uploads, auth) are rate-limited.
+- **Do not expose the app publicly without adding authentication-hardening and HTTPS.** The built-in account system is single-user oriented; see *Deployment* below.
+
+## Project layout
+
+```
+├── client/                 # React SPA (Vite, Tailwind v4)
+│   └── src/
+│       ├── pages/          # Dashboard, Library, DocumentPage, Review, Progress, Settings
+│       └── components/     # PDF viewer, upload modal, summaries/flashcards/quizzes/tutor tabs, UI kit
+├── server/
+│   ├── prisma/             # schema + migrations (incl. FTS tsvector column & GIN index)
+│   └── src/
+│       ├── routes/         # auth, subjects, documents, settings, summaries, decks, quizzes, chat, progress
+│       └── services/       # storage (local/S3), extraction (pdf/docx/pptx/txt), chunker,
+│                           # retrieval (FTS, pgvector-ready), srs (SM-2-lite), ai/ (provider, tasks)
+├── scripts/                # embedded-Postgres runner, fixtures & mock-AI dev tools
+├── deploy/nginx.conf       # reverse-proxy config for the web container
+├── docker-compose.yml      # db + api + web for self-hosting
+└── Dockerfile.server / Dockerfile.client
+```
+
+## Local development (no Docker required)
+
+Node.js 18+ (22 recommended). No Postgres install needed — a real PostgreSQL 17 server is downloaded and run locally by `embedded-postgres`.
+
+```bash
+# 1. Install dependencies (all workspaces)
+npm install
+
+# 2. Create your env file
+cp .env.example .env
+#    then set:
+#    - JWT_SECRET:            node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+#    - APP_ENCRYPTION_KEY:    node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+# 3. Start the database, apply migrations, and run everything:
+npm run dev            # db + api (port 4000) + web (port 5173) together
+# or piecewise:
+npm run dev:db         # PostgreSQL on :5432 (data in .local-pg/, survives restarts)
+npm run migrate        # apply Prisma migrations
+npm run dev:server     # API on :4000
+npm run dev:client     # web on :5173 (proxies /api to :4000)
+```
+
+Then open **http://localhost:5173**, create an account, add your AI key in **Settings** (Test connection verifies it), and upload a document.
+
+### Useful commands
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | db + api + web with auto-reload |
+| `npm run migrate` | apply migrations (dev) |
+| `npm run migrate:deploy` | apply migrations (CI/production) |
+| `npm test` | unit tests (chunker, SRS scheduling, crypto, extraction, AI schemas) |
+| `npm run build` | production client build |
+| `npm run db:studio` | Prisma Studio DB browser |
+| `node scripts/make-fixtures.mjs` | generate sample PDF/DOCX/PPTX/TXT into `.fixtures/` |
+| `node scripts/mock-ai-server.mjs` | OpenAI-compatible mock on :4010 for offline dev |
+
+### Dev AI without a real key
+
+Point Settings at the mock provider: Provider *OpenAI-compatible*, Base URL `http://localhost:4010/v1`, Model `mock-model`, API key `sk-test-abcdef123456`. The mock returns summary/flashcard/quiz/grading/tutor-shaped responses.
+
+## Deployment (Docker Compose)
+
+```bash
+cp .env.example .env   # set JWT_SECRET, APP_ENCRYPTION_KEY, POSTGRES_PASSWORD, APP_URL
+docker compose up --build -d
+# app on http://localhost:8080 — nginx serves the SPA and proxies /api
+```
+
+- **Persistent data:** `db-data` volume (PostgreSQL) and `file-storage` volume (uploaded files). Migrations run automatically on server start (`prisma migrate deploy`).
+- **S3 storage:** set `STORAGE_DRIVER=s3` plus `S3_*` variables; the file volume becomes unnecessary.
+- **HTTPS (required for public deployment):** terminate TLS in front of the `web` service (Caddy, Traefik, or a cloud load balancer). With `NODE_ENV=production` the session cookie is `Secure`, and Helmet/CORS defaults tighten accordingly. Behind a proxy the API trusts `X-Forwarded-*`.
+- **Secrets:** supply `JWT_SECRET` / `APP_ENCRYPTION_KEY` via your orchestrator's secret manager in production; never commit `.env` (gitignored). If `APP_ENCRYPTION_KEY` is lost, stored AI keys cannot be decrypted (users re-enter them).
+- **Hardening checklist before going public:** HTTPS only, strong unique `JWT_SECRET`, rate limits reviewed, database backups, and — since this app was designed single-user-first — consider running it behind an authenticating proxy or extending the auth layer before multi-user exposure.
+
+## Design notes
+
+- **Retrieval is pgvector-ready.** `server/src/services/retrieval.js` is the only file that knows how documents are searched; it returns scored chunks. Adding semantic search later means blending an embedding-column cosine ranking into that one module — no route or UI changes.
+- **Long documents are never sent in one blind request.** Summaries, flashcards and quizzes process chunk batches (map) and merge partial results (reduce) under strict character budgets.
+- **AI output is schema-validated** (Zod) before persistence; invalid model responses are retried per-batch or reported honestly, never silently dropped.
+- **Scanned PDFs are reported honestly** with a `NEEDS_OCR` status — OCR is not available, and the app says so instead of pretending success.
+- **Quiz answers never leak.** Correct indices and reference answers are stripped from pre-submission API responses; grading happens server-side.
+
+## What's tested
+
+`npm test` (33 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, and the flashcard/quiz Zod schemas. API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
+
+**Known gaps / future work:** automated end-to-end browser test suite (manual verification only so far), password-change UI (endpoint exists), OCR integration, background job queue for very large uploads (currently processed inline per upload), multi-user hardening pass, i18n.

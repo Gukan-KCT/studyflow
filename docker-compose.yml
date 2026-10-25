@@ -1,0 +1,53 @@
+# Local/self-hosted deployment: PostgreSQL + API + nginx-served web client.
+# Requires a .env file (see .env.example). In production, put HTTPS in front of
+# the `web` service (Caddy/Traefik/your load balancer) — cookies are marked
+# Secure automatically when the API runs with NODE_ENV=production.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-studyflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-studyflow}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-studyflow} -d ${POSTGRES_DB:-studyflow}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-studyflow}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-studyflow}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?set APP_ENCRYPTION_KEY in .env}
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      STORAGE_LOCAL_PATH: /app/server/storage
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      # When STORAGE_DRIVER=s3, provide S3_* variables instead of the volume below
+    volumes:
+      - file-storage:/app/server/storage
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.client
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  file-storage:

@@ -2,10 +2,11 @@
  * Split extracted text into overlapping chunks with page/slide metadata.
  *
  * Strategy: concatenate page texts with separators while recording each page's
- * byte range, then window across the joined text. This keeps overlap simple and
- * makes pageStart/pageEnd for every chunk exact (a chunk spanning a page break
- * reports both pages). Non-PDF/DOCX documents (no pages) come through as a
- * single null-page flow and pageStart/pageEnd stay null — the UI hides them.
+ * byte range, then window across the joined text with a cursor that always
+ * advances to (end - overlap), so sentence-boundary pullbacks can never create
+ * gaps between chunks. A chunk spanning a page break reports both pages;
+ * pageless documents come through as a single null-page flow and pageStart/
+ * pageEnd stay null (the UI hides them).
  */
 export function chunkText(pages, text, { maxLen = 1200, overlap = 150 } = {}) {
   const normalized = pages?.length ? pages : [{ page: null, text: text || '' }];
@@ -28,26 +29,28 @@ export function chunkText(pages, text, { maxLen = 1200, overlap = 150 } = {}) {
   };
 
   const chunks = [];
-  const step = Math.max(1, maxLen - overlap);
-  for (let start = 0; start < full.length; start += step) {
-    let end = Math.min(start + maxLen, full.length);
+  const safeOverlap = Math.min(overlap, Math.floor(maxLen / 2));
+  let cursor = 0;
+  while (cursor < full.length) {
+    let end = Math.min(cursor + maxLen, full.length);
     if (end < full.length) {
       // Prefer breaking at a sentence/paragraph boundary inside the last 40%.
-      const slice = full.slice(start, end);
+      const slice = full.slice(cursor, end);
       const brk = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf('. '));
-      if (brk > maxLen * 0.6) end = start + brk + 1;
+      if (brk > maxLen * 0.6) end = cursor + brk + 1;
     }
-    const content = full.slice(start, end).trim();
+    const content = full.slice(cursor, end).trim();
     if (content.length >= 20) {
       chunks.push({
         idx: chunks.length,
         content,
-        pageStart: pageAt(start),
-        pageEnd: pageAt(Math.max(start, end - 1)),
+        pageStart: pageAt(cursor),
+        pageEnd: pageAt(Math.max(cursor, end - 1)),
         charCount: content.length,
       });
     }
     if (end >= full.length) break;
+    cursor = Math.max(cursor + 1, end - safeOverlap);
   }
   return chunks;
 }
