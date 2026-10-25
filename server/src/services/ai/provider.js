@@ -142,6 +142,29 @@ function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
 
 async function fetchJson(url, options) {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, ...init } = options;
+  // HARD outer deadline: on some platforms (observed on Windows/undici) a
+  // socket can ignore AbortController cancellation and hang forever. Racing
+  // the whole request against timeout+5s guarantees the caller always gets a
+  // rejection, even when the in-request abort never propagates.
+  return Promise.race([
+    fetchJsonInner(url, { timeoutMs, ...init }),
+    new Promise((_, reject) =>
+      setTimeout(
+        () =>
+          reject(
+            new AiProviderError(
+              'The AI provider connection was terminated after the request deadline (the socket ignored cancellation)',
+              { status: 504, kind: 'timeout' }
+            )
+          ),
+        timeoutMs + 5_000
+      )
+    ),
+  ]);
+}
+
+async function fetchJsonInner(url, options) {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...init } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -247,15 +270,27 @@ function normalizeGeminiError(err, apiKey) {
   });
 }
 
+/** Combined message payload size in characters (no content stored). */
+function payloadChars(messages, system) {
+  let n = (system ?? '').length;
+  for (const m of messages ?? []) n += (m?.content ?? '').length;
+  return n;
+}
+
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
 async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta }) {
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const payloadSize = payloadChars(messages, system);
   const contents = messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
 
-  const attempt = async () => {
+  // One retry, only for transient failures that answered QUICKLY. A slow
+  // first attempt (stall that hit the deadline, late 503) surfaces its real
+  // reason immediately; auth/config/quota/model errors are never retried.
+  const maxAttempts = 2;
+  for (let attemptNo = 1; ; attemptNo++) {
     const requestId = newRequestId();
     const startedAt = Date.now();
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
@@ -263,20 +298,18 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
 
     try {
       // Single deadline: reject with the clear timeout reason FIRST, then
-      // abort the socket. (A previous version raced an abort timer against a
-      // reject timer — the abort's microtask always won and every timeout
-      // surfaced as a misleading "request was aborted".)
+      // abort the socket (never a misleading "request was aborted").
       const response = await new Promise((resolve, reject) => {
-      const deadline = setTimeout(() => {
-        reject(
-          new AiProviderError(
-            `Gemini did not respond within ${Math.round(timeout / 1000)}s. The endpoint or model may be overloaded ` +
-              `(Google reports high demand on some models at times) — try again shortly or select a different model in Settings`,
-            { status: 504, kind: 'timeout' }
-          )
-        );
-        controller.abort(); // release the hung socket after the rejection won
-      }, timeout);
+        const deadline = setTimeout(() => {
+          reject(
+            new AiProviderError(
+              `Gemini did not respond within ${Math.round(timeout / 1000)}s. The endpoint or model may be overloaded ` +
+                '(Google reports high demand on some models at times) — try again shortly or select a different model in Settings',
+              { status: 504, kind: 'timeout' }
+            )
+          );
+          controller.abort(); // release the hung socket after the rejection won
+        }, timeout);
         ai.models
           .generateContent({
             model,
@@ -326,34 +359,24 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         requestId,
         latencyMs: Date.now() - startedAt,
         usage: extractUsage('gemini', response?.usageMetadata),
+        attemptNo,
+        batchChars: payloadSize,
       });
       return { text: response.text, model: response.modelVersion ?? model };
-    } catch (err) {
-      const normalized = err instanceof AiProviderError ? err : normalizeGeminiError(err, apiKey);
+    } catch (rawErr) {
+      // Normalize SDK/network errors so retries and telemetry see AiProviderError
+      const err = rawErr instanceof AiProviderError ? rawErr : normalizeGeminiError(rawErr, apiKey);
       await trackUsage({
         ...meta,
         provider: 'gemini',
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
-        error: normalized,
+        error: err,
+        attemptNo,
+        batchChars: payloadSize,
       });
-      throw normalized;
-    }
-  };
-
-  // One retry, and only for transient failures that answered QUICKLY (network
-  // hiccup, fast 502/503). A slow first attempt — including a stall that hit
-  // the deadline, or a 503 that arrived late — surfaces its real reason
-  // immediately instead of burning the whole budget on a doomed retry.
-  // Auth/config/quota/model errors are never retried.
-  const maxAttempts = 2;
-  for (let attemptNo = 1; ; attemptNo++) {
-    const attemptStarted = Date.now();
-    try {
-      return await attempt();
-    } catch (err) {
-      const elapsed = Date.now() - attemptStarted;
+      const elapsed = Date.now() - startedAt;
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
       if (attemptNo >= maxAttempts || !retryable) throw err;
@@ -361,12 +384,13 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
     }
   }
 }
+
 /**
  * Unified chat request across providers. Returns { text, model }.
  * `json: true` asks for structured JSON output where the provider supports it
  * (OpenAI response_format / Gemini responseMimeType); callers still validate.
  */
-export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta }) {
+export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort }) {
   // Validation failures happen BEFORE any provider request — never logged.
   if (!apiKey) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
@@ -407,6 +431,8 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         requestId,
         latencyMs: Date.now() - startedAt,
         usage: extractUsage(provider, data?.usage),
+        attemptNo: 1,
+        batchChars: payloadChars(messages, system),
       });
       return { text, model: data.model ?? model };
     } catch (err) {
@@ -417,6 +443,8 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         requestId,
         latencyMs: Date.now() - startedAt,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
+        attemptNo: 1,
+        batchChars: payloadChars(messages, system),
       });
       throw err;
     }
@@ -441,6 +469,10 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         model,
         temperature,
         max_tokens: maxTokens,
+        // Reasoning models (OpenAI-compatible gateways): control thinking
+        // separately from the output allowance so reasoning doesn't silently
+        // consume the visible-answer budget.
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         ...(json ? { response_format: { type: 'json_object' } } : {}),
         messages: [
           ...(system ? [{ role: 'system', content: system }] : []),
@@ -467,6 +499,8 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         requestId,
         latencyMs: Date.now() - attemptStarted,
         usage: extractUsage(provider, data?.usage),
+        attemptNo,
+        batchChars: payloadChars(messages, system),
       });
       return { text, model: data.model ?? model };
     } catch (err) {
@@ -478,6 +512,8 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         requestId,
         latencyMs: elapsed,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
+        attemptNo,
+        batchChars: payloadChars(messages, system),
       });
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));

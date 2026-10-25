@@ -93,6 +93,9 @@ model AiUsageLog {
   latencyMs Int
   costUsd   Float? // estimate from the local pricing table; null when unknown
 
+  attemptNo  Int   @default(1) // 1-based: 2+ marks a retried attempt
+  batchChars Int?  // combined message payload size (no content stored)
+
   createdAt DateTime @default(now())
 
   @@index([userId, createdAt])

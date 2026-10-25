@@ -2,7 +2,9 @@ import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing } from './mapreduce.js';
+export { batchSignature };
 import { newOperationId } from '../usage.js';
+import { effectiveMapCharLimit } from './config.js';
 import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '../documentSource.js';
 
 /**
@@ -24,7 +26,7 @@ const PROMPTS = {
       '- A 2-4 sentence overview paragraph\n' +
       '- A "## Key Points" section with 5-8 concise bullets capturing the essentials\n' +
       'Be brief but precise. Keep technical terms in **bold**. Total under 250 words.',
-    maxTokens: 800,
+    maxTokens: 4096,
   },
   DETAILED: {
     instruction:
@@ -34,7 +36,7 @@ const PROMPTS = {
       '- Preserve definitions, formulas, names, numbers and examples; bold key terms\n' +
       '- Close with "## Things to Remember" (5-8 bullets)\n' +
       'Be thorough — this replaces re-reading the source.',
-    maxTokens: 2500,
+    maxTokens: 8192,
   },
 };
 
@@ -46,74 +48,184 @@ function formatChunkForPrompt(chunk, unit) {
   return `${label}${chunk.content}`;
 }
 
-async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta }) {
+async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta, reasoningEffort }) {
   const joined = texts.join('\n\n---\n\n');
-  // Some gateways intermittently drop large request bodies and answer with
-  // "no content was provided". Retry such ungrounded answers a couple of
-  // times before surfacing the error; rate limits remain paced inside.
-  const maxUngroundedRetries = 2;
+  // Flaky-gateway resilience: retry a LIMITED number of times with backoff for
+  // transient failure classes — timeouts (observed non-deterministic stalls),
+  // network errors, provider hiccups, empty replies (reasoning budget) and
+  // ungrounded answers. Permanent errors (auth / rate-limit-after-pacing /
+  // model) are NEVER retried here. Rate limits are waited out inside
+  // callWithPacing before any of this applies.
+  const maxRetries = 2;
+  const retryableKind = (err) => ['timeout', 'network', 'provider'].includes(err?.kind);
+
   for (let attempt = 0; ; attempt++) {
-    const { text } = await callWithPacing(
-      () =>
-        chatCompletion({
-          ...cfg,
-          system:
-            'You are an expert study assistant. You summarize academic material faithfully — ' +
-            'never invent facts, and only use the provided content.',
-          messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
-          maxTokens,
-          temperature: 0.3,
-          meta,
-        }),
-      stage
-    );
+    let text;
+    try {
+      ({ text } = await callWithPacing(
+        () =>
+          chatCompletion({
+            ...cfg,
+            system:
+              'You are an expert study assistant. You summarize academic material faithfully — ' +
+              'never invent facts, and only use the provided content.',
+            messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
+            maxTokens,
+            temperature: 0.3,
+            meta,
+            reasoningEffort,
+            timeoutMs: 180_000, // slow gateways: typical 45-65s, observed outliers past 120s
+          }),
+        stage
+      ));
+    } catch (err) {
+      if (attempt < maxRetries && retryableKind(err)) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); // backoff
+        continue;
+      }
+      if (!err.stage) err.stage = stage;
+      throw err;
+    }
+
     const trimmed = text.trim();
     try {
+      if (trimmed.length < 20) {
+        // Reasoning models can exhaust max_tokens before emitting any text
+        const err = new Error('The model returned an empty response — likely spent its token budget on reasoning. Retry, or raise the model token budget');
+        err.kind = 'provider';
+        err.stage = stage;
+        throw err;
+      }
       // Never trust a model that claims it received no content
       assertGrounded(trimmed, stage ?? 'summary');
+      // The reply must actually reflect the source text it was given
+      if (texts.length > 0 && joined.length > 400) {
+        assertGroundedVocabulary(trimmed, texts, { minHits: 1, context: stage ?? 'summary' });
+      }
       return trimmed;
     } catch (err) {
-      if (attempt < maxUngroundedRetries) continue; // gateway flake — try again
+      if (attempt < maxRetries && retryableKind(err)) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); // backoff
+        continue;
+      }
       throw err;
     }
   }
 }
 
-async function reducePartials(partials, { instruction, cfg, maxTokens, stage, meta }) {
+/**
+ * Combine partial summaries into the final one via bounded, resumable passes.
+ * Each pass's results are persisted through combineState.get/set (keyed by a
+ * content signature of the exact inputs), so a stalled pass costs only itself
+ * on retry — completed combine work is never repeated.
+ */
+export async function reducePartials(
+  partials,
+  { instruction, cfg, maxTokens, stage, meta, batchCharLimit, reasoningEffort, combineState }
+) {
   if (partials.length === 1) return partials[0];
-  // Batch partials under the char budget; recurse until one summary remains
-  const batches = [];
-  let current = [];
-  let size = 0;
-  for (const p of partials) {
-    if (current.length && size + p.length > MAP_CHAR_LIMIT) {
-      batches.push(current);
-      current = [];
-      size = 0;
-    }
-    current.push(p);
-    size += p.length;
-  }
-  if (current.length) batches.push(current);
 
-  const reduceInstruction =
-    'Combine the following partial summaries of one document into a single coherent summary.\n' +
-    'Merge duplicates, keep every distinct key fact, and follow the same output format:\n' +
-    instruction;
-  const combined = [];
-  let reduceRound = 1;
-  for (const batch of batches) {
-    combined.push(
-      await summarizeTexts(batch.map((p) => `Partial summary:\n${p}`), {
-        instruction: reduceInstruction,
-        cfg,
-        maxTokens,
-        stage: `${stage} (combine pass ${reduceRound++} of ${batches.length})`,
-      })
-    );
+  let texts = partials;
+  let level = 0;
+  while (texts.length > 1) {
+    // Plan this level's batches under the char budget
+    const batches = [];
+    let current = [];
+    let size = 0;
+    for (const p of texts) {
+      if (current.length && size + p.length > batchCharLimit) {
+        batches.push(current);
+        current = [];
+        size = 0;
+      }
+      current.push(p);
+      size += p.length;
+    }
+    if (current.length) batches.push(current);
+
+    const reduceInstruction =
+      'Combine the following partial summaries of one document into a single coherent summary.\n' +
+      'Merge duplicates, keep every distinct key fact, and follow the same output format:\n' +
+      instruction;
+
+    const combined = [];
+    for (let i = 0; i < batches.length; i++) {
+      const batchTexts = batches[i];
+      // Checkpoint lookup: reuse a completed combine result when the exact
+      // inputs (content + provider + model) are unchanged.
+      let text = combineState?.get?.(level, i, batchTexts);
+      if (!text) {
+        try {
+          text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
+            instruction: reduceInstruction,
+            cfg,
+            maxTokens,
+            stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
+            meta,
+            reasoningEffort,
+          });
+        } catch (err) {
+          // Adaptive sub-split: a specific group can repeatedly stall or blow
+          // the reasoning budget (observed content-dependent on some gateways).
+          // Halve the group — at a paragraph boundary for single texts — and
+          // combine the halves instead, guaranteeing forward progress.
+          if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0) {
+            const half = splitGroup(batchTexts);
+            if (half) {
+              text = await reducePartials(half, {
+                instruction: reduceInstruction,
+                cfg,
+                maxTokens,
+                stage: `${stage} (sub-split)`,
+                meta,
+                batchCharLimit,
+                reasoningEffort,
+                combineState,
+              });
+              combineState?.set?.(level, i, batchTexts, text);
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
+        if (text) combineState?.set?.(level, i, batchTexts, text);
+      }
+      combined.push(text);
+    }
+    texts = combined;
+    level += 1;
   }
-  if (combined.length === 1) return combined[0];
-  return reducePartials(combined, { instruction, cfg, maxTokens, stage, meta });
+  return texts[0];
+}
+
+/**
+ * Split a failing group into two smaller groups. Multi-text groups split at
+ * the midpoint; single texts split at a paragraph boundary near the middle
+ * (their content is only used as combine input, so the cut is safe).
+ */
+function splitGroup(texts) {
+  if (texts.length > 1) {
+    const mid = Math.ceil(texts.length / 2);
+    return [texts.slice(0, mid), texts.slice(mid)];
+  }
+  const single = texts[0] ?? '';
+  if (single.length < 800) return null; // too small to benefit; surface the error
+  const paras = single.split(/\n\n+/);
+  if (paras.length < 2) return null;
+  let acc = 0;
+  let cut = 1;
+  for (let i = 0; i < paras.length - 1; i++) {
+    acc += paras[i].length;
+    if (acc >= single.length / 2) {
+      cut = i + 1;
+      break;
+    }
+  }
+  const a = paras.slice(0, cut).join('\n\n');
+  const b = paras.slice(cut).join('\n\n');
+  return [a, b].filter((t) => t.trim().length > 0);
 }
 
 /** Persist resumable per-batch state under the DETAILED summary row. */
@@ -145,11 +257,16 @@ export async function generateSummary({ userId, documentId, kind }) {
       maxTokens,
       stage: 'summarizing the document',
       meta,
+      reasoningEffort: 'medium',
     });
   } else {
     // Map: summarize chunk batches with resumable partials; Reduce: merge.
     const texts = chunks.map((c) => formatChunkForPrompt(c, unit));
-    const batches = buildBatches(texts, MAP_CHAR_LIMIT);
+    // Provider-aware batch size: gateways that drop large bodies (Darkbloom)
+    // get much smaller batches; configurable via AI_MAP_CHAR_LIMIT /
+    // DARKBLOOM_MAP_CHAR_LIMIT.
+    const batchCharLimit = effectiveMapCharLimit(cfg);
+    const batches = buildBatches(texts, batchCharLimit);
 
     // Resume state: reuse partial results whose input signature still matches
     // (provider + model + exact batch contents). A provider/model switch or
@@ -160,7 +277,7 @@ export async function generateSummary({ userId, documentId, kind }) {
     });
     let state =
       existingRow?.partials && existingRow.partials.provider === cfg.provider && existingRow.partials.model === cfg.model
-        ? { ...existingRow.partials, batches: { ...(existingRow.partials.batches ?? {}) } }
+        ? { ...existingRow.partials, batches: { ...(existingRow.partials.batches ?? {}) }, total: batches.length }
         : { provider: cfg.provider, model: cfg.model, total: batches.length, batches: {} };
 
     const mapInstruction =
@@ -177,9 +294,10 @@ export async function generateSummary({ userId, documentId, kind }) {
         text = await summarizeTexts(batchTexts, {
           instruction: mapInstruction,
           cfg,
-          maxTokens: 1200,
+          maxTokens: 4096,
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
           meta,
+          reasoningEffort: 'medium',
         });
         state.batches[i] = { sig, text };
         // Persist after every successful batch so rate limits / crashes resume
@@ -188,12 +306,35 @@ export async function generateSummary({ userId, documentId, kind }) {
       partialTexts.push(text);
     }
 
+    // Combine passes checkpoint through the same partials row: each completed
+    // group persists immediately, so stalled runs resume at the exact group.
+    const combineSig = batchSignature(partialTexts, cfg.provider, cfg.model);
+    const combineState = {
+      get(level, idx, batchTexts) {
+        const sig = batchSignature(batchTexts, cfg.provider, cfg.model);
+        return state.combine?.sig === combineSig && state.combine?.levels?.[level]?.[idx]?.sig === sig
+          ? state.combine.levels[level][idx].text
+          : null;
+      },
+      set(level, idx, batchTexts, text) {
+        state.combine = state.combine?.sig === combineSig ? state.combine : { sig: combineSig, levels: {} };
+        state.combine.levels[level] = state.combine.levels[level] ?? {};
+        state.combine.levels[level][idx] = {
+          sig: batchSignature(batchTexts, cfg.provider, cfg.model),
+          text,
+        };
+        persistPartials(documentId, userId, state);
+      },
+    };
     content = await reducePartials(partialTexts, {
       instruction,
       cfg,
       maxTokens,
       stage: 'combining batch summaries',
       meta,
+      batchCharLimit,
+      reasoningEffort: 'low',
+      combineState,
     });
   }
 

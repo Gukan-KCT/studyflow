@@ -12,6 +12,21 @@ export const PROVIDER_DEFAULT_BASE_URLS = {
 };
 
 /**
+ * Per-provider character budget for document map batches. Gateways that
+ * intermittently drop large request bodies (observed with
+ * api.darkbloom.dev/v1) get a much smaller default so each request stays well
+ * inside reliable territory. Override via env for tuning without code changes.
+ */
+const DEFAULT_MAP_CHAR_LIMIT = Number(process.env.AI_MAP_CHAR_LIMIT) || 12_000;
+const DARKBLOOM_MAP_CHAR_LIMIT = Number(process.env.DARKBLOOM_MAP_CHAR_LIMIT) || 4_000;
+
+export function effectiveMapCharLimit({ provider, baseUrl } = {}) {
+  const url = String(baseUrl ?? '');
+  if (/darkbloom/i.test(url)) return DARKBLOOM_MAP_CHAR_LIMIT;
+  return DEFAULT_MAP_CHAR_LIMIT;
+}
+
+/**
  * Resolve the effective AI config for a user: their saved Settings (key stored
  * encrypted) with environment defaults as fallback. The plaintext key exists
  * only inside the server process, never in any API response.

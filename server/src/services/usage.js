@@ -105,6 +105,8 @@ export async function trackUsage(record) {
         tokensEstimated: false, // provider-reported only; we never estimate
         latencyMs: Math.max(0, Math.round(latencyMs ?? 0)),
         costUsd: estimateCostUsd(provider, model, tokens),
+        attemptNo: record.attemptNo ?? 1,
+        batchChars: record.batchChars ?? null,
       },
     });
   } catch (err) {
