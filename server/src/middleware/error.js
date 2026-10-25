@@ -34,6 +34,16 @@ export function errorHandler(err, req, res, _next) {
     return res.status(413).json({ error: { message: 'Upload too large' } });
   }
 
+  if (err?.name === 'MulterError') {
+    const messages = {
+      LIMIT_UNEXPECTED_FILE: 'Unexpected file field — use "file"',
+      LIMIT_FILE_COUNT: 'Only one file can be uploaded at a time',
+    };
+    return res
+      .status(400)
+      .json({ error: { message: messages[err.code] ?? `Upload failed: ${err.code}` } });
+  }
+
   const errorId = crypto.randomUUID();
   logger.error('unhandled error', { errorId, path: req.path, message: err?.message, stack: err?.stack });
   res.status(500).json({ error: { message: 'Internal server error', errorId } });

@@ -222,12 +222,15 @@ export function Tabs({ tabs, value, onChange, className }) {
           key={t.value}
           role="tab"
           aria-selected={value === t.value}
-          onClick={() => onChange(t.value)}
+          disabled={t.disabled}
+          title={t.disabled ? 'Arrives in an upcoming phase' : undefined}
+          onClick={() => !t.disabled && onChange(t.value)}
           className={clsx(
             '-mb-px whitespace-nowrap border-b-2 px-4 py-2.5 text-sm font-medium transition-colors',
-            value === t.value
+            t.disabled && 'cursor-not-allowed text-slate-300',
+            !t.disabled && value === t.value
               ? 'border-indigo-600 text-indigo-700'
-              : 'border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-700'
+              : !t.disabled && 'border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-700'
           )}
         >
           {t.label}

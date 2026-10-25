@@ -7,6 +7,8 @@ import { globalLimiter } from './middleware/rateLimit.js';
 import { notFoundHandler, errorHandler } from './middleware/error.js';
 import { healthRouter } from './routes/health.js';
 import { authRouter } from './routes/auth.js';
+import { subjectsRouter } from './routes/subjects.js';
+import { documentsRouter } from './routes/documents.js';
 
 export function createApp() {
   const app = express();
@@ -40,6 +42,8 @@ export function createApp() {
   app.use('/', healthRouter);
   app.use('/api', healthRouter);
   app.use('/api', authRouter);
+  app.use('/api', subjectsRouter);
+  app.use('/api', documentsRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
