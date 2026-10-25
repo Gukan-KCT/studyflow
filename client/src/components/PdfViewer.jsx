@@ -78,6 +78,19 @@ export default function PdfViewer({ documentId }) {
     return () => renderTaskRef.current?.cancel();
   }, [renderPage]);
 
+  // Citation jumps from the AI tutor
+  useEffect(() => {
+    const onJump = (e) => {
+      const page = Number(e.detail);
+      if (pdf && page >= 1 && page <= pdf.numPages) {
+        setPageNum(page);
+        setScale((s) => Math.max(s, 1)); // keep current zoom
+      }
+    };
+    window.addEventListener('sf:jump-page', onJump);
+    return () => window.removeEventListener('sf:jump-page', onJump);
+  }, [pdf]);
+
   if (error) return <ErrorState error={error} title="Could not open PDF" />;
   if (!pdf) return <Spinner label="Opening PDF…" />;
 

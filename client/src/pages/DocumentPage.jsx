@@ -11,6 +11,7 @@ import PdfViewer from '../components/PdfViewer.jsx';
 import SummariesTab from '../components/SummariesTab.jsx';
 import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
+import TutorTab from '../components/TutorTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal,
 } from '../components/ui.jsx';
@@ -211,7 +212,7 @@ export default function DocumentPage() {
           { value: 'summary', label: 'Summaries', disabled: !isReady },
           { value: 'flashcards', label: 'Flashcards', disabled: !isReady },
           { value: 'quiz', label: 'Quizzes', disabled: !isReady },
-          { value: 'tutor', label: 'AI Tutor', disabled: true },
+          { value: 'tutor', label: 'AI Tutor', disabled: !isReady },
         ]}
       />
 
@@ -246,6 +247,20 @@ export default function DocumentPage() {
       {tab === 'summary' && isReady && <SummariesTab document={doc} />}
       {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
       {tab === 'quiz' && isReady && <QuizzesTab document={doc} />}
+      {tab === 'tutor' && isReady && (
+        <TutorTab
+          document={doc}
+          onJumpToPage={(citation) => {
+            if (citation.page && isPdf) {
+              setTab('content');
+              // PdfViewer picks up the page via its own state; jump is best-effort
+              window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
+            } else {
+              setTab('content');
+            }
+          }}
+        />
+      )}
 
       <Modal
         open={confirmDelete}

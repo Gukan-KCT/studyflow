@@ -42,8 +42,8 @@ function buildReply(userContent) {
   if (/Summarize this PART/i.test(userContent)) {
     return '- Partial point A\n- Partial point B';
   }
-  if (/tutor|answer the student/i.test(userContent)) {
-    return 'Based on the provided excerpts, here is the answer with a [S1] citation.';
+  if (/cite them like \[S1\]|only these excerpts/i.test(userContent)) {
+    return 'The mitochondria is the powerhouse of the cell and produces ATP through cellular respiration [S1]. Photosynthesis converts light energy into chemical energy stored in glucose [S1].';
   }
   if (/grade the student/i.test(userContent)) {
     return JSON.stringify({ score: 1, feedback: 'Correct — matches the reference answer.' });
