@@ -11,6 +11,7 @@ import { subjectsRouter } from './routes/subjects.js';
 import { documentsRouter } from './routes/documents.js';
 import { settingsRouter } from './routes/settings.js';
 import { summariesRouter } from './routes/summaries.js';
+import { decksRouter } from './routes/decks.js';
 
 export function createApp() {
   const app = express();
@@ -48,6 +49,7 @@ export function createApp() {
   app.use('/api', documentsRouter);
   app.use('/api', settingsRouter);
   app.use('/api', summariesRouter);
+  app.use('/api', decksRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

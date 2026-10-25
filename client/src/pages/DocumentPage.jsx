@@ -9,6 +9,7 @@ import { api } from '../api.js';
 import PageShell from '../components/PageShell.jsx';
 import PdfViewer from '../components/PdfViewer.jsx';
 import SummariesTab from '../components/SummariesTab.jsx';
+import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal,
 } from '../components/ui.jsx';
@@ -207,7 +208,7 @@ export default function DocumentPage() {
         tabs={[
           { value: 'content', label: 'Document' },
           { value: 'summary', label: 'Summaries', disabled: !isReady },
-          { value: 'flashcards', label: 'Flashcards', disabled: true },
+          { value: 'flashcards', label: 'Flashcards', disabled: !isReady },
           { value: 'quiz', label: 'Quizzes', disabled: true },
           { value: 'tutor', label: 'AI Tutor', disabled: true },
         ]}
@@ -242,6 +243,7 @@ export default function DocumentPage() {
         </>
       )}
       {tab === 'summary' && isReady && <SummariesTab document={doc} />}
+      {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
 
       <Modal
         open={confirmDelete}
