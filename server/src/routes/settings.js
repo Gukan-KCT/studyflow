@@ -6,6 +6,7 @@ import { attachUser, requireAuth } from '../middleware/auth.js';
 import { encryptSecret, secretHint } from '../services/crypto.js';
 import { resolveAiConfig, AI_PROVIDERS } from '../services/ai/config.js';
 import { chatCompletion } from '../services/ai/provider.js';
+import { newOperationId } from '../services/usage.js';
 import { badRequest } from '../errors.js';
 
 export const settingsRouter = Router();
@@ -145,6 +146,7 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
       maxTokens: 64,
       temperature: 0,
       timeoutMs: 30_000,
+      meta: { userId: req.user.id, feature: 'connection-test', operationId: newOperationId() },
     });
     res.json({
       ok: true,

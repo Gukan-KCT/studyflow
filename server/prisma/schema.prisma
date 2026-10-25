@@ -65,6 +65,39 @@ model User {
   quizzes      Quiz[]
   attempts     QuizAttempt[]
   chatSessions ChatSession[]
+  usageLogs    AiUsageLog[]
+}
+
+model AiUsageLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @db.Uuid
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  operationId String // stable per logical operation (e.g. one summary generation)
+  requestId   String // distinct per provider attempt (retries get their own row)
+
+  provider    String // gemini | groq | openai | anthropic | openai-compatible
+  model       String
+  feature     String // summaries | flashcards | quizzes | grading | tutor | connection-test
+  status      String // success | error
+  errorKind   String? // auth | rate_limit | timeout | network | provider | empty
+
+  inputTokens  Int?
+  outputTokens Int?
+  totalTokens  Int?
+  cachedTokens  Int?
+  reasoningTokens Int?
+  // false = provider-reported usage metadata; we never estimate from length
+  tokensEstimated Boolean @default(false)
+
+  latencyMs Int
+  costUsd   Float? // estimate from the local pricing table; null when unknown
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, provider, createdAt])
+  @@index([userId, feature, createdAt])
 }
 
 model Settings {

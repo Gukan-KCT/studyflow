@@ -2,6 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing } from './mapreduce.js';
+import { newOperationId } from '../usage.js';
 
 /**
  * AI study tasks. Long documents are never sent in one blind request: text is
@@ -44,7 +45,7 @@ function formatChunkForPrompt(chunk, unit) {
   return `${label}${chunk.content}`;
 }
 
-async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage }) {
+async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta }) {
   const joined = texts.join('\n\n---\n\n');
   const { text } = await callWithPacing(
     () =>
@@ -56,13 +57,14 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage }) {
         messages: [{ role: 'user', content: `${instruction}\n\n<document>\n${joined}\n</document>` }],
         maxTokens,
         temperature: 0.3,
+        meta,
       }),
     stage
   );
   return text.trim();
 }
 
-async function reducePartials(partials, { instruction, cfg, maxTokens, stage }) {
+async function reducePartials(partials, { instruction, cfg, maxTokens, stage, meta }) {
   if (partials.length === 1) return partials[0];
   // Batch partials under the char budget; recurse until one summary remains
   const batches = [];
@@ -96,7 +98,7 @@ async function reducePartials(partials, { instruction, cfg, maxTokens, stage }) 
     );
   }
   if (combined.length === 1) return combined[0];
-  return reducePartials(combined, { instruction, cfg, maxTokens, stage });
+  return reducePartials(combined, { instruction, cfg, maxTokens, stage, meta });
 }
 
 /** Persist resumable per-batch state under the DETAILED summary row. */
@@ -128,6 +130,7 @@ export async function generateSummary({ userId, documentId, kind }) {
   const cfg = await resolveAiConfig(userId);
   const { instruction, maxTokens } = PROMPTS[kind];
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
+  const meta = { userId, feature: 'summaries', operationId: newOperationId() };
 
   let content;
   const totalChars = chunks.reduce((n, c) => n + c.content.length, 0);
@@ -137,6 +140,7 @@ export async function generateSummary({ userId, documentId, kind }) {
       cfg,
       maxTokens,
       stage: 'summarizing the document',
+      meta,
     });
   } else {
     // Map: summarize chunk batches with resumable partials; Reduce: merge.
@@ -171,6 +175,7 @@ export async function generateSummary({ userId, documentId, kind }) {
           cfg,
           maxTokens: 1200,
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
+          meta,
         });
         state.batches[i] = { sig, text };
         // Persist after every successful batch so rate limits / crashes resume
@@ -184,6 +189,7 @@ export async function generateSummary({ userId, documentId, kind }) {
       cfg,
       maxTokens,
       stage: 'combining batch summaries',
+      meta,
     });
   }
 

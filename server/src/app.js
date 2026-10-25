@@ -15,6 +15,7 @@ import { decksRouter } from './routes/decks.js';
 import { quizzesRouter } from './routes/quizzes.js';
 import { chatRouter } from './routes/chat.js';
 import { progressRouter } from './routes/progress.js';
+import { usageRouter } from './routes/usage.js';
 
 export function createApp() {
   const app = express();
@@ -43,6 +44,11 @@ export function createApp() {
 
   app.use(express.json({ limit: '5mb' }));
   app.use(cookieParser());
+  // API responses are per-user and dynamic — never cacheable by browsers
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
   app.use(globalLimiter);
 
   app.use('/', healthRouter);
@@ -56,6 +62,7 @@ export function createApp() {
   app.use('/api', quizzesRouter);
   app.use('/api', chatRouter);
   app.use('/api', progressRouter);
+  app.use('/api', usageRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

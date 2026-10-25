@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import {
-  LayoutDashboard, LibraryBig, GraduationCap, Brain, ChartLine, Settings, LogOut, Menu, X, Sparkles,
+  LayoutDashboard, LibraryBig, GraduationCap, Brain, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles,
 } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
 import { Badge } from './ui.jsx';
@@ -12,6 +12,7 @@ const nav = [
   { to: '/library', label: 'Library', icon: LibraryBig },
   { to: '/review', label: 'Review', icon: Brain },
   { to: '/progress', label: 'Progress', icon: ChartLine },
+  { to: '/usage', label: 'Usage', icon: Gauge },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 

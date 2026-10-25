@@ -10,6 +10,7 @@ import Library from './pages/Library.jsx';
 import DocumentPage from './pages/DocumentPage.jsx';
 import Review from './pages/Review.jsx';
 import Progress from './pages/Progress.jsx';
+import Usage from './pages/Usage.jsx';
 import Settings from './pages/Settings.jsx';
 
 function RequireAuth({ children }) {
@@ -40,6 +41,7 @@ export default function App() {
           <Route path="/library/:documentId" element={<DocumentPage />} />
           <Route path="/review" element={<Review />} />
           <Route path="/progress" element={<Progress />} />
+          <Route path="/usage" element={<Usage />} />
           <Route path="/settings" element={<Settings />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
+import { newOperationId } from '../usage.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -116,6 +117,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
       maxTokens: 3000,
       temperature: 0.5,
       json: true,
+      meta,
     });
     try {
       const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
@@ -160,6 +162,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 /** Grade a SHORT_ANSWER response against the reference answer. Returns {score, feedback}. */
 export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given }) {
   const cfg = await resolveAiConfig(userId);
+  const meta = { userId, feature: 'grading', operationId: newOperationId() };
   const { text } = await chatCompletion({
     ...cfg,
     system:
@@ -178,6 +181,7 @@ export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given 
     maxTokens: 300,
     temperature: 0.1,
     json: true,
+    meta,
   });
   try {
     const parsed = z

@@ -2,6 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { retrieveChunks } from '../retrieval.js';
+import { newOperationId } from '../usage.js';
 
 const MAX_CONTEXT_CHARS = 12_000;
 const MAX_HISTORY_MESSAGES = 8;
@@ -63,6 +64,7 @@ export async function tutorAnswer({ userId, documentId, question, history = [] }
 
   const cfg = await resolveAiConfig(userId);
   const { text } = await chatCompletion({
+    meta: { userId, feature: 'tutor', operationId: newOperationId() },
     ...cfg,
     system:
       'You are a precise study tutor. Answer ONLY from the numbered source excerpts provided. ' +

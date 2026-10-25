@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import { config } from '../../config.js';
 import { badGateway, badRequest } from '../../errors.js';
 import { PROVIDER_DEFAULT_BASE_URLS } from './config.js';
+import { trackUsage, extractUsage, newRequestId } from '../usage.js';
 
 /**
  * Backend-only AI provider adapter. API keys never reach the frontend; every
@@ -247,7 +248,7 @@ function normalizeGeminiError(err, apiKey) {
 }
 
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
-async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json }) {
+async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta }) {
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const contents = messages.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
@@ -255,6 +256,8 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
   }));
 
   const attempt = async () => {
+    const requestId = newRequestId();
+    const startedAt = Date.now();
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
     const controller = new AbortController();
 
@@ -316,10 +319,26 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         }
         throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
       }
+      await trackUsage({
+        ...meta,
+        provider: 'gemini',
+        model,
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        usage: extractUsage('gemini', response?.usageMetadata),
+      });
       return { text: response.text, model: response.modelVersion ?? model };
     } catch (err) {
-      if (err instanceof AiProviderError) throw err;
-      throw normalizeGeminiError(err, apiKey);
+      const normalized = err instanceof AiProviderError ? err : normalizeGeminiError(err, apiKey);
+      await trackUsage({
+        ...meta,
+        provider: 'gemini',
+        model,
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        error: normalized,
+      });
+      throw normalized;
     }
   };
 
@@ -347,37 +366,60 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
  * `json: true` asks for structured JSON output where the provider supports it
  * (OpenAI response_format / Gemini responseMimeType); callers still validate.
  */
-export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json }) {
+export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta }) {
+  // Validation failures happen BEFORE any provider request — never logged.
   if (!apiKey) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
 
   if (provider === 'gemini') {
-    return geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json });
+    return geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta });
   }
 
   if (provider === 'anthropic') {
-    const data = await fetchJson(`${baseUrl || 'https://api.anthropic.com'}/v1/messages`, {
-      method: 'POST',
-      providerLabel: 'Anthropic',
-      timeoutMs,
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
+    const requestId = newRequestId();
+    const startedAt = Date.now();
+    try {
+      const data = await fetchJson(`${baseUrl || 'https://api.anthropic.com'}/v1/messages`, {
+        method: 'POST',
+        providerLabel: 'Anthropic',
+        timeoutMs,
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: maxTokens,
+          temperature,
+          ...(system ? { system } : {}),
+          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+      const text = (data.content ?? [])
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n');
+      await trackUsage({
+        ...meta,
+        provider,
         model,
-        max_tokens: maxTokens,
-        temperature,
-        ...(system ? { system } : {}),
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
-      }),
-    });
-    const text = (data.content ?? [])
-      .filter((block) => block.type === 'text')
-      .map((block) => block.text)
-      .join('\n');
-    return { text, model: data.model ?? model };
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        usage: extractUsage(provider, data?.usage),
+      });
+      return { text, model: data.model ?? model };
+    } catch (err) {
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof AiProviderError ? err : { kind: 'network' },
+      });
+      throw err;
+    }
   }
 
   // openai + openai-compatible + groq share the chat-completions wire format.
@@ -413,13 +455,30 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxAttempts = 2;
   for (let attemptNo = 1; ; attemptNo++) {
+    const requestId = newRequestId();
     const attemptStarted = Date.now();
     try {
       const data = await attempt();
       const text = data.choices?.[0]?.message?.content ?? '';
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        latencyMs: Date.now() - attemptStarted,
+        usage: extractUsage(provider, data?.usage),
+      });
       return { text, model: data.model ?? model };
     } catch (err) {
       const elapsed = Date.now() - attemptStarted;
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        latencyMs: elapsed,
+        error: err instanceof AiProviderError ? err : { kind: 'network' },
+      });
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
       if (attemptNo >= maxAttempts || !retryable) throw err;

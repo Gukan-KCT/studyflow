@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
+import { newOperationId } from '../usage.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -83,6 +84,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   if (chunks.length === 0) throw new Error('Document has no extracted text to build flashcards from');
 
   const cfg = await resolveAiConfig(userId);
+  const meta = { userId, feature: 'flashcards', operationId: newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const target = Math.max(4, Math.min(30, cardCount));
   const batches = buildCardBatches(chunks);
@@ -111,6 +113,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
       maxTokens: 2000,
       temperature: 0.4,
       json: true,
+      meta,
     });
 
     try {
