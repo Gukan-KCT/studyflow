@@ -285,4 +285,27 @@ describe('chatCompletion — gemini provider', () => {
       expect(generateContent).toHaveBeenCalledTimes(1);
     }
   });
+
+  it('retries a FAST 503 but surfaces a slow 503 immediately (no budget burn)', async () => {
+    const overloaded = Object.assign(new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary."}}'), { httpStatus: 503 });
+
+    // Fast 503 then success → one retry is worth it
+    const fastThenOk = vi.fn().mockRejectedValueOnce(overloaded).mockResolvedValueOnce(geminiResponse('ok'));
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent: fastThenOk } }));
+    const ok = await chatCompletion(CFG);
+    expect(ok.text).toBe('ok');
+    expect(fastThenOk).toHaveBeenCalledTimes(2);
+
+    // Slow 503 (>= timeout/3 elapsed) → report immediately, no retry
+    const slow = vi.fn().mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 260));
+      throw overloaded;
+    });
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent: slow } }));
+    const err = await chatCompletion({ ...CFG, timeoutMs: 600 }).catch((e) => e);
+    expect(err.kind).toBe('provider');
+    expect(err.message).toMatch(/high demand|unavailable/);
+    expect(err.message).toMatch(/different model/);
+    expect(slow).toHaveBeenCalledTimes(1);
+  });
 });

@@ -218,9 +218,10 @@ function normalizeGeminiError(err, apiKey) {
       { status: 429, kind: 'rate_limit' }
     );
   }
-  if (status >= 500 || /overloaded|internal error|unavailable|deadline exceeded/i.test(message)) {
+  if (status >= 500 || /overloaded|internal error|unavailable|deadline exceeded|high demand/i.test(message)) {
     return new AiProviderError(
-      `Gemini is temporarily unavailable${message ? `: ${message.slice(0, 160)}` : ''} — try again shortly`,
+      `Gemini is temporarily unavailable${message ? `: ${message.slice(0, 160)}` : ''} — ` +
+        `try again shortly or select a different model in Settings`,
       { status: 502, kind: 'provider', transient: status === 503 || status === 502 }
     );
   }
@@ -248,16 +249,16 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
       // reject timer — the abort's microtask always won and every timeout
       // surfaced as a misleading "request was aborted".)
       const response = await new Promise((resolve, reject) => {
-        const deadline = setTimeout(() => {
-          reject(
-            new AiProviderError(
-              `Gemini did not respond within ${Math.round(timeout / 1000)}s — the endpoint is unreachable or too slow. ` +
-                `Check the base URL and network, then try again`,
-              { status: 504, kind: 'timeout' }
-            )
-          );
-          controller.abort(); // release the hung socket after the rejection won
-        }, timeout);
+      const deadline = setTimeout(() => {
+        reject(
+          new AiProviderError(
+            `Gemini did not respond within ${Math.round(timeout / 1000)}s. The endpoint or model may be overloaded ` +
+              `(Google reports high demand on some models at times) — try again shortly or select a different model in Settings`,
+            { status: 504, kind: 'timeout' }
+          )
+        );
+        controller.abort(); // release the hung socket after the rejection won
+      }, timeout);
         ai.models
           .generateContent({
             model,
@@ -307,15 +308,21 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
     }
   };
 
-  // One retry, and only for transient network hiccups (reset/timeout/DNS
-  // flake/provider 502-503). Auth, config, quota and model errors fail fast
-  // with their real reason instead of being retried blindly.
+  // One retry, and only for transient failures that answered QUICKLY (network
+  // hiccup, fast 502/503). A slow first attempt — including a stall that hit
+  // the deadline, or a 503 that arrived late — surfaces its real reason
+  // immediately instead of burning the whole budget on a doomed retry.
+  // Auth/config/quota/model errors are never retried.
   const maxAttempts = 2;
   for (let attemptNo = 1; ; attemptNo++) {
+    const attemptStarted = Date.now();
     try {
       return await attempt();
     } catch (err) {
-      if (attemptNo >= maxAttempts || !(err instanceof AiProviderError) || !err.transient) throw err;
+      const elapsed = Date.now() - attemptStarted;
+      const retryable =
+        err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
+      if (attemptNo >= maxAttempts || !retryable) throw err;
       await new Promise((resolve) => setTimeout(resolve, 750));
     }
   }
