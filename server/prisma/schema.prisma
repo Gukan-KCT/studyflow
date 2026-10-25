@@ -1,0 +1,334 @@
+// StudyFlow — Prisma schema (PostgreSQL)
+// Full-text search: the DocumentChunk.search_vector tsvector column and its GIN
+// index are managed via raw SQL in migrations (Prisma has no tsvector type) and
+// are queried through services/retrieval.js — the retrieval interface is
+// deliberately provider-agnostic so pgvector can replace/augment FTS later.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  READY
+  NEEDS_OCR // scanned PDF without extractable text; OCR not available
+  FAILED
+}
+
+enum SummaryKind {
+  COMPACT
+  DETAILED
+}
+
+enum ReviewRating {
+  AGAIN
+  HARD
+  GOOD
+  EASY
+}
+
+enum QuestionType {
+  MCQ
+  SHORT_ANSWER
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  name         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  settings     Settings?
+  subjects     Subject[]
+  documents    Document[]
+  summaries    Summary[]
+  decks        Deck[]
+  reviewLogs   ReviewLog[]
+  quizzes      Quiz[]
+  attempts     QuizAttempt[]
+  chatSessions ChatSession[]
+}
+
+model Settings {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  aiProvider String? // openai | anthropic | openai-compatible
+  aiModel    String?
+  aiBaseUrl  String?
+  aiApiKeyEncrypted String? // AES-256-GCM ciphertext, never returned to client
+  aiApiKeyHint     String? // e.g. "…7f2a" for UI display only
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Subject {
+  id       String   @id @default(uuid()) @db.Uuid
+  userId   String   @db.Uuid
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name     String
+  color    String?
+  parentId String?  @db.Uuid
+  parent   Subject? @relation("SubjectTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Subject[] @relation("SubjectTree")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  documents    Document[]
+  decks        Deck[]
+  quizzes      Quiz[]
+  chatSessions ChatSession[]
+
+  @@index([userId, parentId])
+}
+
+model Document {
+  id               String         @id @default(uuid()) @db.Uuid
+  userId           String         @db.Uuid
+  user             User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  subjectId        String?        @db.Uuid
+  subject          Subject?       @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  title            String
+  originalFilename String
+  storageKey       String // provider-independent key under storage root
+  mimeType         String
+  fileExt          String
+  sizeBytes        Int
+
+  status           DocumentStatus @default(PENDING)
+  errorMessage     String?
+  pageCount        Int? // pages (PDF) or slides (PPTX); null when not applicable
+  charCount        Int?
+
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  chunks     DocumentChunk[]
+  summaries  Summary[]
+  decks      Deck[]
+  quizzes    Quiz[]
+  chatSessions ChatSession[]
+
+  @@index([userId, status, createdAt])
+  @@index([userId, subjectId])
+}
+
+model DocumentChunk {
+  id         String   @id @default(uuid()) @db.Uuid
+  documentId String   @db.Uuid
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId     String   @db.Uuid
+
+  idx        Int
+  content    String   @db.Text
+  pageStart  Int?
+  pageEnd    Int?
+  charCount  Int
+
+  createdAt  DateTime @default(now())
+
+  // search_vector tsvector column is added via raw migration SQL (FTS).
+  @@index([documentId, idx])
+  @@index([userId])
+}
+
+model Summary {
+  id         String      @id @default(uuid()) @db.Uuid
+  userId     String      @db.Uuid
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documentId String      @db.Uuid
+  document   Document    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  kind       SummaryKind
+  content    String      @db.Text
+  provider   String?
+  model      String?
+
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+
+  @@unique([documentId, kind])
+}
+
+model Deck {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  documentId String?   @db.Uuid
+  document   Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  subjectId  String?   @db.Uuid
+  subject    Subject?  @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  name       String
+  description String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  cards      Flashcard[]
+  reviewLogs ReviewLog[]
+
+  @@index([userId, updatedAt])
+  @@index([documentId])
+}
+
+model Flashcard {
+  id       String   @id @default(uuid()) @db.Uuid
+  deckId   String   @db.Uuid
+  deck     Deck     @relation(fields: [deckId], references: [id], onDelete: Cascade)
+  userId   String   @db.Uuid
+
+  front    String   @db.Text
+  back     String   @db.Text
+  tags     String[] @default([])
+
+  // SM-2-lite scheduling state
+  ease         Float    @default(2.5)
+  intervalDays Int      @default(0)
+  repetitions  Int      @default(0)
+  dueAt        DateTime @default(now())
+  lastReviewedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  reviewLogs ReviewLog[]
+
+  @@index([userId, dueAt])
+  @@index([deckId])
+}
+
+model ReviewLog {
+  id       String       @id @default(uuid()) @db.Uuid
+  userId   String       @db.Uuid
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cardId   String       @db.Uuid
+  card     Flashcard    @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  deckId   String       @db.Uuid
+  deck     Deck         @relation(fields: [deckId], references: [id], onDelete: Cascade)
+
+  rating   ReviewRating
+  intervalBefore Int
+  intervalAfter  Int
+  easeAfter      Float
+  reviewedAt     DateTime @default(now())
+
+  @@index([userId, reviewedAt])
+  @@index([cardId])
+}
+
+model Quiz {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  documentId String?  @db.Uuid
+  document   Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  subjectId  String?  @db.Uuid
+  subject    Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  title      String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  questions QuizQuestion[]
+  attempts  QuizAttempt[]
+
+  @@index([userId, createdAt])
+}
+
+model QuizQuestion {
+  id         String       @id @default(uuid()) @db.Uuid
+  quizId     String       @db.Uuid
+  quiz       Quiz         @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  idx        Int
+  type       QuestionType
+  prompt     String       @db.Text
+
+  options      Json? // MCQ: string[]
+  correctIndex Int?   // MCQ: index into options
+  referenceAnswer String? @db.Text // SHORT_ANSWER: model answer used for AI grading
+  explanation String? @db.Text
+
+  @@index([quizId, idx])
+}
+
+model QuizAttempt {
+  id         String        @id @default(uuid()) @db.Uuid
+  userId     String        @db.Uuid
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  quizId     String        @db.Uuid
+  quiz       Quiz          @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  status     AttemptStatus @default(IN_PROGRESS)
+  totalQuestions Int
+  correctCount   Int?
+  score          Float? // percentage 0-100
+  answers    Json? // [{questionId, given, correct, feedback}]
+
+  startedAt  DateTime      @default(now())
+  finishedAt DateTime?
+
+  @@index([userId, finishedAt])
+  @@index([quizId])
+}
+
+model ChatSession {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  documentId String?  @db.Uuid
+  document   Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  subjectId  String?  @db.Uuid
+  subject    Subject? @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+
+  title      String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  messages   ChatMessage[]
+
+  @@index([userId, updatedAt])
+  @@index([documentId])
+}
+
+model ChatMessage {
+  id        String      @id @default(uuid()) @db.Uuid
+  sessionId String      @db.Uuid
+  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  userId    String      @db.Uuid
+
+  role      MessageRole
+  content   String      @db.Text
+  citations Json? // [{ref:'S1', chunkId, page, pageEnd, snippet}]
+
+  createdAt DateTime    @default(now())
+
+  @@index([sessionId, createdAt])
+}

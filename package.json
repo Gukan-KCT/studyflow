@@ -1,0 +1,27 @@
+{
+  "name": "studyflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RemNote-inspired personal AI study platform",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev:db": "node scripts/db.mjs start",
+    "db:stop": "node scripts/db.mjs stop",
+    "dev:server": "npm run dev -w server",
+    "dev:client": "npm run dev -w client",
+    "dev": "concurrently -k -n db,api,web -c blue,green,magenta \"npm:dev:db\" \"npm:dev:server\" \"npm:dev:client\"",
+    "migrate": "prisma migrate dev --schema=server/prisma/schema.prisma",
+    "migrate:deploy": "prisma migrate deploy --schema=server/prisma/schema.prisma",
+    "db:studio": "prisma studio --schema=server/prisma/schema.prisma",
+    "build": "npm run build -w client",
+    "test": "npm test -w server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "embedded-postgres": "^17.9.0-beta.17"
+  }
+}

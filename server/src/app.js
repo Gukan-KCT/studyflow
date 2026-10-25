@@ -1,0 +1,47 @@
+import express from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import cookieParser from 'cookie-parser';
+import { config } from './config.js';
+import { globalLimiter } from './middleware/rateLimit.js';
+import { notFoundHandler, errorHandler } from './middleware/error.js';
+import { healthRouter } from './routes/health.js';
+import { authRouter } from './routes/auth.js';
+
+export function createApp() {
+  const app = express();
+
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' }, // allow PDF fetches from the client origin
+      contentSecurityPolicy: config.isProd ? undefined : false,
+    })
+  );
+
+  const allow = [config.appUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'];
+  app.use(
+    cors({
+      origin(origin, cb) {
+        // allow same-origin/no-origin (proxied dev, curl, tests) and explicit allow-list
+        if (!origin || allow.includes(origin)) return cb(null, true);
+        cb(null, false);
+      },
+      credentials: true,
+    })
+  );
+
+  app.use(express.json({ limit: '5mb' }));
+  app.use(cookieParser());
+  app.use(globalLimiter);
+
+  app.use('/', healthRouter);
+  app.use('/api', healthRouter);
+  app.use('/api', authRouter);
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+  return app;
+}

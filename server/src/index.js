@@ -1,0 +1,24 @@
+import { createApp } from './app.js';
+import { config } from './config.js';
+import { logger } from './logger.js';
+import { waitForDatabase } from './lib/prisma.js';
+
+const app = createApp();
+
+try {
+  await waitForDatabase();
+  const server = app.listen(config.port, () => {
+    logger.info(`studyflow-api listening`, { port: config.port, env: config.env });
+  });
+
+  const shutdown = async (signal) => {
+    logger.info(`${signal} received, shutting down…`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+} catch (err) {
+  logger.error('failed to start', { message: err.message });
+  process.exit(1);
+}
