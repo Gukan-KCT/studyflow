@@ -115,6 +115,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
       ],
       maxTokens: 3000,
       temperature: 0.5,
+      json: true,
     });
     try {
       const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
@@ -176,6 +177,7 @@ export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given 
     ],
     maxTokens: 300,
     temperature: 0.1,
+    json: true,
   });
   try {
     const parsed = z

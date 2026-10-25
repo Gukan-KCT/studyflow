@@ -1,15 +1,21 @@
 #!/usr/bin/env node
 /**
- * Minimal OpenAI-compatible mock for developing and testing without a real
- * API key: `node scripts/mock-ai-server.mjs [port]` (default 4010).
- * Serves POST /v1/chat/completions. Returns summary-shaped markdown when the
- * prompt asks for a summary, short-answer grading JSON for quizzes, and OK
- * otherwise — enough to exercise the app's pipelines end-to-end. Not part of
- * the app runtime.
+ * Minimal dual-protocol mock AI server for developing and testing without real
+ * API keys: `node scripts/mock-ai-server.mjs [port]` (default 4010).
+ *
+ * - POST (any path containing "/chat/completions") — OpenAI-compatible wire format
+ * - POST (any path matching "…/models/<model>:generateContent") — Gemini
+ *   (Google GenAI) wire format, auth via the x-goog-api-key header or ?key=
+ *
+ * Auth in both protocols expects the test key `sk-test-abcdef123456` so error
+ * paths (401/404/429) are reproducible. Returns summary/flashcard/quiz/grading/
+ * tutor-shaped responses based on the prompt — enough to exercise the app's
+ * pipelines end-to-end. Not part of the app runtime.
  */
 import http from 'node:http';
 
 const port = Number(process.argv[2] || 4010);
+const TEST_KEY = 'sk-test-abcdef123456';
 
 function buildReply(userContent) {
   if (/compact study summary/i.test(userContent)) {
@@ -77,42 +83,76 @@ function buildReply(userContent) {
   return 'OK';
 }
 
-http
-  .createServer((req, res) => {
-    if (req.method !== 'POST' || !req.url.includes('/chat/completions')) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'Not found' } }));
+function lastUserText(body) {
+  // OpenAI: messages[]; Gemini: contents[] with parts[]
+  const msgs = body?.messages ?? body?.contents ?? [];
+  const last = [...msgs].reverse().find((m) => m.role === 'user');
+  if (last?.content) return typeof last.content === 'string' ? last.content : JSON.stringify(last.content);
+  if (last?.parts) return last.parts.map((p) => p.text ?? '').join('\n');
+  return '';
+}
+
+const server = http.createServer((req, res) => {
+  if (req.method !== 'POST') {
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Not found' } }));
+    return;
+  }
+  const url = new URL(req.url, `http://localhost:${port}`);
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    let parsed = {};
+    try {
+      parsed = JSON.parse(body);
+    } catch { /* keep empty */ }
+
+    const isGemini = /:generateContent/.test(url.pathname) || url.pathname.includes('/models/');
+    const authOk = isGemini
+      ? req.headers['x-goog-api-key'] === TEST_KEY || url.searchParams.get('key') === TEST_KEY
+      : req.headers.authorization === `Bearer ${TEST_KEY}`;
+
+    const sendError = (status, message) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(isGemini ? JSON.stringify({ error: { code: status, message } }) : JSON.stringify({ error: { message } }));
+    };
+
+    if (!authOk) {
+      sendError(401, isGemini ? 'API key not valid. Please pass a valid API key.' : 'Incorrect API key provided');
       return;
     }
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => {
-      // Reject anything that is not the test key so the auth error path is testable
-      if (req.headers.authorization !== 'Bearer sk-test-abcdef123456') {
-        res.writeHead(401, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Incorrect API key provided' } }));
-        return;
-      }
-      let model = 'mock-model';
-      let userContent = '';
-      try {
-        const parsed = JSON.parse(body);
-        model = parsed.model ?? model;
-        const last = (parsed.messages ?? []).filter((m) => m.role === 'user').pop();
-        userContent = last?.content ?? '';
-      } catch { /* keep defaults */ }
+
+    const userText = lastUserText(parsed);
+    const reply = buildReply(userText);
+
+    if (isGemini) {
+      const model = (url.pathname.match(/models\/([^:]+):/) ?? [])[1] ?? 'mock-model';
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
-          id: 'mock-1',
-          object: 'chat.completion',
-          model,
-          choices: [
-            { index: 0, message: { role: 'assistant', content: buildReply(userContent) }, finish_reason: 'stop' },
+          candidates: [
+            { content: { parts: [{ text: reply }], role: 'model' }, finishReason: 'STOP', index: 0 },
           ],
-          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+          modelVersion: `models/${model}`,
         })
       );
-    });
-  })
-  .listen(port, () => console.log(`mock AI server on http://localhost:${port}/v1`));
+      return;
+    }
+
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: 'mock-1',
+        object: 'chat.completion',
+        model: parsed.model ?? 'mock-model',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      })
+    );
+  });
+});
+
+server.listen(port, () => console.log(`mock AI server on http://localhost:${port} (OpenAI + Gemini protocols)`));

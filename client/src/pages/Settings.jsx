@@ -12,7 +12,18 @@ const PROVIDERS = [
   { value: 'openai', label: 'OpenAI', hint: 'e.g. gpt-4o-mini — key from platform.openai.com' },
   { value: 'anthropic', label: 'Anthropic', hint: 'e.g. claude-sonnet-4-5 — key from console.anthropic.com' },
   { value: 'openai-compatible', label: 'OpenAI-compatible (custom)', hint: 'Any server exposing /chat/completions — set the base URL' },
+  { value: 'gemini', label: 'Google Gemini', hint: 'e.g. gemini-3.8-flash — key from aistudio.google.com' },
 ];
+
+const DEFAULT_MODEL_BY_PROVIDER = { gemini: 'gemini-3.8-flash' };
+// Placeholder/default models safe to swap out when switching providers; a
+// custom model ID typed by the user is never clobbered.
+const SWAPPABLE_PLACEHOLDER_MODELS = new Set(['gpt-4o-mini', 'mock-model', 'gemini-3.8-flash']);
+
+const BASE_URL_HINTS = {
+  'openai-compatible': 'Leave empty for api.openai.com/v1. Point at OpenRouter, Azure, Ollama, LM Studio…',
+  gemini: 'Leave empty for the official Google API. Only set this to route Gemini through your own proxy.',
+};
 
 export default function Settings() {
   const { user } = useAuth();
@@ -101,7 +112,19 @@ export default function Settings() {
               <Field label="Provider" required>
                 <Select
                   value={form.aiProvider}
-                  onChange={(e) => setForm((f) => ({ ...f, aiProvider: e.target.value }))}
+                  onChange={(e) => {
+                    const provider = e.target.value;
+                    setForm((f) => ({
+                      ...f,
+                      aiProvider: provider,
+                      // Prefill the provider's default model when unset or when
+                      // the current value is another provider's placeholder
+                      ...(DEFAULT_MODEL_BY_PROVIDER[provider] &&
+                      (!f.aiModel.trim() || SWAPPABLE_PLACEHOLDER_MODELS.has(f.aiModel.trim()))
+                        ? { aiModel: DEFAULT_MODEL_BY_PROVIDER[provider] }
+                        : {}),
+                    }));
+                  }}
                 >
                   {PROVIDERS.map((p) => (
                     <option key={p.value} value={p.value}>{p.label}</option>
@@ -113,14 +136,14 @@ export default function Settings() {
                 <Input
                   value={form.aiModel}
                   onChange={(e) => setForm((f) => ({ ...f, aiModel: e.target.value }))}
-                  placeholder="gpt-4o-mini"
+                  placeholder={DEFAULT_MODEL_BY_PROVIDER[form?.aiProvider] ?? 'gpt-4o-mini'}
                 />
               </Field>
 
               {showBaseUrl && (
                 <Field
                   label="Base URL (optional)"
-                  hint="Leave empty for api.openai.com/v1. Point at OpenRouter, Azure, Ollama, LM Studio…"
+                  hint={BASE_URL_HINTS[form?.aiProvider] ?? 'Point the adapter at a custom endpoint if needed.'}
                 >
                   <Input
                     value={form.aiBaseUrl}

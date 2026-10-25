@@ -3,7 +3,7 @@ import { config } from '../../config.js';
 import { decryptSecret } from '../crypto.js';
 import { badRequest } from '../../errors.js';
 
-export const AI_PROVIDERS = ['openai', 'anthropic', 'openai-compatible'];
+export const AI_PROVIDERS = ['openai', 'anthropic', 'openai-compatible', 'gemini'];
 
 /**
  * Resolve the effective AI config for a user: their saved Settings (key stored

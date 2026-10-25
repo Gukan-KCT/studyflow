@@ -110,6 +110,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
       ],
       maxTokens: 2000,
       temperature: 0.4,
+      json: true,
     });
 
     try {

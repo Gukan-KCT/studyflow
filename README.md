@@ -10,7 +10,7 @@ Built for single-user local use first, with a clear path to secure online deploy
 - **Backend:** Node.js + Express REST API + Zod validation
 - **Database:** PostgreSQL with Prisma migrations (full-text search via `tsvector` + GIN; retrieval is isolated in one module so pgvector can be added later without rewrites)
 - **Storage:** pluggable driver — local filesystem or any S3-compatible bucket (AWS S3, MinIO, R2)
-- **AI:** backend-only provider adapter for OpenAI, Anthropic, and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio, Azure, …)
+- **AI:** backend-only provider adapter for OpenAI, Anthropic, Google Gemini (official `@google/genai` SDK), and any OpenAI-compatible endpoint (OpenRouter, Ollama, LM Studio, Azure, …)
 
 ## Security model
 
@@ -81,7 +81,17 @@ Then open **http://localhost:5173**, create an account, add your AI key in **Set
 
 ### Dev AI without a real key
 
-Point Settings at the mock provider: Provider *OpenAI-compatible*, Base URL `http://localhost:4010/v1`, Model `mock-model`, API key `sk-test-abcdef123456`. The mock returns summary/flashcard/quiz/grading/tutor-shaped responses.
+Point Settings at the mock provider: Provider *OpenAI-compatible*, Base URL `http://localhost:4010/v1`, Model `mock-model`, API key `sk-test-abcdef123456`. The mock returns summary/flashcard/quiz/grading/tutor-shaped responses. The same mock server also speaks the Gemini protocol (`:generateContent`), so Provider *Google Gemini* with Base URL `http://localhost:4010` and the same key exercises the Gemini path offline.
+
+### Google Gemini
+
+Gemini is a first-class provider via the official `@google/genai` SDK (server-side only):
+
+1. Get an API key from [Google AI Studio](https://aistudio.google.com/).
+2. In **Settings**, pick Provider *Google Gemini* — the model field prefills with `gemini-3.8-flash`; any supported Gemini model ID can be typed instead.
+3. Paste the key (stored AES-256-GCM encrypted like every provider key) and **Test connection**.
+
+All features — compact/detailed summaries (chunked map-reduce for long documents), flashcards and quizzes (JSON response mode + Zod validation), short-answer grading, and the document-grounded tutor with page citations — work identically through the Gemini branch. Errors are normalized to friendly messages: invalid key, unknown model, quota/rate limits, safety blocks, overload, network failures, and timeouts. The Base URL field is optional (empty = official Google endpoint; set it only to route through your own proxy).
 
 ## Deployment (Docker Compose)
 
@@ -107,6 +117,6 @@ docker compose up --build -d
 
 ## What's tested
 
-`npm test` (33 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, and the flashcard/quiz Zod schemas. API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
+`npm test` (42 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, the flashcard/quiz Zod schemas, and the Gemini adapter (role mapping, JSON mode, baseUrl passthrough, error normalization for auth/quota/model/timeout/safety, and no-key-leak guarantees). API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
 
 **Known gaps / future work:** automated end-to-end browser test suite (manual verification only so far), password-change UI (endpoint exists), OCR integration, background job queue for very large uploads (currently processed inline per upload), multi-user hardening pass, i18n.
