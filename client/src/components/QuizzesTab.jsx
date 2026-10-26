@@ -2,15 +2,16 @@ import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ListChecks, Sparkles, Loader2, Trash2, RotateCcw, ChevronLeft, CircleCheck, CircleX, History,
+  Share2, Copy, Check, Users, Ban, RefreshCw, ChevronDown,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
-import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, EmptyState, Spinner } from './ui.jsx';
+import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, EmptyState, Spinner, Input } from './ui.jsx';
 import clsx from 'clsx';
 
 /* ── Quiz runner ─────────────────────────────────────────────────────────── */
 
-function QuizRunner({ quiz, onExit }) {
+function QuizRunner({ quiz, onExit, onShare }) {
   const [attemptId, setAttemptId] = useState(null);
   const [index, setIndex] = useState(0);
   const [answers, setAnswers] = useState({});
@@ -40,6 +41,11 @@ function QuizRunner({ quiz, onExit }) {
         {error && <div role="alert" className="mx-auto mt-3 max-w-sm rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
         <div className="mt-5 flex justify-center gap-2">
           <Button variant="secondary" onClick={onExit}><ChevronLeft aria-hidden className="size-4" /> Back</Button>
+          {onShare && (
+            <Button variant="secondary" onClick={() => onShare(quiz)}>
+              <Share2 aria-hidden className="size-4" /> Share quiz
+            </Button>
+          )}
           <Button onClick={() => start.mutate()} loading={start.isPending}>Start quiz</Button>
         </div>
       </Card>
@@ -178,6 +184,330 @@ function QuizRunner({ quiz, onExit }) {
   );
 }
 
+/* ── Share Quiz Modal ─────────────────────────────────────────────────────── */
+
+function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
+  const queryClient = useQueryClient();
+  const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
+  const [actionError, setActionError] = useState('');
+
+  const shareQuery = useQuery({
+    queryKey: ['quiz-share', quiz?.id],
+    queryFn: () => api.get(`/quizzes/${quiz.id}/share`),
+    enabled: open && !!quiz?.id,
+  });
+
+  const createMutation = useMutation({
+    mutationFn: () => api.post(`/quizzes/${quiz.id}/share`),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
+      // If copy is available right after creation, copy and show confirmation
+      if (data?.shareUrl) {
+        navigator.clipboard?.writeText(data.shareUrl).then(
+          () => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 2500);
+          },
+          () => {}
+        );
+      }
+    },
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not create share link'),
+  });
+
+  const revokeMutation = useMutation({
+    mutationFn: () => api.post(`/quizzes/${quiz.id}/share/revoke`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
+    },
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not revoke link'),
+  });
+
+  const regenerateMutation = useMutation({
+    mutationFn: () => api.post(`/quizzes/${quiz.id}/share/regenerate`),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
+      if (data?.shareUrl) {
+        navigator.clipboard?.writeText(data.shareUrl).then(
+          () => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 2500);
+          },
+          () => {}
+        );
+      }
+    },
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not regenerate link'),
+  });
+
+  const shareData = shareQuery.data;
+  const share = shareData?.share;
+  const shareUrl = shareData?.shareUrl;
+  const totalSharedAttempts = shareData?.totalSharedAttempts ?? 0;
+  const isActive = share?.isActive ?? false;
+
+  async function handleCopy() {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      setCopyError(false);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      setCopyError(true);
+      setCopied(false);
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} title={`Share Quiz: ${quiz?.title || ''}`}>
+      <div className="space-y-4">
+        {actionError && (
+          <div role="alert" className="rounded-lg bg-rose-50 p-3 text-xs text-rose-700">
+            {actionError}
+          </div>
+        )}
+
+        {shareQuery.isLoading ? (
+          <div className="py-8 text-center"><Spinner label="Loading share status…" /></div>
+        ) : !share ? (
+          <div className="space-y-3 py-2 text-center">
+            <div className="mx-auto grid size-10 place-items-center rounded-full bg-indigo-50 text-indigo-600">
+              <Share2 className="size-5" />
+            </div>
+            <p className="text-sm text-slate-600">
+              Create a public shareable link so anyone can take this quiz in their browser without an account.
+            </p>
+            <Button
+              onClick={() => createMutation.mutate()}
+              loading={createMutation.isPending}
+              className="w-full"
+            >
+              Generate Share Link
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Sharing Status</span>
+              {isActive ? (
+                <Badge tone="green">Active</Badge>
+              ) : (
+                <Badge tone="red">Revoked</Badge>
+              )}
+            </div>
+
+            {isActive && shareUrl ? (
+              <div className="space-y-2">
+                <label className="block text-xs font-medium text-slate-700">Public Shareable Link</label>
+                <div className="flex gap-2">
+                  <Input
+                    readOnly
+                    value={shareUrl}
+                    className="font-mono text-xs bg-slate-50 text-slate-700 select-all"
+                  />
+                  <Button
+                    variant={copied ? 'primary' : 'secondary'}
+                    onClick={handleCopy}
+                    className="shrink-0 text-xs"
+                  >
+                    {copied ? <Check className="size-3.5 text-emerald-300" /> : <Copy className="size-3.5" />}
+                    {copied ? 'Copied!' : 'Copy link'}
+                  </Button>
+                </div>
+                {copied && (
+                  <p className="text-xs font-medium text-emerald-600">Link copied to clipboard!</p>
+                )}
+                {copyError && (
+                  <p className="text-xs text-rose-600">Could not copy automatically. Please copy the link manually.</p>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600 border border-slate-200">
+                This link was revoked. Recipients will see an inactive message and cannot take the quiz until a new link is generated.
+              </div>
+            )}
+
+            {/* Localhost notice */}
+            <div className="rounded-lg bg-amber-50/70 p-3 text-xs text-amber-800 border border-amber-200/60 leading-relaxed">
+              <strong>Local testing notice:</strong> This link points to localhost. It works on this machine. To share with classmates on other devices, configure an externally accessible URL (such as an ngrok tunnel or your deployed domain via <code>APP_URL</code>).
+            </div>
+
+            {/* Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              {isActive ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-rose-600 hover:bg-rose-50"
+                  loading={revokeMutation.isPending}
+                  onClick={() => revokeMutation.mutate()}
+                >
+                  <Ban className="size-3.5" /> Revoke link
+                </Button>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={regenerateMutation.isPending}
+                  onClick={() => regenerateMutation.mutate()}
+                >
+                  <RefreshCw className="size-3.5" /> Regenerate link
+                </Button>
+              )}
+
+              <Button
+                variant="subtle"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onViewAttempts(quiz);
+                }}
+              >
+                <Users className="size-3.5" />
+                View Results ({totalSharedAttempts})
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/* ── Participant Attempts Modal ─────────────────────────────────────────── */
+
+function QuizAttemptsModal({ quiz, open, onClose }) {
+  const [expandedAttemptId, setExpandedAttemptId] = useState(null);
+
+  const attemptsQuery = useQuery({
+    queryKey: ['quiz-shared-attempts', quiz?.id],
+    queryFn: () => api.get(`/quizzes/${quiz.id}/shared-attempts`),
+    enabled: open && !!quiz?.id,
+  });
+
+  const attempts = attemptsQuery.data?.attempts ?? [];
+
+  return (
+    <Modal open={open} onClose={onClose} title={`Participant Results: ${quiz?.title || ''}`} wide>
+      <div className="space-y-4">
+        {attemptsQuery.isLoading ? (
+          <div className="py-8 text-center"><Spinner label="Loading participant attempts…" /></div>
+        ) : attempts.length === 0 ? (
+          <div className="py-8 text-center text-sm text-slate-500">
+            <Users className="mx-auto size-8 text-slate-300 mb-2" />
+            <p className="font-semibold text-slate-700">No attempts yet</p>
+            <p className="text-xs text-slate-400 mt-1">
+              Share the quiz link with your classmates or friends to see their scores and submitted answers here.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs text-slate-500 pb-1 border-b border-slate-100">
+              <span>{attempts.length} total attempt{attempts.length === 1 ? '' : 's'}</span>
+              <span>Click an attempt to view detailed answers</span>
+            </div>
+
+            <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
+              {attempts.map((att) => {
+                const isExpanded = expandedAttemptId === att.id;
+                const score = att.score ?? 0;
+                const answers = Array.isArray(att.answers) ? att.answers : [];
+
+                return (
+                  <div
+                    key={att.id}
+                    className="rounded-xl border border-slate-200 bg-white overflow-hidden transition-all shadow-xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExpandedAttemptId(isExpanded ? null : att.id)}
+                      className="w-full flex items-center justify-between p-3.5 text-left hover:bg-slate-50/80 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="grid size-8 place-items-center rounded-full bg-slate-100 text-slate-600 font-semibold text-xs shrink-0">
+                          {att.participantName ? att.participantName.charAt(0).toUpperCase() : '?'}
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="text-sm font-semibold text-slate-900 truncate">
+                            {att.participantName || <span className="italic text-slate-400">Anonymous Participant</span>}
+                          </h4>
+                          <p className="text-xs text-slate-400">
+                            {att.finishedAt
+                              ? new Date(att.finishedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
+                              : 'In progress'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <Badge tone={score >= 80 ? 'green' : score >= 50 ? 'amber' : 'red'}>
+                          {Math.round(score)}% ({att.correctCount}/{att.totalQuestions})
+                        </Badge>
+                        <ChevronDown className={clsx('size-4 text-slate-400 transition-transform', isExpanded && 'rotate-180')} />
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="border-t border-slate-100 bg-slate-50/50 p-4 space-y-3">
+                        <h5 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                          Submitted Answers & Feedback
+                        </h5>
+                        {answers.length === 0 ? (
+                          <p className="text-xs text-slate-400">No question details available.</p>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {answers.map((a, idx) => (
+                              <div
+                                key={idx}
+                                className={clsx(
+                                  'rounded-lg border p-3 text-xs bg-white space-y-1',
+                                  a.correct ? 'border-emerald-200' : 'border-rose-200'
+                                )}
+                              >
+                                <div className="flex items-center justify-between font-medium">
+                                  <span className="text-slate-800">Q{idx + 1}: {a.prompt}</span>
+                                  <span className={clsx(a.correct ? 'text-emerald-700' : 'text-rose-600', 'shrink-0 ml-2')}>
+                                    {a.correct ? 'Correct (+1)' : 'Incorrect (0)'}
+                                  </span>
+                                </div>
+                                <div className="text-slate-600 pt-0.5">
+                                  <strong>Answer:</strong>{' '}
+                                  {a.type === 'MCQ' && a.options && a.given != null
+                                    ? a.options[Number(a.given)] ?? a.given
+                                    : a.given || <span className="italic text-slate-400">None</span>}
+                                </div>
+                                {!a.correct && (
+                                  <div className="text-emerald-700">
+                                    <strong>Expected:</strong>{' '}
+                                    {a.type === 'MCQ' && a.options && a.correctIndex != null
+                                      ? a.options[a.correctIndex]
+                                      : a.referenceAnswer}
+                                  </div>
+                                )}
+                                {(a.feedback || a.explanation) && (
+                                  <div className="text-slate-500 italic pt-0.5">
+                                    {a.feedback || a.explanation}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 /* ── Tab ─────────────────────────────────────────────────────────────────── */
 
 export default function QuizzesTab({ document }) {
@@ -186,6 +516,8 @@ export default function QuizzesTab({ document }) {
   const [runningQuizId, setRunningQuizId] = useState(null);
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [shareTarget, setShareTarget] = useState(null);
+  const [attemptsTarget, setAttemptsTarget] = useState(null);
 
   const { getActiveJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
   const activeJob = getActiveJob('QUIZ');
@@ -308,7 +640,7 @@ export default function QuizzesTab({ document }) {
       {runningQuizId && fullQuizQuery.status === 'error' && (
         <ErrorState error={fullQuizQuery.error} onRetry={fullQuizQuery.refetch} title="Could not load quiz" />
       )}
-      {runningQuiz && <QuizRunner quiz={runningQuiz} onExit={() => setRunningQuizId(null)} />}
+      {runningQuiz && <QuizRunner quiz={runningQuiz} onExit={() => setRunningQuizId(null)} onShare={(q) => setShareTarget(q)} />}
 
       {!runningQuiz && quizzesQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
@@ -339,6 +671,12 @@ export default function QuizzesTab({ document }) {
                   </Badge>
                 )}
                 <Button size="sm" onClick={() => setRunningQuizId(quiz.id)}>Take quiz</Button>
+                <Button size="sm" variant="secondary" onClick={() => setShareTarget(quiz)}>
+                  <Share2 aria-hidden className="size-3.5" /> Share
+                </Button>
+                <Button size="sm" variant="ghost" className="text-slate-600 hover:text-slate-900" onClick={() => setAttemptsTarget(quiz)} title="View shared participant attempts">
+                  <Users aria-hidden className="size-3.5" /> Results
+                </Button>
                 <Button size="sm" variant="ghost" className="text-rose-600 hover:bg-rose-50" onClick={() => setDeleteTarget(quiz)} aria-label={`Delete ${quiz.title}`}>
                   <Trash2 aria-hidden className="size-4" />
                 </Button>
@@ -363,6 +701,22 @@ export default function QuizzesTab({ document }) {
       >
         <p className="text-sm text-slate-600">“{deleteTarget?.title}” and all its saved attempts will be permanently removed.</p>
       </Modal>
+
+      <ShareQuizModal
+        quiz={shareTarget}
+        open={!!shareTarget}
+        onClose={() => setShareTarget(null)}
+        onViewAttempts={(q) => {
+          setShareTarget(null);
+          setAttemptsTarget(q);
+        }}
+      />
+
+      <QuizAttemptsModal
+        quiz={attemptsTarget}
+        open={!!attemptsTarget}
+        onClose={() => setAttemptsTarget(null)}
+      />
     </div>
   );
 }

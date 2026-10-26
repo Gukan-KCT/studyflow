@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import { randomBytes, createHash } from 'node:crypto';
 import { z } from 'zod';
+import { config } from '../config.js';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
@@ -8,16 +10,35 @@ import { generateQuiz, gradeShortAnswer } from '../services/ai/quiz.js';
 import { enqueueJob } from '../services/jobQueue.js';
 
 export const quizzesRouter = Router();
-quizzesRouter.use(attachUser, requireAuth);
+
+export function formatShareUrl(token) {
+  const base = (config.appUrl || 'http://localhost:5173').replace(/\/+$/, '');
+  return `${base}/shared/quiz/${token}`;
+}
 
 /** Answers are graded server-side; correct answers are never sent to the client
  *  before an attempt is finished. */
-function publicQuestion(q) {
+export function publicQuestion(q) {
   if (q.type === 'MCQ') {
     return { id: q.id, idx: q.idx, type: q.type, prompt: q.prompt, options: q.options };
   }
   return { id: q.id, idx: q.idx, type: q.type, prompt: q.prompt };
 }
+
+export function normalizeGiven(value) {
+  if (value == null) return '';
+  return String(value).trim().slice(0, 2000);
+}
+
+export function gradeMcq(question, given) {
+  const idx = Number(given);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= (question.options?.length ?? 0)) {
+    return { correct: false, points: 0 };
+  }
+  return { correct: idx === question.correctIndex, points: idx === question.correctIndex ? 1 : 0 };
+}
+
+quizzesRouter.use(attachUser, requireAuth);
 
 async function findOwnedQuiz(req) {
   const quiz = await prisma.quiz.findUnique({ where: { id: req.params.id }, include: { questions: { orderBy: { idx: 'asc' } } } });
@@ -115,18 +136,6 @@ quizzesRouter.post('/quizzes/:id/attempts', async (req, res, next) => {
   }
 });
 
-function normalizeGiven(value) {
-  if (value == null) return '';
-  return String(value).trim().slice(0, 2000);
-}
-
-function gradeMcq(question, given) {
-  const idx = Number(given);
-  if (!Number.isInteger(idx) || idx < 0 || idx >= (question.options?.length ?? 0)) {
-    return { correct: false, points: 0 };
-  }
-  return { correct: idx === question.correctIndex, points: idx === question.correctIndex ? 1 : 0 };
-}
 
 /** Submit answers, grade MCQs locally + short answers via AI, complete the attempt. */
 quizzesRouter.post('/attempts/:id/submit', aiLimiter, async (req, res, next) => {
@@ -231,3 +240,138 @@ quizzesRouter.get('/quizzes/:id/attempts', async (req, res, next) => {
     next(err);
   }
 });
+
+quizzesRouter.get('/quizzes/:id/share', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    const activeShare = await prisma.quizShare.findFirst({
+      where: { quizId: quiz.id, isActive: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const totalSharedAttempts = await prisma.sharedQuizAttempt.count({
+      where: { quizId: quiz.id, status: 'COMPLETED' },
+    });
+    if (!activeShare) {
+      return res.json({
+        share: null,
+        shareUrl: null,
+        totalSharedAttempts,
+      });
+    }
+    res.json({
+      share: activeShare,
+      shareUrl: formatShareUrl(activeShare.token),
+      totalSharedAttempts,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+quizzesRouter.post('/quizzes/:id/share', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    const now = new Date();
+    const existing = await prisma.quizShare.findFirst({
+      where: {
+        quizId: quiz.id,
+        isActive: true,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existing) {
+      return res.json({
+        share: existing,
+        shareUrl: formatShareUrl(existing.token),
+        created: false,
+      });
+    }
+
+    const token = randomBytes(24).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const share = await prisma.quizShare.create({
+      data: {
+        quizId: quiz.id,
+        userId: req.user.id,
+        token,
+        tokenHash,
+        isActive: true,
+      },
+    });
+    res.status(201).json({
+      share,
+      shareUrl: formatShareUrl(share.token),
+      created: true,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+quizzesRouter.post('/quizzes/:id/share/revoke', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    const result = await prisma.quizShare.updateMany({
+      where: { quizId: quiz.id, isActive: true },
+      data: { isActive: false, revokedAt: new Date() },
+    });
+    res.json({ success: true, count: result.count });
+  } catch (err) {
+    next(err);
+  }
+});
+
+quizzesRouter.post('/quizzes/:id/share/regenerate', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    await prisma.quizShare.updateMany({
+      where: { quizId: quiz.id, isActive: true },
+      data: { isActive: false, revokedAt: new Date() },
+    });
+    const token = randomBytes(24).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const share = await prisma.quizShare.create({
+      data: {
+        quizId: quiz.id,
+        userId: req.user.id,
+        token,
+        tokenHash,
+        isActive: true,
+      },
+    });
+    res.status(201).json({
+      share,
+      shareUrl: formatShareUrl(share.token),
+      created: true,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+quizzesRouter.get('/quizzes/:id/shared-attempts', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    const attempts = await prisma.sharedQuizAttempt.findMany({
+      where: { quizId: quiz.id },
+      orderBy: { startedAt: 'desc' },
+      select: {
+        id: true,
+        shareId: true,
+        participantName: true,
+        status: true,
+        score: true,
+        correctCount: true,
+        totalQuestions: true,
+        startedAt: true,
+        finishedAt: true,
+        answers: true,
+      },
+    });
+    res.json({ attempts });
+  } catch (err) {
+    next(err);
+  }
+});
+

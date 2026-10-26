@@ -12,6 +12,7 @@ import Review from './pages/Review.jsx';
 import Progress from './pages/Progress.jsx';
 import Usage from './pages/Usage.jsx';
 import Settings from './pages/Settings.jsx';
+import SharedQuizPage from './pages/SharedQuizPage.jsx';
 
 function RequireAuth({ children }) {
   const { user, status } = useAuth();
@@ -35,6 +36,7 @@ export default function App() {
     <AuthProvider>
       <Routes>
         <Route path="/login" element={<AuthPage />} />
+        <Route path="/shared/quiz/:token" element={<SharedQuizPage />} />
         <Route element={<RequireAuth><Shell /></RequireAuth>}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/library" element={<Library />} />

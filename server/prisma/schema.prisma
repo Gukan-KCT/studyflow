@@ -67,6 +67,7 @@ model User {
   chatSessions ChatSession[]
   usageLogs    AiUsageLog[]
   generationJobs GenerationJob[]
+  quizShares   QuizShare[]
 }
 
 // Cached local Markdown representation of a document (no AI involved).
@@ -329,8 +330,10 @@ model Quiz {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
-  questions QuizQuestion[]
-  attempts  QuizAttempt[]
+  questions      QuizQuestion[]
+  attempts       QuizAttempt[]
+  shares         QuizShare[]
+  sharedAttempts SharedQuizAttempt[]
 
   @@index([userId, createdAt])
 }
@@ -445,3 +448,48 @@ model GenerationJob {
   @@index([documentId, status])
   @@index([status, createdAt])
 }
+
+model QuizShare {
+  id          String    @id @default(uuid()) @db.Uuid
+  quizId      String    @db.Uuid
+  quiz        Quiz      @relation(fields: [quizId], references: [id], onDelete: Cascade)
+  userId      String    @db.Uuid
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  token       String    @unique
+  tokenHash   String?
+  isActive    Boolean   @default(true)
+  revokedAt   DateTime?
+  expiresAt   DateTime?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  attempts    SharedQuizAttempt[]
+
+  @@index([token])
+  @@index([quizId, isActive])
+  @@index([userId])
+}
+
+model SharedQuizAttempt {
+  id              String        @id @default(uuid()) @db.Uuid
+  shareId         String        @db.Uuid
+  share           QuizShare     @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  quizId          String        @db.Uuid
+  quiz            Quiz          @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  participantName String?
+  status          AttemptStatus @default(IN_PROGRESS)
+  totalQuestions  Int
+  correctCount    Int?
+  score           Float?        // percentage 0-100
+  answers         Json?         // [{questionId, type, prompt, given, correct, points, maxPoints, correctIndex, referenceAnswer, explanation, feedback}]
+
+  startedAt       DateTime      @default(now())
+  finishedAt      DateTime?
+
+  @@index([shareId, finishedAt])
+  @@index([quizId, finishedAt])
+}
+

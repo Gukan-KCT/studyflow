@@ -13,6 +13,7 @@ import { settingsRouter } from './routes/settings.js';
 import { summariesRouter } from './routes/summaries.js';
 import { decksRouter } from './routes/decks.js';
 import { quizzesRouter } from './routes/quizzes.js';
+import { sharedQuizzesRouter } from './routes/sharedQuizzes.js';
 import { chatRouter } from './routes/chat.js';
 import { progressRouter } from './routes/progress.js';
 import { usageRouter } from './routes/usage.js';
@@ -55,6 +56,7 @@ export function createApp() {
   app.use('/', healthRouter);
   app.use('/api', healthRouter);
   app.use('/api', authRouter);
+  app.use('/api', sharedQuizzesRouter);
   app.use('/api', subjectsRouter);
   app.use('/api', documentsRouter);
   app.use('/api', settingsRouter);
