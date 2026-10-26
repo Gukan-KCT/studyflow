@@ -36,7 +36,7 @@ export default function GenerationIndicator() {
 
           const handleNavigate = () => {
             if (job.documentId) {
-              navigate(`/documents/${job.documentId}?tab=${cfg.tab}`);
+              navigate(`/library/${job.documentId}?tab=${cfg.tab}`);
             }
           };
 

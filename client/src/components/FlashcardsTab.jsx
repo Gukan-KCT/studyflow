@@ -1,12 +1,42 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
-  Layers, Sparkles, Loader2, Trash2, Pencil, Check, X, Plus, Brain, ChevronDown, ChevronUp,
+  Layers, Sparkles, Loader2, Trash2, Pencil, Check, X, Plus, Brain,
+  ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Eye, RotateCcw,
+  PartyPopper, ExternalLink, Inbox,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
-import { Button, Card, Select, Textarea, Badge, Modal, ProgressBar } from './ui.jsx';
+import { Button, Card, Select, Textarea, Badge, Modal, ProgressBar, ErrorState, EmptyState, Spinner } from './ui.jsx';
+import clsx from 'clsx';
+
+export const REVIEW_RATINGS = [
+  {
+    value: 'AGAIN',
+    label: 'Again',
+    sublabel: 'Relearn (10m)',
+    className: 'border border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 hover:border-rose-300',
+  },
+  {
+    value: 'HARD',
+    label: 'Hard',
+    sublabel: 'Tough recall',
+    className: 'border border-amber-200 bg-amber-50/70 text-amber-700 hover:bg-amber-100 hover:border-amber-300',
+  },
+  {
+    value: 'GOOD',
+    label: 'Known',
+    sublabel: 'Good recall',
+    className: 'border border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100 hover:border-emerald-300',
+  },
+  {
+    value: 'EASY',
+    label: 'Easy',
+    sublabel: 'Instant recall',
+    className: 'border border-sky-200 bg-sky-50/70 text-sky-700 hover:bg-sky-100 hover:border-sky-300',
+  },
+];
 
 function CardEditor({ card, deckId, onClose }) {
   const queryClient = useQueryClient();
@@ -21,7 +51,7 @@ function CardEditor({ card, deckId, onClose }) {
   });
 
   return (
-    <div className="space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/40 p-3">
+    <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5">
       <Textarea value={front} onChange={(e) => setFront(e.target.value)} className="min-h-16" maxLength={500} placeholder="Front (question)" />
       <Textarea value={back} onChange={(e) => setBack(e.target.value)} className="min-h-16" maxLength={1200} placeholder="Back (answer)" />
       {error && <p className="text-xs font-medium text-rose-600">{error}</p>}
@@ -35,14 +65,266 @@ function CardEditor({ card, deckId, onClose }) {
   );
 }
 
-function DeckPanel({ deck }) {
+export function DeckReview({ deck, cards, onExit, onCardUpdated, initialRevealed = false }) {
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [index, setIndex] = useState(0);
+  const [revealed, setRevealed] = useState(initialRevealed);
+  const [results, setResults] = useState({ AGAIN: 0, HARD: 0, GOOD: 0, EASY: 0 });
+  const [finished, setFinished] = useState(false);
+
+  const currentCard = cards[index];
+
+  const rateMutation = useMutation({
+    mutationFn: ({ cardId, rating }) => api.post('/review/answer', { cardId, rating }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['due-count'] });
+      queryClient.invalidateQueries({ queryKey: ['document-decks', deck.documentId] });
+      queryClient.invalidateQueries({ queryKey: ['deck', deck.id] });
+      onCardUpdated?.();
+    },
+  });
+
+  const handleRate = (rating) => {
+    if (!currentCard || rateMutation.isPending) return;
+    rateMutation.mutate(
+      { cardId: currentCard.id, rating },
+      {
+        onSuccess: () => {
+          setResults((prev) => ({ ...prev, [rating]: prev[rating] + 1 }));
+          setRevealed(false);
+          if (index < cards.length - 1) {
+            setIndex((i) => i + 1);
+          } else {
+            setFinished(true);
+          }
+        },
+      }
+    );
+  };
+
+  useEffect(() => {
+    if (finished) return;
+    const onKey = (e) => {
+      if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        if (!revealed) {
+          e.preventDefault();
+          setRevealed(true);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onExit();
+      } else if (revealed) {
+        if (e.key === '1') handleRate('AGAIN');
+        else if (e.key === '2') handleRate('HARD');
+        else if (e.key === '3') handleRate('GOOD');
+        else if (e.key === '4') handleRate('EASY');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [revealed, finished, index, currentCard]);
+
+  if (!cards.length) {
+    return (
+      <div className="py-8 text-center">
+        <EmptyState
+          icon={Inbox}
+          title="No cards to review"
+          description="This deck has no cards yet. Add cards to start studying."
+          action={<Button size="sm" onClick={onExit}>Back to deck</Button>}
+        />
+      </div>
+    );
+  }
+
+  if (finished) {
+    const totalRated = results.AGAIN + results.HARD + results.GOOD + results.EASY;
+    return (
+      <div className="py-4">
+        <div className="mx-auto max-w-md rounded-2xl border border-emerald-200 bg-gradient-to-b from-emerald-50/50 to-white p-6 text-center shadow-xs">
+          <PartyPopper aria-hidden className="mx-auto size-10 text-emerald-600 mb-2" />
+          <h3 className="text-base font-bold text-slate-900">Deck review complete!</h3>
+          <p className="mt-1 text-sm text-slate-500">
+            You reviewed {totalRated} card{totalRated === 1 ? '' : 's'} in “{deck.name}”.
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {REVIEW_RATINGS.map((r) =>
+              results[r.value] > 0 ? (
+                <Badge key={r.value} tone="slate">
+                  {r.label}: {results[r.value]}
+                </Badge>
+              ) : null
+            )}
+          </div>
+          <div className="mt-6 flex justify-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setIndex(0);
+                setRevealed(false);
+                setResults({ AGAIN: 0, HARD: 0, GOOD: 0, EASY: 0 });
+                setFinished(false);
+              }}
+            >
+              <RotateCcw aria-hidden className="size-4" /> Review again
+            </Button>
+            <Button size="sm" onClick={onExit}>
+              Back to deck
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Top Header bar with progress and exit */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+        <div className="flex items-center gap-2">
+          <Badge tone="indigo">Review mode</Badge>
+          <span className="text-sm font-semibold text-slate-900">
+            Card {index + 1} of {cards.length}
+          </span>
+          {currentCard.dueAt && new Date(currentCard.dueAt) <= new Date() && (
+            <Badge tone="amber">Due now</Badge>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="ghost" onClick={onExit} className="text-slate-500 hover:text-slate-800">
+            <X aria-hidden className="size-4" /> Exit review
+          </Button>
+        </div>
+      </div>
+
+      {/* Progress Bar */}
+      <ProgressBar value={index + 1} max={cards.length} tone="indigo" />
+
+      {/* Main Single Flashcard Surface */}
+      <div
+        className={clsx(
+          'relative flex flex-col justify-between rounded-2xl border-2 transition-all p-6 sm:p-8',
+          revealed ? 'border-emerald-200 bg-white shadow-sm' : 'border-slate-200 bg-white hover:border-indigo-200 shadow-xs'
+        )}
+      >
+        {/* Question Side */}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-indigo-700">
+              Question
+            </span>
+            <span className="text-xs text-slate-400">
+              {currentCard.repetitions > 0
+                ? `${currentCard.intervalDays}d interval · ease ${currentCard.ease.toFixed(2)}`
+                : 'New card'}
+            </span>
+          </div>
+          <div className="max-h-56 overflow-y-auto px-1 py-2 text-base sm:text-lg font-medium text-slate-900 leading-relaxed break-words">
+            {currentCard.front}
+          </div>
+        </div>
+
+        {/* Answer Side or Reveal Prompt */}
+        {!revealed ? (
+          <div className="mt-8 flex flex-col items-center justify-center border-t border-slate-100 pt-6">
+            <Button
+              size="lg"
+              className="w-full sm:w-auto min-w-48 shadow-sm font-semibold gap-2"
+              onClick={() => setRevealed(true)}
+            >
+              <Eye aria-hidden className="size-4" /> Show answer
+            </Button>
+            <p className="mt-2 text-xs text-slate-400">Click or press Space to reveal</p>
+          </div>
+        ) : (
+          <div className="mt-6 space-y-4 border-t border-slate-100 pt-5">
+            <div className="flex items-center gap-2">
+              <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-emerald-700">
+                Answer
+              </span>
+            </div>
+            {/* Scrollable container prevents text overflow on smaller screens */}
+            <div className="max-h-64 sm:max-h-80 overflow-y-auto rounded-xl bg-slate-50/80 p-4 text-sm sm:text-base text-slate-700 leading-relaxed break-words whitespace-pre-wrap border border-slate-100">
+              {currentCard.back}
+            </div>
+
+            {/* Spaced-Repetition Rating Actions */}
+            <div className="pt-2">
+              <p className="mb-2 text-center text-xs font-medium text-slate-500">
+                Rate your recall to schedule next review:
+              </p>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {REVIEW_RATINGS.map((r) => (
+                  <button
+                    key={r.value}
+                    onClick={() => handleRate(r.value)}
+                    disabled={rateMutation.isPending}
+                    className={clsx(
+                      'flex flex-col items-center justify-center rounded-xl py-2.5 px-3 transition-all cursor-pointer disabled:opacity-50 active:scale-95',
+                      r.className
+                    )}
+                  >
+                    <span className="text-sm font-semibold">{r.label}</span>
+                    <span className="text-[11px] opacity-75">{r.sublabel}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Navigation footer between cards */}
+      <div className="flex items-center justify-between text-xs text-slate-500 px-1 pt-1">
+        <button
+          onClick={() => {
+            if (index > 0) {
+              setIndex((i) => i - 1);
+              setRevealed(false);
+            }
+          }}
+          disabled={index === 0}
+          className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <ChevronLeft aria-hidden className="size-4" /> Previous card
+        </button>
+        <span>
+          {cards.length - (index + 1)} card{cards.length - (index + 1) === 1 ? '' : 's'} remaining
+        </span>
+        <button
+          onClick={() => {
+            if (index < cards.length - 1) {
+              setIndex((i) => i + 1);
+              setRevealed(false);
+            }
+          }}
+          disabled={index >= cards.length - 1}
+          className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+        >
+          Next card <ChevronRight aria-hidden className="size-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function DeckPanel({ deck, defaultOpen = false }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(defaultOpen);
+  const [reviewMode, setReviewMode] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [adding, setAdding] = useState(false);
   const [newCard, setNewCard] = useState({ front: '', back: '' });
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState('');
+
+  const deckDetailsQuery = useQuery({
+    queryKey: ['deck', deck.id],
+    queryFn: () => api.get(`/decks/${deck.id}`),
+    enabled: open,
+  });
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ['deck', deck.id] });
@@ -76,12 +358,14 @@ function DeckPanel({ deck }) {
     onError: (err) => setError(err instanceof ApiError ? err.message : 'Delete failed'),
   });
 
-  const cards = deck.cards ?? [];
+  const fullDeck = deckDetailsQuery.data?.deck || deck;
+  const cards = fullDeck.cards ?? [];
+
   return (
     <Card>
       <button
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full flex-wrap items-center gap-2 px-5 py-4 text-left"
+        className="flex w-full flex-wrap items-center gap-2 px-5 py-4 text-left cursor-pointer"
         aria-expanded={open}
       >
         <Layers aria-hidden className="size-4 text-indigo-500" />
@@ -94,67 +378,150 @@ function DeckPanel({ deck }) {
 
       {open && (
         <div className="border-t border-slate-100 px-5 py-4">
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <Link to={`/review?deckId=${deck.id}`}>
-              <Button size="sm">
-                <Brain aria-hidden className="size-4" /> Review{deck.dueCount > 0 ? ` (${deck.dueCount} due)` : ' ahead'}
-              </Button>
-            </Link>
-            <Button size="sm" variant="secondary" onClick={() => setAdding((v) => !v)}>
-              <Plus aria-hidden className="size-4" /> Add card
-            </Button>
-            <Button size="sm" variant="ghost" className="text-rose-600 hover:bg-rose-50" onClick={() => setConfirmDelete(true)}>
-              <Trash2 aria-hidden className="size-4" /> Delete deck
-            </Button>
-          </div>
-
-          {adding && (
-            <div className="mb-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <Textarea value={newCard.front} onChange={(e) => setNewCard((c) => ({ ...c, front: e.target.value }))} className="min-h-16" maxLength={500} placeholder="Front (question)" />
-              <Textarea value={newCard.back} onChange={(e) => setNewCard((c) => ({ ...c, back: e.target.value }))} className="min-h-16" maxLength={1200} placeholder="Back (answer)" />
-              <div className="flex justify-end gap-1.5">
-                <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
-                <Button size="sm" onClick={() => addCard.mutate()} loading={addCard.isPending} disabled={!newCard.front.trim() || !newCard.back.trim()}>
-                  Add card
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {error && <div role="alert" className="mb-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
-
-          {cards.length === 0 ? (
-            <p className="py-4 text-center text-sm text-slate-400">No cards yet.</p>
+          {reviewMode ? (
+            <DeckReview
+              deck={deck}
+              cards={cards}
+              onExit={() => setReviewMode(false)}
+              onCardUpdated={invalidate}
+            />
           ) : (
-            <ul className="space-y-2">
-              {cards.map((card) => (
-                <li key={card.id}>
-                  {editingId === card.id ? (
-                    <CardEditor card={card} deckId={deck.id} onClose={() => setEditingId(null)} />
-                  ) : (
-                    <div className="group flex items-start gap-3 rounded-lg border border-slate-100 px-4 py-3">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-slate-900">{card.front}</p>
-                        <p className="mt-0.5 text-sm text-slate-500">{card.back}</p>
-                        <p className="mt-1 text-[11px] text-slate-400">
-                          {card.repetitions > 0
-                            ? `${card.intervalDays}d interval · ease ${card.ease.toFixed(2)} · due ${new Date(card.dueAt).toLocaleDateString()}`
-                            : 'New card — never reviewed'}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                        <button aria-label="Edit card" onClick={() => setEditingId(card.id)} className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-indigo-600">
-                          <Pencil aria-hidden className="size-3.5" />
-                        </button>
-                        <button aria-label="Delete card" onClick={() => deleteCard.mutate(card.id)} className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600">
-                          <Trash2 aria-hidden className="size-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <div>
+              {/* Deck action controls in management mode */}
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-100 pb-3.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => setReviewMode(true)}
+                    disabled={cards.length === 0}
+                    className="gap-1.5 shadow-xs"
+                  >
+                    <Brain aria-hidden className="size-4" />
+                    {deck.dueCount > 0 ? `Study deck (${deck.dueCount} due)` : 'Study deck'}
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={() => setAdding((v) => !v)} className="gap-1.5">
+                    <Plus aria-hidden className="size-4" /> Add card
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-rose-600 hover:bg-rose-50"
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 aria-hidden className="size-4" /> Delete deck
+                  </Button>
+                </div>
+                <Link
+                  to={`/review?deckId=${deck.id}`}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-indigo-600"
+                >
+                  Full-screen review <ExternalLink aria-hidden className="size-3" />
+                </Link>
+              </div>
+
+              {adding && (
+                <div className="mb-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <Textarea value={newCard.front} onChange={(e) => setNewCard((c) => ({ ...c, front: e.target.value }))} className="min-h-16" maxLength={500} placeholder="Front (question)" />
+                  <Textarea value={newCard.back} onChange={(e) => setNewCard((c) => ({ ...c, back: e.target.value }))} className="min-h-16" maxLength={1200} placeholder="Back (answer)" />
+                  <div className="flex justify-end gap-1.5">
+                    <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
+                    <Button size="sm" onClick={() => addCard.mutate()} loading={addCard.isPending} disabled={!newCard.front.trim() || !newCard.back.trim()}>
+                      Add card
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {error && <div role="alert" className="mb-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
+
+              {deckDetailsQuery.status === 'pending' ? (
+                <div className="py-8 text-center"><Loader2 aria-hidden className="mx-auto size-5 animate-spin text-indigo-500" /></div>
+              ) : deckDetailsQuery.status === 'error' ? (
+                <ErrorState error={deckDetailsQuery.error} onRetry={deckDetailsQuery.refetch} title="Could not load cards" />
+              ) : cards.length === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/60 py-10 px-4 text-center">
+                  <div className="mb-2 rounded-full bg-slate-100 p-3 text-slate-400">
+                    <Layers aria-hidden className="size-6 text-slate-400" />
+                  </div>
+                  <h4 className="text-sm font-semibold text-slate-900">No flashcards in this deck yet</h4>
+                  <p className="mt-1 max-w-sm text-xs text-slate-500">
+                    Click “Add card” above to create your first card, or generate cards automatically with AI.
+                  </p>
+                  <Button size="sm" variant="secondary" className="mt-3.5 gap-1.5" onClick={() => setAdding(true)}>
+                    <Plus aria-hidden className="size-4" /> Add card
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-400 px-1">
+                    <span>{cards.length} card{cards.length === 1 ? '' : 's'} in deck</span>
+                    <span>Click “Study deck” to begin</span>
+                  </div>
+                  <ul className="space-y-2">
+                    {cards.map((card) => (
+                      <li key={card.id}>
+                        {editingId === card.id ? (
+                          <CardEditor card={card} deckId={deck.id} onClose={() => setEditingId(null)} />
+                        ) : (
+                          <div className="group flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/40 p-3.5 transition-all hover:border-slate-200 hover:bg-white hover:shadow-xs">
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              {/* Question row */}
+                              <div className="flex items-start gap-2">
+                                <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-indigo-50 text-indigo-700">
+                                  Q
+                                </span>
+                                <p className="text-sm font-semibold text-slate-900 leading-snug break-words">
+                                  {card.front}
+                                </p>
+                              </div>
+                              {/* Answer row */}
+                              <div className="flex items-start gap-2">
+                                <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-slate-100 text-slate-600">
+                                  A
+                                </span>
+                                <p className="text-sm text-slate-600 leading-relaxed break-words">
+                                  {card.back}
+                                </p>
+                              </div>
+                              {/* Card metadata */}
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-slate-400">
+                                {card.repetitions > 0 ? (
+                                  <>
+                                    <span className="font-medium text-slate-500">{card.intervalDays}d interval</span>
+                                    <span>· ease {card.ease.toFixed(2)}</span>
+                                    <span>· due {new Date(card.dueAt).toLocaleDateString()}</span>
+                                  </>
+                                ) : (
+                                  <span className="text-indigo-600 font-medium">New card</span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Edit & Delete Actions */}
+                            <div className="flex shrink-0 items-center gap-1 opacity-70 group-hover:opacity-100 transition-opacity">
+                              <button
+                                aria-label="Edit card"
+                                onClick={() => setEditingId(card.id)}
+                                className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-indigo-600 cursor-pointer"
+                              >
+                                <Pencil aria-hidden className="size-3.5" />
+                              </button>
+                              <button
+                                aria-label="Delete card"
+                                onClick={() => deleteCard.mutate(card.id)}
+                                className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              >
+                                <Trash2 aria-hidden className="size-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -282,7 +649,9 @@ export default function FlashcardsTab({ document }) {
       {decksQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
       )}
-      {decksQuery.status === 'error' && <ErrorState error={decksQuery.error} onRetry={decksQuery.refetch} />}
+      {decksQuery.status === 'error' && (
+        <ErrorState error={decksQuery.error} onRetry={decksQuery.refetch} title="Could not load flashcards" />
+      )}
       {decksQuery.status === 'success' && decksQuery.data.decks.length === 0 && (
         <Card className="p-8 text-center text-sm text-slate-400">
           No decks for this document yet — generate one above.

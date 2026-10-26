@@ -183,20 +183,58 @@ export async function reducePartials(
             // Halve the group — at a paragraph boundary for single texts — and
             // combine the halves instead, guaranteeing forward progress.
             if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0) {
-              const half = splitGroup(batchTexts);
-              if (half) {
-                text = await reducePartials(half, {
+              if (batchTexts.length > 1) {
+                const mid = Math.ceil(batchTexts.length / 2);
+                const groupA = batchTexts.slice(0, mid);
+                const groupB = batchTexts.slice(mid);
+                const [subA, subB] = await Promise.all([
+                  reducePartials(groupA, {
+                    instruction: reduceInstruction,
+                    cfg,
+                    maxTokens,
+                    stage: `${stage} (sub-split A)`,
+                    meta,
+                    batchCharLimit,
+                    reasoningEffort,
+                    combineState,
+                  }),
+                  reducePartials(groupB, {
+                    instruction: reduceInstruction,
+                    cfg,
+                    maxTokens,
+                    stage: `${stage} (sub-split B)`,
+                    meta,
+                    batchCharLimit,
+                    reasoningEffort,
+                    combineState,
+                  }),
+                ]);
+                text = await reducePartials([subA, subB], {
                   instruction: reduceInstruction,
                   cfg,
                   maxTokens,
-                  stage: `${stage} (sub-split)`,
+                  stage: `${stage} (sub-merge)`,
                   meta,
                   batchCharLimit,
                   reasoningEffort,
                   combineState,
                 });
               } else {
-                throw err;
+                const half = splitSingleText(batchTexts[0]);
+                if (half) {
+                  text = await reducePartials(half, {
+                    instruction: reduceInstruction,
+                    cfg,
+                    maxTokens,
+                    stage: `${stage} (sub-split)`,
+                    meta,
+                    batchCharLimit,
+                    reasoningEffort,
+                    combineState,
+                  });
+                } else {
+                  throw err;
+                }
               }
             } else {
               throw err;
@@ -214,17 +252,12 @@ export async function reducePartials(
 }
 
 /**
- * Split a failing group into two smaller groups. Multi-text groups split at
- * the midpoint; single texts split at a paragraph boundary near the middle
+ * Split a single failing text at a paragraph boundary near the middle.
+ * Single texts split at a paragraph boundary near the middle
  * (their content is only used as combine input, so the cut is safe).
  */
-function splitGroup(texts) {
-  if (texts.length > 1) {
-    const mid = Math.ceil(texts.length / 2);
-    return [texts.slice(0, mid), texts.slice(mid)];
-  }
-  const single = texts[0] ?? '';
-  if (single.length < 800) return null; // too small to benefit; surface the error
+function splitSingleText(single) {
+  if (!single || single.length < 800) return null; // too small to benefit; surface the error
   const paras = single.split(/\n\n+/);
   if (paras.length < 2) return null;
   let acc = 0;
@@ -238,7 +271,16 @@ function splitGroup(texts) {
   }
   const a = paras.slice(0, cut).join('\n\n');
   const b = paras.slice(cut).join('\n\n');
-  return [a, b].filter((t) => t.trim().length > 0);
+  const result = [a, b].filter((t) => t.trim().length > 0);
+  return result.length === 2 ? result : null;
+}
+
+function splitGroup(texts) {
+  if (texts.length > 1) {
+    const mid = Math.ceil(texts.length / 2);
+    return [texts.slice(0, mid), texts.slice(mid)];
+  }
+  return splitSingleText(texts[0]);
 }
 
 /** Persist resumable per-batch state under the owning kind's summary row. */

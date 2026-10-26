@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams, Link } from 'react-router-dom';
 import {
@@ -11,14 +11,14 @@ import {
 } from '../components/ui.jsx';
 import clsx from 'clsx';
 
-const RATINGS = [
-  { value: 'AGAIN', label: 'Again', className: 'bg-rose-100 text-rose-700 hover:bg-rose-200' },
-  { value: 'HARD', label: 'Hard', className: 'bg-amber-100 text-amber-700 hover:bg-amber-200' },
-  { value: 'GOOD', label: 'Good', className: 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200' },
-  { value: 'EASY', label: 'Easy', className: 'bg-sky-100 text-sky-700 hover:bg-sky-200' },
+export const RATINGS = [
+  { value: 'AGAIN', label: 'Again', sublabel: '10m relearn', className: 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 hover:border-rose-300' },
+  { value: 'HARD', label: 'Hard', sublabel: 'Tough recall', className: 'border border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100 hover:border-amber-300' },
+  { value: 'GOOD', label: 'Known', sublabel: 'Good recall', className: 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:border-emerald-300' },
+  { value: 'EASY', label: 'Easy', sublabel: 'Instant recall', className: 'border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 hover:border-sky-300' },
 ];
 
-function ReviewSession({ deckId, onExit }) {
+export function ReviewSession({ deckId, onExit }) {
   const queryClient = useQueryClient();
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
@@ -29,15 +29,28 @@ function ReviewSession({ deckId, onExit }) {
     queryFn: () => api.get(`/review/queue${deckId ? `?deckId=${deckId}` : ''}`),
   });
 
-  const answer = useMutation({
-    mutationFn: ({ cardId, rating }) => api.post('/review/answer', { cardId, rating }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['due-count'] }),
+  const deckQuery = useQuery({
+    queryKey: ['deck', deckId],
+    queryFn: () => api.get(`/decks/${deckId}`),
+    enabled: Boolean(deckId),
   });
 
-  const cards = queue.data?.cards ?? [];
+  const answer = useMutation({
+    mutationFn: ({ cardId, rating }) => api.post('/review/answer', { cardId, rating }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['due-count'] });
+      queryClient.invalidateQueries({ queryKey: ['decks'] });
+      if (deckId) queryClient.invalidateQueries({ queryKey: ['deck', deckId] });
+    },
+  });
+
+  // Use due queue cards if available; if reviewing a specific deck with 0 due cards, allow reviewing ahead with all deck cards
+  const queueCards = queue.data?.cards ?? [];
+  const deckCards = deckQuery.data?.deck?.cards ?? [];
+  const cards = queueCards.length > 0 ? queueCards : (deckId ? deckCards : []);
 
   const current = cards[index];
-  const finished = queue.status === 'success' && index >= cards.length;
+  const finished = (queue.status === 'success' || deckQuery.status === 'success') && cards.length > 0 && index >= cards.length;
   const totalResults = results.AGAIN + results.HARD + results.GOOD + results.EASY;
 
   const rate = (rating) => {
@@ -54,8 +67,55 @@ function ReviewSession({ deckId, onExit }) {
     );
   };
 
-  if (queue.status === 'pending') return <Spinner label="Loading your queue…" />;
-  if (queue.status === 'error') return <ErrorState error={queue.error} onRetry={queue.refetch} />;
+  useEffect(() => {
+    if (finished || !current) return;
+    const onKey = (e) => {
+      if (['INPUT', 'TEXTAREA'].includes(e.target?.tagName)) return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        if (!flipped) {
+          e.preventDefault();
+          setFlipped(true);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onExit();
+      } else if (flipped) {
+        if (e.key === '1') rate('AGAIN');
+        else if (e.key === '2') rate('HARD');
+        else if (e.key === '3') rate('GOOD');
+        else if (e.key === '4') rate('EASY');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [flipped, finished, current, answer.isPending]);
+
+  if (queue.status === 'pending' || (deckId && deckQuery.status === 'pending' && queueCards.length === 0)) {
+    return <Spinner label="Loading your flashcards…" />;
+  }
+
+  if (queue.status === 'error') {
+    return <ErrorState error={queue.error} onRetry={queue.refetch} />;
+  }
+
+  if (cards.length === 0) {
+    return (
+      <Card className="mx-auto max-w-lg p-8 text-center">
+        <CheckCircle2 aria-hidden className="mx-auto size-10 text-emerald-500" />
+        <h2 className="mt-3 text-lg font-bold text-slate-900">
+          {deckId ? 'No cards due in this deck' : 'All caught up!'}
+        </h2>
+        <p className="mt-1 text-sm text-slate-500">
+          {deckId
+            ? 'There are no cards in this deck waiting for review right now.'
+            : 'You have no flashcards due across any of your decks right now.'}
+        </p>
+        <div className="mt-6 flex justify-center gap-2">
+          <Button onClick={onExit}>Return to decks</Button>
+        </div>
+      </Card>
+    );
+  }
 
   if (finished) {
     return (
@@ -63,7 +123,7 @@ function ReviewSession({ deckId, onExit }) {
         <PartyPopper aria-hidden className="mx-auto size-10 text-emerald-500" />
         <h2 className="mt-3 text-lg font-bold text-slate-900">Session complete</h2>
         <p className="mt-1 text-sm text-slate-500">You reviewed {totalResults} card{totalResults === 1 ? '' : 's'}.</p>
-        <div className="mt-4 flex justify-center gap-2">
+        <div className="mt-4 flex flex-wrap justify-center gap-2">
           {RATINGS.map((r) =>
             results[r.value] > 0 ? (
               <Badge key={r.value} tone="slate">{r.label}: {results[r.value]}</Badge>
@@ -75,8 +135,10 @@ function ReviewSession({ deckId, onExit }) {
             variant="secondary"
             onClick={() => {
               setIndex(0);
+              setFlipped(false);
               setResults({ AGAIN: 0, HARD: 0, GOOD: 0, EASY: 0 });
               queue.refetch();
+              if (deckId) deckQuery.refetch();
             }}
           >
             <RotateCcw aria-hidden className="size-4" /> Review again
@@ -92,60 +154,106 @@ function ReviewSession({ deckId, onExit }) {
       <div className="mb-4 flex items-center gap-3">
         <div className="flex-1">
           <div className="mb-1.5 flex justify-between text-xs text-slate-500">
-            <span>{deckId ? 'Deck review' : 'All decks'}</span>
-            <span>{index + 1} of {cards.length}</span>
+            <span>{deckQuery.data?.deck?.name ? deckQuery.data.deck.name : (deckId ? 'Deck review' : 'All decks')}</span>
+            <span className="font-semibold text-slate-700">Card {index + 1} of {cards.length}</span>
           </div>
-          <ProgressBar value={index} max={cards.length} />
+          <ProgressBar value={index + 1} max={cards.length} tone="indigo" />
         </div>
         <Button variant="ghost" size="sm" onClick={onExit}>Exit</Button>
       </div>
 
-      <button
-        onClick={() => setFlipped((f) => !f)}
-        aria-label={flipped ? 'Show question' : 'Reveal answer'}
-        className={clsx(
-          'flex min-h-72 w-full flex-col items-center justify-center gap-3 rounded-2xl border-2 p-8 text-center shadow-sm transition-colors',
-          flipped ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200 bg-white hover:border-indigo-200'
-        )}
-      >
-        <Badge tone={flipped ? 'green' : 'slate'}>
-          {flipped ? 'Answer' : 'Question'}
-          {current.deckName && !deckId ? ` · ${current.deckName}` : ''}
-        </Badge>
-        <p className="text-lg font-medium leading-relaxed text-slate-900">
-          {flipped ? current.back : current.front}
-        </p>
-        <span className="mt-2 flex items-center gap-1 text-xs text-slate-400">
-          {flipped ? (
-            <>Click to see the question again <RotateCcw aria-hidden className="size-3" /></>
-          ) : (
-            <>Click to reveal the answer <Eye aria-hidden className="size-3" /></>
-          )}
-        </span>
-      </button>
-
-      {flipped && (
-        <div className="mt-4 grid grid-cols-4 gap-2">
-          {RATINGS.map((r) => (
-            <button
-              key={r.value}
-              onClick={() => rate(r.value)}
-              disabled={answer.isPending}
-              className={clsx(
-                'h-11 rounded-lg text-sm font-semibold transition-colors disabled:opacity-50',
-                r.className
-              )}
-            >
-              {r.label}
-            </button>
-          ))}
+      <div className="rounded-2xl border-2 border-slate-200 bg-white p-6 sm:p-8 shadow-xs transition-colors">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="rounded-md bg-indigo-50 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-indigo-700">
+              Question
+            </span>
+            {current.deckName && !deckId && (
+              <span className="text-xs text-slate-400 truncate max-w-48">{current.deckName}</span>
+            )}
+          </div>
+          <div className="max-h-60 overflow-y-auto px-1 py-2 text-base sm:text-lg font-medium leading-relaxed text-slate-900 break-words">
+            {current.front}
+          </div>
         </div>
-      )}
-      {!flipped && (
-        <p className="mt-4 text-center text-sm text-slate-400">
-          Recall the answer, then flip and rate how well you knew it.
-        </p>
-      )}
+
+        {!flipped ? (
+          <div className="mt-8 flex flex-col items-center justify-center border-t border-slate-100 pt-6">
+            <Button
+              size="lg"
+              className="w-full sm:w-auto min-w-44 shadow-sm font-semibold gap-2"
+              onClick={() => setFlipped(true)}
+            >
+              <Eye aria-hidden className="size-4" /> Show answer
+            </Button>
+            <span className="mt-2 text-xs text-slate-400">Click or press Space</span>
+          </div>
+        ) : (
+          <div className="mt-6 space-y-4 border-t border-slate-100 pt-5">
+            <div className="flex items-center gap-2">
+              <span className="rounded-md bg-emerald-50 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-emerald-700">
+                Answer
+              </span>
+            </div>
+            {/* Scrollable container prevents text overflow on smaller screens */}
+            <div className="max-h-64 sm:max-h-80 overflow-y-auto rounded-xl bg-slate-50/80 p-4 text-sm sm:text-base text-slate-700 leading-relaxed break-words whitespace-pre-wrap border border-slate-100">
+              {current.back}
+            </div>
+
+            <div className="pt-2">
+              <p className="mb-2 text-center text-xs font-medium text-slate-500">
+                Rate your recall to schedule next review:
+              </p>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {RATINGS.map((r) => (
+                  <button
+                    key={r.value}
+                    onClick={() => rate(r.value)}
+                    disabled={answer.isPending}
+                    className={clsx(
+                      'flex flex-col items-center justify-center rounded-xl py-2.5 px-3 transition-all cursor-pointer disabled:opacity-50 active:scale-95',
+                      r.className
+                    )}
+                  >
+                    <span className="text-sm font-semibold">{r.label}</span>
+                    <span className="text-[11px] opacity-75">{r.sublabel}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 flex items-center justify-between text-xs text-slate-500 px-1">
+        <button
+          onClick={() => {
+            if (index > 0) {
+              setIndex((i) => i - 1);
+              setFlipped(false);
+            }
+          }}
+          disabled={index === 0}
+          className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+        >
+          Previous card
+        </button>
+        <span>
+          {cards.length - (index + 1)} card{cards.length - (index + 1) === 1 ? '' : 's'} remaining
+        </span>
+        <button
+          onClick={() => {
+            if (index < cards.length - 1) {
+              setIndex((i) => i + 1);
+              setFlipped(false);
+            }
+          }}
+          disabled={index >= cards.length - 1}
+          className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+        >
+          Next card
+        </button>
+      </div>
     </div>
   );
 }
@@ -153,7 +261,13 @@ function ReviewSession({ deckId, onExit }) {
 export default function Review() {
   const [params, setParams] = useSearchParams();
   const deckId = params.get('deckId');
-  const [sessionActive, setSessionActive] = useState(false);
+  const [sessionActive, setSessionActive] = useState(Boolean(deckId));
+
+  useEffect(() => {
+    if (deckId) {
+      setSessionActive(true);
+    }
+  }, [deckId]);
 
   const decks = useQuery({ queryKey: ['decks'], queryFn: () => api.get('/decks') });
   const dueCount = useQuery({
@@ -171,7 +285,13 @@ export default function Review() {
   if (sessionActive) {
     return (
       <PageShell title="Review session">
-        <ReviewSession deckId={deckId} onExit={() => setSessionActive(false)} />
+        <ReviewSession
+          deckId={deckId}
+          onExit={() => {
+            setSessionActive(false);
+            setParams({});
+          }}
+        />
       </PageShell>
     );
   }

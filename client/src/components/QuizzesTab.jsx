@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ListChecks, Sparkles, Loader2, Trash2, RotateCcw, ChevronLeft, CircleCheck, CircleX, History,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
-import { Button, Card, Select, Badge, ProgressBar, Modal } from './ui.jsx';
+import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, EmptyState, Spinner } from './ui.jsx';
 import clsx from 'clsx';
 
 /* ── Quiz runner ─────────────────────────────────────────────────────────── */
@@ -305,7 +305,17 @@ export default function QuizzesTab({ document }) {
       {runningQuizId && fullQuizQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
       )}
+      {runningQuizId && fullQuizQuery.status === 'error' && (
+        <ErrorState error={fullQuizQuery.error} onRetry={fullQuizQuery.refetch} title="Could not load quiz" />
+      )}
       {runningQuiz && <QuizRunner quiz={runningQuiz} onExit={() => setRunningQuizId(null)} />}
+
+      {!runningQuiz && quizzesQuery.status === 'pending' && (
+        <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
+      )}
+      {!runningQuiz && quizzesQuery.status === 'error' && (
+        <ErrorState error={quizzesQuery.error} onRetry={quizzesQuery.refetch} title="Could not load quizzes" />
+      )}
 
       {!runningQuiz && quizzesQuery.status === 'success' && quizzes.length === 0 && (
         <Card className="p-8 text-center text-sm text-slate-400">No quizzes for this document yet — generate one above.</Card>

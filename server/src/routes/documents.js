@@ -8,7 +8,7 @@ import { uploadLimiter } from '../middleware/rateLimit.js';
 import { notFound, badRequest, payloadTooLarge } from '../errors.js';
 import { storage, generateStorageKey } from '../services/storage.js';
 import { detectKind, SUPPORTED_EXTENSIONS, MIME_BY_EXT, EXT_BY_MIME } from '../services/extract/index.js';
-import { queueDocumentProcessing } from '../services/documents.js';
+import { queueDocumentProcessing, reprocessDocument } from '../services/documents.js';
 import { prepareDocumentMarkdown } from '../services/markdownPrep.js';
 
 export const documentsRouter = Router();
@@ -242,9 +242,7 @@ documentsRouter.get('/documents/:id/markdown', async (req, res, next) => {
 documentsRouter.post('/documents/:id/reprocess', async (req, res, next) => {
   try {
     const doc = await findOwnedDocument(req);
-    if (doc.status === 'PROCESSING') throw badRequest('Document is already being processed');
-    await prisma.document.update({ where: { id: doc.id }, data: { status: 'PENDING', errorMessage: null } });
-    queueDocumentProcessing(doc.id);
+    await reprocessDocument(doc.id, { userId: req.user.id, force: req.body?.force === true });
     res.json({ ok: true });
   } catch (err) {
     next(err);

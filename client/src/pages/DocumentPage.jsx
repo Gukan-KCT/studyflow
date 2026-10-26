@@ -13,9 +13,24 @@ import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
 import TutorTab from '../components/TutorTab.jsx';
 import {
-  Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal,
+  Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
 } from '../components/ui.jsx';
 import { formatBytes, formatDate, unitLabel } from '../lib/format.js';
+
+const TAB_ALIASES = {
+  quizzes: 'quiz',
+  flashcard: 'flashcards',
+  cards: 'flashcards',
+  summaries: 'summary',
+  documents: 'content',
+  document: 'content',
+};
+
+function normalizeTab(raw) {
+  if (!raw) return 'content';
+  const lower = raw.toLowerCase();
+  return TAB_ALIASES[lower] || lower;
+}
 
 const STATUS_BADGE = {
   PENDING: { label: 'Queued', tone: 'slate' },
@@ -70,6 +85,11 @@ function ProcessingNotice({ document: doc, onReprocess }) {
             {doc.status === 'PENDING' ? 'Queued for processing…' : 'Extracting text and building chunks…'}
           </h3>
           <p className="max-w-sm text-sm text-slate-500">This usually takes a few seconds. The page updates automatically.</p>
+          {onReprocess && (
+            <Button variant="secondary" size="sm" className="mt-2 text-slate-600" onClick={onReprocess}>
+              <RotateCcw aria-hidden className="size-4" /> Retry extraction
+            </Button>
+          )}
         </div>
       </Card>
     );
@@ -118,15 +138,18 @@ export default function DocumentPage() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get('tab');
-  const [tab, setTabState] = useState(requestedTab || 'content');
+  const [tab, setTabState] = useState(normalizeTab(requestedTab));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionError, setActionError] = useState('');
 
   useEffect(() => {
-    if (requestedTab && requestedTab !== tab) {
-      setTabState(requestedTab);
+    if (requestedTab) {
+      const normalized = normalizeTab(requestedTab);
+      if (normalized !== tab) {
+        setTabState(normalized);
+      }
     }
-  }, [requestedTab]);
+  }, [requestedTab, tab]);
 
   const handleTabChange = (newTab) => {
     setTabState(newTab);
@@ -234,51 +257,53 @@ export default function DocumentPage() {
         ]}
       />
 
-      {tab === 'content' && (
-        <>
-          {!isReady && (
-            <ProcessingNotice document={doc} onReprocess={() => reprocess.mutate()} />
-          )}
-          {isReady && (
-            <Card className="overflow-hidden !p-0">
-              {isPdf ? (
-                <div className="h-[calc(100vh-320px)] min-h-[480px]">
+      <ErrorBoundary key={tab} title="Could not display tab">
+        {tab === 'content' && (
+          <>
+            {!isReady && (
+              <ProcessingNotice document={doc} onReprocess={() => reprocess.mutate()} />
+            )}
+            {isReady && (
+              <Card className="overflow-hidden !p-0">
+                {isPdf ? (
+                  <div className="h-[calc(100vh-320px)] min-h-[480px]">
+                    <PdfViewer documentId={doc.id} />
+                  </div>
+                ) : (
+                  <div className="max-h-[calc(100vh-320px)] min-h-[480px] overflow-y-auto px-6 py-5">
+                    <ExtractedTextView documentId={doc.id} fileExt={doc.fileExt} />
+                  </div>
+                )}
+              </Card>
+            )}
+            {!isReady && canViewFile && doc.status !== 'NEEDS_OCR' && null}
+            {doc.status === 'NEEDS_OCR' && (
+              <Card className="mt-4 overflow-hidden !p-0">
+                <div className="h-[calc(100vh-420px)] min-h-[360px]">
                   <PdfViewer documentId={doc.id} />
                 </div>
-              ) : (
-                <div className="max-h-[calc(100vh-320px)] min-h-[480px] overflow-y-auto px-6 py-5">
-                  <ExtractedTextView documentId={doc.id} fileExt={doc.fileExt} />
-                </div>
-              )}
-            </Card>
-          )}
-          {!isReady && canViewFile && doc.status !== 'NEEDS_OCR' && null}
-          {doc.status === 'NEEDS_OCR' && (
-            <Card className="mt-4 overflow-hidden !p-0">
-              <div className="h-[calc(100vh-420px)] min-h-[360px]">
-                <PdfViewer documentId={doc.id} />
-              </div>
-            </Card>
-          )}
-        </>
-      )}
-      {tab === 'summary' && isReady && <SummariesTab document={doc} />}
-      {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
-      {tab === 'quiz' && isReady && <QuizzesTab document={doc} />}
-      {tab === 'tutor' && isReady && (
-        <TutorTab
-          document={doc}
-          onJumpToPage={(citation) => {
-            if (citation.page && isPdf) {
-              handleTabChange('content');
-              // PdfViewer picks up the page via its own state; jump is best-effort
-              window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
-            } else {
-              handleTabChange('content');
-            }
-          }}
-        />
-      )}
+              </Card>
+            )}
+          </>
+        )}
+        {tab === 'summary' && isReady && <SummariesTab document={doc} />}
+        {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
+        {tab === 'quiz' && isReady && <QuizzesTab document={doc} />}
+        {tab === 'tutor' && isReady && (
+          <TutorTab
+            document={doc}
+            onJumpToPage={(citation) => {
+              if (citation.page && isPdf) {
+                handleTabChange('content');
+                // PdfViewer picks up the page via its own state; jump is best-effort
+                window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
+              } else {
+                handleTabChange('content');
+              }
+            }}
+          />
+        )}
+      </ErrorBoundary>
 
       <Modal
         open={confirmDelete}

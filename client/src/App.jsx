@@ -39,6 +39,7 @@ export default function App() {
           <Route path="/" element={<Dashboard />} />
           <Route path="/library" element={<Library />} />
           <Route path="/library/:documentId" element={<DocumentPage />} />
+          <Route path="/documents/:documentId" element={<DocumentPage />} />
           <Route path="/review" element={<Review />} />
           <Route path="/progress" element={<Progress />} />
           <Route path="/usage" element={<Usage />} />

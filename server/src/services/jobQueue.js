@@ -12,18 +12,27 @@ let workerScheduled = false;
 // In-memory registry of active abort controllers for explicit cancellation
 const activeJobControllers = new Map();
 
-// Progress throttle state: jobId -> timestamp
+// Progress throttle state: jobId -> timestamp, jobId -> stage
 const lastProgressUpdate = new Map();
+const lastProgressStage = new Map();
 
 /**
  * Throttle progress writes to the database so rapid loops don't overwhelm PostgreSQL.
+ * If stage changes, write immediately so transitions are never dropped.
  */
 async function updateJobProgress(jobId, progress, force = false) {
   const now = Date.now();
   const last = lastProgressUpdate.get(jobId) || 0;
-  if (!force && now - last < 400) return;
+  const lastStage = lastProgressStage.get(jobId);
+  const stageChanged = progress?.stage && progress.stage !== lastStage;
+
+  if (!force && !stageChanged && now - last < 400) return;
 
   lastProgressUpdate.set(jobId, now);
+  if (progress?.stage) {
+    lastProgressStage.set(jobId, progress.stage);
+  }
+
   try {
     await prisma.generationJob.update({
       where: { id: jobId },
@@ -128,6 +137,7 @@ async function executeJob(job, signal) {
     });
   } finally {
     lastProgressUpdate.delete(jobId);
+    lastProgressStage.delete(jobId);
   }
 }
 
