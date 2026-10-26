@@ -1,7 +1,8 @@
 import { prisma } from '../../lib/prisma.js';
+import { logger } from '../../logger.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
-import { buildBatches, batchSignature, callWithPacing } from './mapreduce.js';
+import { buildBatches, batchSignature, callWithPacing, mapWithConcurrency } from './mapreduce.js';
 export { batchSignature };
 import { newOperationId } from '../usage.js';
 import { effectiveMapCharLimit } from './config.js';
@@ -228,11 +229,11 @@ function splitGroup(texts) {
   return [a, b].filter((t) => t.trim().length > 0);
 }
 
-/** Persist resumable per-batch state under the DETAILED summary row. */
-async function persistPartials(documentId, userId, state) {
+/** Persist resumable per-batch state under the owning kind's summary row. */
+async function persistPartials(documentId, userId, state, kind = 'DETAILED') {
   await prisma.summary.upsert({
-    where: { documentId_kind: { documentId, kind: 'DETAILED' } },
-    create: { documentId, userId, kind: 'DETAILED', content: null, partials: state },
+    where: { documentId_kind: { documentId, kind } },
+    create: { documentId, userId, kind, content: null, partials: state },
     update: { content: null, partials: state },
   });
 }
@@ -268,30 +269,53 @@ export async function generateSummary({ userId, documentId, kind }) {
     const batchCharLimit = effectiveMapCharLimit(cfg);
     const batches = buildBatches(texts, batchCharLimit);
 
-    // Resume state: reuse partial results whose input signature still matches
-    // (provider + model + exact batch contents). A provider/model switch or
-    // re-processed document invalidates them automatically.
-    const existingRow = await prisma.summary.findUnique({
-      where: { documentId_kind: { documentId, kind: 'DETAILED' } },
-      select: { partials: true },
+    // Resume + cross-kind reuse: section summaries saved by EITHER kind are
+    // interchangeable (identical map instruction) and keyed by an exact input
+    // signature (provider + model + batch content). A compact request reuses
+    // detailed's saved batches — and vice versa — so only unfinished batches
+    // are requested; unchanged inputs never trigger provider calls.
+    const batchTextsAll = batches.map((b) => b.indices.map((idx) => texts[idx]));
+    const siblingKind = kind === 'DETAILED' ? 'COMPACT' : 'DETAILED';
+    const candidateRows = await prisma.summary.findMany({
+      where: { documentId, kind: { in: [kind, siblingKind] } },
+      select: { kind: true, partials: true },
     });
-    let state =
-      existingRow?.partials && existingRow.partials.provider === cfg.provider && existingRow.partials.model === cfg.model
-        ? { ...existingRow.partials, batches: { ...(existingRow.partials.batches ?? {}) }, total: batches.length }
-        : { provider: cfg.provider, model: cfg.model, total: batches.length, batches: {} };
+    const state = { provider: cfg.provider, model: cfg.model, total: batches.length, batches: {}, combine: null };
+    for (const row of candidateRows) {
+      const st = row.partials;
+      if (!st || st.provider !== cfg.provider || st.model !== cfg.model) continue;
+      if (row.kind === kind) {
+        // own row: keep its combine checkpoints too
+        if (st.combine?.sig) state.combine = st.combine;
+      }
+      for (const [k, v] of Object.entries(st.batches ?? {})) {
+        const i = Number(k);
+        if (i < batches.length && v?.sig === batchSignature(batchTextsAll[i], cfg.provider, cfg.model) && v.text) {
+          state.batches[i] = { sig: v.sig, text: v.text };
+        }
+      }
+    }
+    await persistPartials(documentId, userId, state, kind);
 
     const mapInstruction =
       `Summarize this PART of a longer study document (${unit}s may be labeled like [${unit} 3]). ` +
       'Preserve key facts, definitions, terms, numbers and examples in concise Markdown bullets. ' +
       'This partial summary will later be merged with others.';
 
-    const partialTexts = [];
-    for (let i = 0; i < batches.length; i++) {
-      const batchTexts = batches[i].indices.map((idx) => texts[idx]);
-      const sig = batchSignature(batchTexts, cfg.provider, cfg.model);
-      let text = state.batches[i]?.sig === sig ? state.batches[i].text : null;
-      if (!text) {
-        text = await summarizeTexts(batchTexts, {
+    // Independent map batches run with bounded concurrency (2): roughly halves
+    // map wall time on slow gateways while respecting rate limits. Each batch
+    // persists its checkpoint the moment it completes.
+    const reused = batches.filter((_, i) => state.batches[i]?.text).length;
+    if (reused > 0) {
+      logger.info('map batches reused from checkpoints', { documentId, kind, reused, total: batches.length });
+    }
+    await mapWithConcurrency(
+      batches.map((batch, i) => ({ batch, i })),
+      2,
+      async ({ batch, i }) => {
+        if (state.batches[i]?.text) return; // reused from checkpoint
+        const batchTexts = batch.indices.map((idx) => texts[idx]);
+        const text = await summarizeTexts(batchTexts, {
           instruction: mapInstruction,
           cfg,
           maxTokens: 4096,
@@ -299,12 +323,14 @@ export async function generateSummary({ userId, documentId, kind }) {
           meta,
           reasoningEffort: 'medium',
         });
-        state.batches[i] = { sig, text };
-        // Persist after every successful batch so rate limits / crashes resume
-        await persistPartials(documentId, userId, state);
+        state.batches[i] = {
+          sig: batchSignature(batchTexts, cfg.provider, cfg.model),
+          text,
+        };
+        await persistPartials(documentId, userId, state, kind);
       }
-      partialTexts.push(text);
-    }
+    );
+    const partialTexts = batches.map((_, i) => state.batches[i].text);
 
     // Combine passes checkpoint through the same partials row: each completed
     // group persists immediately, so stalled runs resume at the exact group.

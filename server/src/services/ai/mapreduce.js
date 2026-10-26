@@ -64,3 +64,23 @@ export async function callWithPacing(fn, stage, { maxWaits = RATE_LIMIT_MAX_WAIT
     }
   }
 }
+
+/**
+ * Run an async worker over items with bounded concurrency (results keep input
+ * order). Used for independent map batches: 2 concurrent requests roughly
+ * halves map wall time against slow gateways while staying gentle on rate
+ * limits. Batch checkpoints are persisted by the worker as each completes.
+ */
+export async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
