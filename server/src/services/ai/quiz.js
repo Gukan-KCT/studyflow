@@ -75,8 +75,10 @@ function buildBatches(chunks) {
   return batches;
 }
 
-export async function generateQuiz({ userId, documentId, questionCount = 8, title }) {
+export async function generateQuiz({ userId, documentId, questionCount = 8, title, onProgress, signal }) {
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
+  onProgress?.({ stage: 'Reading document and preparing questions', percent: 10 });
 
   const cfg = await resolveAiConfig(userId);
   const meta = { userId, feature: 'quizzes', operationId: newOperationId() };
@@ -86,7 +88,15 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   const perBatch = Math.ceil(target / batches.length) + 2;
 
   const pooled = [];
-  for (const batch of batches) {
+  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+    const batch = batches[batchIdx];
+    onProgress?.({
+      stage: `Generating quiz questions (batch ${batchIdx + 1} of ${batches.length})`,
+      done: pooled.length,
+      total: target,
+      percent: Math.min(85, 10 + Math.round(((batchIdx + 1) / batches.length) * 75)),
+    });
     const labeled = batch
       .map((c) =>
         c.pageStart != null
@@ -119,6 +129,9 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
     }
     if (pooled.length >= target * 2) break;
   }
+
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
+  onProgress?.({ stage: 'Saving quiz', percent: 90 });
 
   const questions = pooled.slice(0, target);
   if (questions.length === 0) {

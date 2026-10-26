@@ -2,11 +2,13 @@ import { createApp } from './app.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { waitForDatabase } from './lib/prisma.js';
+import { reconcileOnStartup } from './services/jobQueue.js';
 
 const app = createApp();
 
 try {
   await waitForDatabase();
+  await reconcileOnStartup();
   const server = app.listen(config.port, () => {
     logger.info(`studyflow-api listening`, { port: config.port, env: config.env });
   });

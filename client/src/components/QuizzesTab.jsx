@@ -4,6 +4,7 @@ import {
   ListChecks, Sparkles, Loader2, Trash2, RotateCcw, ChevronLeft, CircleCheck, CircleX, History,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
+import { useDocumentJobs } from '../lib/useJobs.js';
 import { Button, Card, Select, Badge, ProgressBar, Modal } from './ui.jsx';
 import clsx from 'clsx';
 
@@ -186,17 +187,25 @@ export default function QuizzesTab({ document }) {
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
 
+  const { getActiveJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
+  const activeJob = getActiveJob('QUIZ');
+
   const quizzesQuery = useQuery({
     queryKey: ['document-quizzes', document.id],
     queryFn: () => api.get(`/quizzes?documentId=${document.id}`),
   });
 
+  useEffect(() => {
+    queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
+  }, [activeJob?.status]);
+
   const generate = useMutation({
     mutationFn: () =>
-      api.post(`/documents/${document.id}/quizzes/generate`, { questionCount: Number(count) }, { timeoutMs: 300_000 }),
+      api.post(`/documents/${document.id}/quizzes/generate`, { questionCount: Number(count) }),
     onSuccess: () => {
       setError('');
-      queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
+      queryClient.invalidateQueries({ queryKey: ['document-jobs', document.id] });
+      queryClient.invalidateQueries({ queryKey: ['active-jobs'] });
     },
     onError: (err) => setError(err instanceof ApiError ? err.message : 'Quiz generation failed'),
   });
@@ -222,6 +231,10 @@ export default function QuizzesTab({ document }) {
   });
   const runningQuiz = runningQuizId ? fullQuizQuery.data?.quiz : null;
 
+  const progress = activeJob?.progress ?? {};
+  const percent = progress.percent ?? (activeJob?.status === 'QUEUED' ? 5 : 30);
+  const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating quiz questions…');
+
   return (
     <div className="space-y-4">
       {error && (
@@ -231,7 +244,40 @@ export default function QuizzesTab({ document }) {
         </div>
       )}
 
-      {!runningQuiz && (
+      {!runningQuiz && activeJob && (
+        <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
+                <Loader2 aria-hidden className="size-5 animate-spin" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">Generating quiz with AI</h3>
+                  <Badge tone="indigo">{activeJob.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
+                </div>
+                <p className="text-xs text-slate-500">{stage}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-rose-600 hover:bg-rose-50"
+                onClick={() => cancelJob(activeJob.id)}
+                disabled={isCancelling}
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+          <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
+          <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
+        </Card>
+      )}
+
+      {!runningQuiz && !activeJob && (
         <Card className="p-5">
           <div className="flex flex-wrap items-center gap-3">
             <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
@@ -249,7 +295,7 @@ export default function QuizzesTab({ document }) {
               </Select>
               <Button onClick={() => generate.mutate()} loading={generate.isPending}>
                 {!generate.isPending && <Sparkles aria-hidden className="size-4" />}
-                {generate.isPending ? 'Generating…' : 'Generate quiz'}
+                {generate.isPending ? 'Starting…' : 'Generate quiz'}
               </Button>
             </div>
           </div>

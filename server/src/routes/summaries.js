@@ -4,7 +4,7 @@ import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, unprocessable } from '../errors.js';
-import { generateSummary } from '../services/ai/tasks.js';
+import { enqueueJob } from '../services/jobQueue.js';
 
 export const summariesRouter = Router();
 summariesRouter.use(attachUser, requireAuth);
@@ -55,21 +55,14 @@ summariesRouter.post('/documents/:id/summaries/generate', aiLimiter, async (req,
   try {
     await findOwnedDocument(req);
     const { kind } = z.object({ kind: z.enum(['COMPACT', 'DETAILED']) }).parse(req.body ?? {});
-    try {
-      const summary = await generateSummary({ userId: req.user.id, documentId: req.params.id, kind });
-      res.json({ summary });
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('This document')) {
-        throw unprocessable(err.message);
-      }
-      if (err instanceof Error && err.message.includes('not configured yet')) {
-        throw unprocessable(err.message);
-      }
-      if (err instanceof Error && err.message.includes('empty summary')) {
-        throw unprocessable(err.message);
-      }
-      throw err;
-    }
+    const type = kind === 'COMPACT' ? 'SUMMARY_COMPACT' : 'SUMMARY_DETAILED';
+    const job = await enqueueJob({
+      userId: req.user.id,
+      documentId: req.params.id,
+      type,
+      params: { kind },
+    });
+    res.status(202).json({ job });
   } catch (err) {
     next(err);
   }

@@ -5,7 +5,8 @@ import {
   Layers, Sparkles, Loader2, Trash2, Pencil, Check, X, Plus, Brain, ChevronDown, ChevronUp,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
-import { Button, Card, Select, Textarea, Badge, Modal } from './ui.jsx';
+import { useDocumentJobs } from '../lib/useJobs.js';
+import { Button, Card, Select, Textarea, Badge, Modal, ProgressBar } from './ui.jsx';
 
 function CardEditor({ card, deckId, onClose }) {
   const queryClient = useQueryClient();
@@ -184,21 +185,33 @@ export default function FlashcardsTab({ document }) {
   const [count, setCount] = useState('12');
   const [error, setError] = useState('');
 
+  const { getActiveJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
+  const activeJob = getActiveJob('FLASHCARDS');
+
   const decksQuery = useQuery({
     queryKey: ['document-decks', document.id],
     queryFn: () => api.get(`/decks?documentId=${document.id}`),
   });
 
+  useEffect(() => {
+    queryClient.invalidateQueries({ queryKey: ['document-decks', document.id] });
+    queryClient.invalidateQueries({ queryKey: ['due-count'] });
+  }, [activeJob?.status]);
+
   const generate = useMutation({
     mutationFn: () =>
-      api.post(`/documents/${document.id}/decks/generate`, { cardCount: Number(count) }, { timeoutMs: 300_000 }),
+      api.post(`/documents/${document.id}/decks/generate`, { cardCount: Number(count) }),
     onSuccess: () => {
       setError('');
-      queryClient.invalidateQueries({ queryKey: ['document-decks', document.id] });
-      queryClient.invalidateQueries({ queryKey: ['due-count'] });
+      queryClient.invalidateQueries({ queryKey: ['document-jobs', document.id] });
+      queryClient.invalidateQueries({ queryKey: ['active-jobs'] });
     },
     onError: (err) => setError(err instanceof ApiError ? err.message : 'Flashcard generation failed'),
   });
+
+  const progress = activeJob?.progress ?? {};
+  const percent = progress.percent ?? (activeJob?.status === 'QUEUED' ? 5 : 30);
+  const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating cards…');
 
   return (
     <div className="space-y-4">
@@ -209,35 +222,62 @@ export default function FlashcardsTab({ document }) {
         </div>
       )}
 
-      <Card className="p-5">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
-            <Sparkles aria-hidden className="size-5" />
+      {activeJob ? (
+        <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
+                <Loader2 aria-hidden className="size-5 animate-spin" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">Generating flashcards with AI</h3>
+                  <Badge tone="indigo">{activeJob.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
+                </div>
+                <p className="text-xs text-slate-500">{stage}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-rose-600 hover:bg-rose-50"
+                onClick={() => cancelJob(activeJob.id)}
+                disabled={isCancelling}
+              >
+                Cancel
+              </Button>
+            </div>
           </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="text-sm font-semibold text-slate-900">Generate flashcards with AI</h3>
-            <p className="text-sm text-slate-500">Cards are validated and saved into an editable deck you can review with spaced repetition.</p>
+          <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
+          <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
+        </Card>
+      ) : (
+        <Card className="p-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
+              <Sparkles aria-hidden className="size-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-semibold text-slate-900">Generate flashcards with AI</h3>
+              <p className="text-sm text-slate-500">Cards are validated and saved into an editable deck you can review with spaced repetition.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Select value={count} onChange={(e) => setCount(e.target.value)} className="w-28" aria-label="Number of cards">
+                <option value="8">8 cards</option>
+                <option value="12">12 cards</option>
+                <option value="16">16 cards</option>
+                <option value="24">24 cards</option>
+              </Select>
+              <Button onClick={() => generate.mutate()} loading={generate.isPending}>
+                {!generate.isPending && <Sparkles aria-hidden className="size-4" />}
+                {generate.isPending ? 'Starting…' : 'Generate deck'}
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <Select value={count} onChange={(e) => setCount(e.target.value)} className="w-28" aria-label="Number of cards">
-              <option value="8">8 cards</option>
-              <option value="12">12 cards</option>
-              <option value="16">16 cards</option>
-              <option value="24">24 cards</option>
-            </Select>
-            <Button onClick={() => generate.mutate()} loading={generate.isPending}>
-              {!generate.isPending && <Sparkles aria-hidden className="size-4" />}
-              {generate.isPending ? 'Generating…' : 'Generate deck'}
-            </Button>
-          </div>
-        </div>
-        {generate.isPending && (
-          <div className="mt-3 flex items-center gap-2 rounded-lg bg-indigo-50 px-4 py-2.5 text-sm text-indigo-800">
-            <Loader2 aria-hidden className="size-4 animate-spin" />
-            Reading your document and writing cards — large documents take longer.
-          </div>
-        )}
-      </Card>
+        </Card>
+      )}
 
       {decksQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>

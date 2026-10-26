@@ -1,0 +1,348 @@
+import { prisma } from '../lib/prisma.js';
+import { logger } from '../logger.js';
+import { generateSummary } from './ai/tasks.js';
+import { generateFlashcards } from './ai/flashcards.js';
+import { generateQuiz } from './ai/quiz.js';
+import { notFound, forbidden } from '../errors.js';
+
+const MAX_CONCURRENT_JOBS = 2;
+let activeWorkers = 0;
+let workerScheduled = false;
+
+// In-memory registry of active abort controllers for explicit cancellation
+const activeJobControllers = new Map();
+
+// Progress throttle state: jobId -> timestamp
+const lastProgressUpdate = new Map();
+
+/**
+ * Throttle progress writes to the database so rapid loops don't overwhelm PostgreSQL.
+ */
+async function updateJobProgress(jobId, progress, force = false) {
+  const now = Date.now();
+  const last = lastProgressUpdate.get(jobId) || 0;
+  if (!force && now - last < 400) return;
+
+  lastProgressUpdate.set(jobId, now);
+  try {
+    await prisma.generationJob.update({
+      where: { id: jobId },
+      data: { progress },
+    });
+  } catch (err) {
+    logger.warn('Failed to update job progress in database', { jobId, error: err.message });
+  }
+}
+
+/**
+ * Execute an individual job using its appropriate service.
+ */
+async function executeJob(job, signal) {
+  const { id: jobId, userId, documentId, type, params } = job;
+  const onProgress = (p) => updateJobProgress(jobId, p);
+
+  logger.info('Starting background generation job', { jobId, userId, documentId, type });
+
+  try {
+    let result = null;
+
+    if (type === 'SUMMARY_COMPACT') {
+      const summary = await generateSummary({
+        userId,
+        documentId,
+        kind: 'COMPACT',
+        onProgress,
+        signal,
+      });
+      result = { summaryId: summary.id, kind: summary.kind };
+    } else if (type === 'SUMMARY_DETAILED') {
+      const summary = await generateSummary({
+        userId,
+        documentId,
+        kind: 'DETAILED',
+        onProgress,
+        signal,
+      });
+      result = { summaryId: summary.id, kind: summary.kind };
+    } else if (type === 'FLASHCARDS') {
+      const deck = await generateFlashcards({
+        userId,
+        documentId,
+        cardCount: params?.cardCount,
+        deckName: params?.name,
+        onProgress,
+        signal,
+      });
+      result = { deckId: deck.id, cardCount: deck.cards?.length ?? 0 };
+    } else if (type === 'QUIZ') {
+      const quiz = await generateQuiz({
+        userId,
+        documentId,
+        questionCount: params?.questionCount,
+        title: params?.title,
+        onProgress,
+        signal,
+      });
+      result = { quizId: quiz.id, questionCount: quiz.questions?.length ?? 0 };
+    } else {
+      throw new Error(`Unsupported job type: ${type}`);
+    }
+
+    if (signal?.aborted) {
+      throw new Error('Generation cancelled by user');
+    }
+
+    // Mark completed once result is persisted
+    await prisma.generationJob.update({
+      where: { id: jobId },
+      data: {
+        status: 'COMPLETED',
+        result,
+        progress: { stage: 'Complete', percent: 100 },
+        completedAt: new Date(),
+      },
+    });
+
+    logger.info('Background generation job completed successfully', { jobId, type });
+  } catch (err) {
+    const isCancelled = signal?.aborted || err.message === 'Generation cancelled by user';
+    const finalStatus = isCancelled ? 'CANCELLED' : 'FAILED';
+    const cleanError = isCancelled ? 'Generation cancelled by user' : (err.message || 'Generation failed');
+
+    logger.warn('Background generation job ended with failure or cancellation', {
+      jobId,
+      type,
+      status: finalStatus,
+      error: cleanError,
+    });
+
+    await prisma.generationJob.update({
+      where: { id: jobId },
+      data: {
+        status: finalStatus,
+        error: cleanError,
+        completedAt: new Date(),
+      },
+    }).catch((dbErr) => {
+      logger.error('Failed to update job failure status', { jobId, error: dbErr.message });
+    });
+  } finally {
+    lastProgressUpdate.delete(jobId);
+  }
+}
+
+/**
+ * Worker loop: picks up queued jobs and processes them with bounded concurrency.
+ */
+export async function processNextJob() {
+  if (activeWorkers >= MAX_CONCURRENT_JOBS) {
+    return;
+  }
+
+  // Find oldest queued job
+  let nextJob = null;
+  try {
+    nextJob = await prisma.generationJob.findFirst({
+      where: { status: 'QUEUED' },
+      orderBy: { createdAt: 'asc' },
+    });
+  } catch (err) {
+    logger.error('Error fetching next queued job', { error: err.message });
+    return;
+  }
+
+  if (!nextJob) {
+    return;
+  }
+
+  // Atomic reservation: update status to RUNNING only if still QUEUED
+  const claim = await prisma.generationJob.updateMany({
+    where: { id: nextJob.id, status: 'QUEUED' },
+    data: { status: 'RUNNING', startedAt: new Date() },
+  });
+
+  if (claim.count === 0) {
+    // Another worker claimed it or it was cancelled concurrently
+    return;
+  }
+
+  activeWorkers++;
+  const controller = new AbortController();
+  activeJobControllers.set(nextJob.id, controller);
+
+  // Execute asynchronously so worker loop doesn't block
+  (async () => {
+    try {
+      await executeJob(nextJob, controller.signal);
+    } catch (err) {
+      logger.error('Unhandled error in worker execution', { jobId: nextJob.id, error: err.message });
+    } finally {
+      activeJobControllers.delete(nextJob.id);
+      activeWorkers--;
+      triggerWorker();
+    }
+  })();
+
+  // If there's still concurrency capacity, check for more queued jobs immediately
+  if (activeWorkers < MAX_CONCURRENT_JOBS) {
+    triggerWorker();
+  }
+}
+
+export function triggerWorker() {
+  if (workerScheduled) return;
+  workerScheduled = true;
+  setImmediate(async () => {
+    workerScheduled = false;
+    await processNextJob();
+  });
+}
+
+/**
+ * Enqueue a generation job, or return an existing active job (idempotent).
+ */
+export async function enqueueJob({ userId, documentId, type, params = {} }) {
+  // Check for an existing active job for the same resource to avoid duplicate generation
+  const existing = await prisma.generationJob.findFirst({
+    where: {
+      userId,
+      documentId: documentId || null,
+      type,
+      status: { in: ['QUEUED', 'RUNNING'] },
+    },
+    include: {
+      document: { select: { id: true, title: true } },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  if (existing) {
+    triggerWorker();
+    return existing;
+  }
+
+  const job = await prisma.generationJob.create({
+    data: {
+      userId,
+      documentId: documentId || null,
+      type,
+      params,
+      status: 'QUEUED',
+      progress: { stage: 'Queued for processing', percent: 0 },
+    },
+    include: {
+      document: { select: { id: true, title: true } },
+    },
+  });
+
+  triggerWorker();
+  return job;
+}
+
+/**
+ * Get job by ID with ownership enforcement.
+ */
+export async function getJob(jobId, userId) {
+  const job = await prisma.generationJob.findUnique({
+    where: { id: jobId },
+    include: {
+      document: { select: { id: true, title: true } },
+    },
+  });
+
+  if (!job) throw notFound('Job not found');
+  if (job.userId !== userId) throw forbidden('You do not have access to this job');
+
+  return job;
+}
+
+/**
+ * List jobs for a user with optional filters.
+ */
+export async function listJobs(userId, { documentId, type, activeOnly = false, limit = 20 } = {}) {
+  const where = {
+    userId,
+    ...(documentId ? { documentId } : {}),
+    ...(type ? { type } : {}),
+    ...(activeOnly ? { status: { in: ['QUEUED', 'RUNNING'] } } : {}),
+  };
+
+  const jobs = await prisma.generationJob.findMany({
+    where,
+    include: {
+      document: { select: { id: true, title: true } },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: limit,
+  });
+
+  return jobs;
+}
+
+/**
+ * Explicitly cancel a job with ownership enforcement.
+ */
+export async function cancelJob(jobId, userId) {
+  const job = await prisma.generationJob.findUnique({
+    where: { id: jobId },
+  });
+
+  if (!job) throw notFound('Job not found');
+  if (job.userId !== userId) throw forbidden('You do not have access to this job');
+
+  if (job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED') {
+    return job;
+  }
+
+  // Abort running AI request if active
+  const controller = activeJobControllers.get(jobId);
+  if (controller) {
+    controller.abort();
+    activeJobControllers.delete(jobId);
+  }
+
+  const updated = await prisma.generationJob.update({
+    where: { id: jobId },
+    data: {
+      status: 'CANCELLED',
+      error: 'Cancelled by user',
+      completedAt: new Date(),
+    },
+    include: {
+      document: { select: { id: true, title: true } },
+    },
+  });
+
+  return updated;
+}
+
+/**
+ * Server restart recovery: safely reconciles dangling RUNNING jobs on startup.
+ */
+export async function reconcileOnStartup() {
+  try {
+    const dangling = await prisma.generationJob.findMany({
+      where: { status: 'RUNNING' },
+    });
+
+    if (dangling.length > 0) {
+      logger.info(`Reconciling ${dangling.length} interrupted job(s) from previous process run`);
+      for (const job of dangling) {
+        await prisma.generationJob.update({
+          where: { id: job.id },
+          data: {
+            status: 'QUEUED',
+            progress: {
+              stage: 'Resuming after server restart',
+              percent: job.progress?.percent ?? 0,
+            },
+          },
+        });
+      }
+    }
+
+    triggerWorker();
+  } catch (err) {
+    logger.error('Failed to reconcile jobs on startup', { error: err.message });
+  }
+}

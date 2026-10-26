@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
 import { Badge } from './ui.jsx';
+import GenerationIndicator from './GenerationIndicator.jsx';
 
 const nav = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
@@ -124,6 +125,7 @@ export default function AppLayout({ dueCount }) {
           </div>
         </header>
 
+        <GenerationIndicator />
         <main className="min-h-0 flex-1 overflow-y-auto">
           <Outlet />
         </main>

@@ -253,11 +253,13 @@ async function persistPartials(documentId, userId, state, kind) {
   });
 }
 
-export async function generateSummary({ userId, documentId, kind }) {
+export async function generateSummary({ userId, documentId, kind, onProgress, signal }) {
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
   // Shared retrieval for BOTH compact and detailed summaries: guarantees the
   // document exists, is owned, is READY, and has persisted, non-empty chunks —
   // with distinct per-stage errors instead of an empty source payload.
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
+  onProgress?.({ stage: 'Analyzing document structure', percent: 5 });
 
   const cfg = await resolveAiConfig(userId);
   const { instruction, maxTokens } = PROMPTS[kind];
@@ -267,6 +269,8 @@ export async function generateSummary({ userId, documentId, kind }) {
   let content;
   const totalChars = chunks.reduce((n, c) => n + c.content.length, 0);
   if (totalChars <= DIRECT_CHAR_LIMIT) {
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+    onProgress?.({ stage: 'Summarizing document', percent: 30 });
     content = await summarizeTexts(chunks.map((c) => formatChunkForPrompt(c, unit)), {
       instruction,
       cfg,
@@ -324,10 +328,18 @@ export async function generateSummary({ userId, documentId, kind }) {
     if (reused > 0) {
       logger.info('map batches reused from checkpoints', { documentId, kind, reused, total: batches.length });
     }
+    onProgress?.({
+      stage: reused > 0 ? `Reusing ${reused} saved batches` : 'Starting batch summaries',
+      done: reused,
+      total: batches.length,
+      percent: Math.round((reused / batches.length) * 40) + 10,
+    });
+
     await mapWithConcurrency(
       batches.map((batch, i) => ({ batch, i })),
       2,
       async ({ batch, i }) => {
+        if (signal?.aborted) throw new Error('Generation cancelled by user');
         if (state.batches[i]?.text) return; // reused from checkpoint
         const batchTexts = batch.indices.map((idx) => texts[idx]);
         const text = await summarizeTexts(batchTexts, {
@@ -343,9 +355,24 @@ export async function generateSummary({ userId, documentId, kind }) {
           text,
         };
         await persistPartials(documentId, userId, state, kind);
+        const doneBatches = Object.keys(state.batches).length;
+        onProgress?.({
+          stage: `Summarizing batch ${i + 1} of ${batches.length}`,
+          done: doneBatches,
+          total: batches.length,
+          percent: Math.min(80, 10 + Math.round((doneBatches / batches.length) * 70)),
+        });
       }
     );
     const partialTexts = batches.map((_, i) => state.batches[i].text);
+
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+    onProgress?.({
+      stage: 'Combining batch summaries',
+      done: batches.length,
+      total: batches.length,
+      percent: 85,
+    });
 
     // Combine passes checkpoint through the same partials row: each completed
     // group persists immediately, so stalled runs resume at the exact group.
@@ -358,6 +385,7 @@ export async function generateSummary({ userId, documentId, kind }) {
           : null;
       },
       async set(level, idx, batchTexts, text) {
+        if (signal?.aborted) throw new Error('Generation cancelled by user');
         state.combine = state.combine?.sig === combineSig ? state.combine : { sig: combineSig, levels: {} };
         state.combine.levels[level] = state.combine.levels[level] ?? {};
         state.combine.levels[level][idx] = {
@@ -365,6 +393,12 @@ export async function generateSummary({ userId, documentId, kind }) {
           text,
         };
         await persistPartials(documentId, userId, state, kind);
+        onProgress?.({
+          stage: 'Combining batch summaries',
+          done: batches.length,
+          total: batches.length,
+          percent: 90,
+        });
       },
     };
     content = await reducePartials(partialTexts, {
@@ -378,6 +412,9 @@ export async function generateSummary({ userId, documentId, kind }) {
       combineState,
     });
   }
+
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
+  onProgress?.({ stage: 'Finalizing summary', percent: 95 });
 
   if (!content || content.length < 20) {
     throw new Error('The AI returned an empty summary — try again or use a different model');

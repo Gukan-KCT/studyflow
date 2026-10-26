@@ -5,6 +5,7 @@ import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, unprocessable, badRequest } from '../errors.js';
 import { generateQuiz, gradeShortAnswer } from '../services/ai/quiz.js';
+import { enqueueJob } from '../services/jobQueue.js';
 
 export const quizzesRouter = Router();
 quizzesRouter.use(attachUser, requireAuth);
@@ -78,19 +79,13 @@ quizzesRouter.post('/documents/:id/quizzes/generate', aiLimiter, async (req, res
         title: z.string().trim().max(140).optional(),
       })
       .parse(req.body ?? {});
-    try {
-      const quiz = await generateQuiz({ userId: req.user.id, documentId: doc.id, questionCount, title });
-      res.status(201).json({ quiz: { id: quiz.id, title: quiz.title, questionCount: quiz.questions.length } });
-    } catch (err) {
-      if (err instanceof Error) {
-        if (err.message.startsWith('This document')) throw unprocessable(err.message);
-        if (err.message.includes('not configured yet')) throw unprocessable(err.message);
-        if (err.message.includes('could be generated') || err.message.includes('could not be parsed')) {
-          throw unprocessable(err.message);
-        }
-      }
-      throw err;
-    }
+    const job = await enqueueJob({
+      userId: req.user.id,
+      documentId: doc.id,
+      type: 'QUIZ',
+      params: { questionCount, title },
+    });
+    res.status(202).json({ job });
   } catch (err) {
     next(err);
   }

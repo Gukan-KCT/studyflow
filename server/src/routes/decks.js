@@ -6,6 +6,7 @@ import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, unprocessable } from '../errors.js';
 import { generateFlashcards } from '../services/ai/flashcards.js';
 import { scheduleCard } from '../services/srs.js';
+import { enqueueJob } from '../services/jobQueue.js';
 
 export const decksRouter = Router();
 decksRouter.use(attachUser, requireAuth);
@@ -107,19 +108,13 @@ decksRouter.post('/documents/:id/decks/generate', aiLimiter, async (req, res, ne
     const { cardCount, name } = z
       .object({ cardCount: z.coerce.number().int().min(4).max(30).optional(), name: z.string().trim().max(120).optional() })
       .parse(req.body ?? {});
-    try {
-      const deck = await generateFlashcards({ userId: req.user.id, documentId: doc.id, cardCount, deckName: name });
-      res.status(201).json({ deck: { ...deck, cardCount: deck.cards.length } });
-    } catch (err) {
-      if (err instanceof Error) {
-        if (err.message.startsWith('This document')) throw unprocessable(err.message);
-        if (err.message.includes('not configured yet')) throw unprocessable(err.message);
-        if (err.message.includes('could be generated') || err.message.includes('could not be parsed')) {
-          throw unprocessable(err.message);
-        }
-      }
-      throw err;
-    }
+    const job = await enqueueJob({
+      userId: req.user.id,
+      documentId: doc.id,
+      type: 'FLASHCARDS',
+      params: { cardCount, name },
+    });
+    res.status(202).json({ job });
   } catch (err) {
     next(err);
   }

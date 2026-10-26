@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, Trash2, RotateCcw, FileScan, AlertTriangle, FileText, PenLine,
@@ -116,9 +116,27 @@ export default function DocumentPage() {
   const { documentId } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState('content');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get('tab');
+  const [tab, setTabState] = useState(requestedTab || 'content');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionError, setActionError] = useState('');
+
+  useEffect(() => {
+    if (requestedTab && requestedTab !== tab) {
+      setTabState(requestedTab);
+    }
+  }, [requestedTab]);
+
+  const handleTabChange = (newTab) => {
+    setTabState(newTab);
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (newTab === 'content') next.delete('tab');
+      else next.set('tab', newTab);
+      return next;
+    }, { replace: true });
+  };
 
   const documentQuery = useQuery({
     queryKey: ['document', documentId],
@@ -206,7 +224,7 @@ export default function DocumentPage() {
       <Tabs
         className="mb-4"
         value={tab}
-        onChange={setTab}
+        onChange={handleTabChange}
         tabs={[
           { value: 'content', label: 'Document' },
           { value: 'summary', label: 'Summaries', disabled: !isReady },
@@ -252,11 +270,11 @@ export default function DocumentPage() {
           document={doc}
           onJumpToPage={(citation) => {
             if (citation.page && isPdf) {
-              setTab('content');
+              handleTabChange('content');
               // PdfViewer picks up the page via its own state; jump is best-effort
               window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
             } else {
-              setTab('content');
+              handleTabChange('content');
             }
           }}
         />

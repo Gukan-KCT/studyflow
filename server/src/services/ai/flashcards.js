@@ -67,8 +67,10 @@ function dedupe(cards) {
   return out;
 }
 
-export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12 }) {
+export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal }) {
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
+  onProgress?.({ stage: 'Reading document and preparing batches', percent: 10 });
 
   const cfg = await resolveAiConfig(userId);
   const meta = { userId, feature: 'flashcards', operationId: newOperationId() };
@@ -78,7 +80,15 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   const perBatch = Math.ceil(target / batches.length) + 2; // buffer for dedupe/losses
 
   const pooled = [];
-  for (const batch of batches) {
+  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+    const batch = batches[batchIdx];
+    onProgress?.({
+      stage: `Generating flashcards (batch ${batchIdx + 1} of ${batches.length})`,
+      done: pooled.length,
+      total: target,
+      percent: Math.min(85, 10 + Math.round(((batchIdx + 1) / batches.length) * 75)),
+    });
     const labeled = batch
       .map((c) =>
         c.pageStart != null
@@ -116,6 +126,9 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
     }
     if (pooled.length >= target * 2) break;
   }
+
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
+  onProgress?.({ stage: 'Saving flashcard deck', percent: 90 });
 
   const finalCards = dedupe(pooled).slice(0, target);
   if (finalCards.length === 0) {

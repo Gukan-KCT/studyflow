@@ -66,6 +66,7 @@ model User {
   attempts     QuizAttempt[]
   chatSessions ChatSession[]
   usageLogs    AiUsageLog[]
+  generationJobs GenerationJob[]
 }
 
 // Cached local Markdown representation of a document (no AI involved).
@@ -198,6 +199,7 @@ model Document {
   quizzes    Quiz[]
   chatSessions ChatSession[]
   markdown   DocumentMarkdown?
+  generationJobs GenerationJob[]
 
   @@index([userId, status, createdAt])
   @@index([userId, subjectId])
@@ -403,4 +405,43 @@ model ChatMessage {
   createdAt DateTime    @default(now())
 
   @@index([sessionId, createdAt])
+}
+
+enum JobType {
+  SUMMARY_COMPACT
+  SUMMARY_DETAILED
+  FLASHCARDS
+  QUIZ
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model GenerationJob {
+  id           String     @id @default(uuid()) @db.Uuid
+  userId       String     @db.Uuid
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documentId   String?    @db.Uuid
+  document     Document?  @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  type         JobType
+  status       JobStatus  @default(QUEUED)
+  params       Json?
+  progress     Json?
+  result       Json?
+  error        String?
+
+  createdAt    DateTime   @default(now())
+  startedAt    DateTime?
+  completedAt  DateTime?
+  updatedAt    DateTime   @updatedAt
+
+  @@index([userId, status, createdAt])
+  @@index([documentId, status])
+  @@index([status, createdAt])
 }
