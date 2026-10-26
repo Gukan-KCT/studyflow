@@ -42,14 +42,15 @@ function SummaryCard({ summary, onRegenerate, regenerating }) {
   );
 }
 
-function ResumeCard({ progress, onGenerate, generating }) {
+function ResumeCard({ meta, progress, onGenerate, generating }) {
   const pct = progress?.total ? Math.round((progress.done / progress.total) * 100) : null;
+  const Icon = meta?.icon ?? Loader2;
   return (
     <Card className="flex flex-col items-start p-5">
       <div className="mb-3 grid size-10 place-items-center rounded-lg bg-amber-50 text-amber-600">
-        <Loader2 aria-hidden className="size-5" />
+        <Icon aria-hidden className="size-5" />
       </div>
-      <h3 className="text-sm font-semibold text-slate-900">Detailed summary — partially generated</h3>
+      <h3 className="text-sm font-semibold text-slate-900">{meta?.title ?? 'Summary'} — partially generated</h3>
       <p className="mt-1 text-sm text-slate-500">
         A previous run stopped early (usually a provider rate limit). {progress?.done ?? 0} of {progress?.total ?? '?'} batches
         are already saved and will be reused — resuming only processes the rest.
@@ -160,6 +161,7 @@ export default function SummariesTab({ document }) {
             return (
               <ResumeCard
                 key={meta.kind}
+                meta={meta}
                 progress={interrupted.progress}
                 generating={busyKind === meta.kind}
                 onGenerate={() => generate.mutate(meta.kind)}

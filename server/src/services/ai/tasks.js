@@ -3,7 +3,7 @@ import { logger } from '../../logger.js';
 import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing, mapWithConcurrency } from './mapreduce.js';
-export { batchSignature };
+export { batchSignature, persistPartials, PROMPTS, COMBINE_CHAR_LIMIT };
 import { newOperationId } from '../usage.js';
 import { effectiveMapCharLimit } from './config.js';
 import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '../documentSource.js';
@@ -17,7 +17,14 @@ import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '..
  * text — the structured-JSON response mode is reserved for flashcards/quizzes.
  */
 const DIRECT_CHAR_LIMIT = 14_000;
-const MAP_CHAR_LIMIT = 12_000;
+/**
+ * Character budget for combine (reduce) groups. Documents up to DIRECT_CHAR_LIMIT
+ * (14k) are safely summarized in one direct request without chunking. Similarly,
+ * saved partial summaries are grouped under COMBINE_CHAR_LIMIT so they can be merged
+ * in one or a small number of combine calls without exceeding verified request
+ * constraints or forcing single-item groups. Configurable via AI_COMBINE_CHAR_LIMIT.
+ */
+const COMBINE_CHAR_LIMIT = Number(process.env.AI_COMBINE_CHAR_LIMIT) || DIRECT_CHAR_LIMIT;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
 
 const PROMPTS = {
@@ -27,7 +34,7 @@ const PROMPTS = {
       '- A 2-4 sentence overview paragraph\n' +
       '- A "## Key Points" section with 5-8 concise bullets capturing the essentials\n' +
       'Be brief but precise. Keep technical terms in **bold**. Total under 250 words.',
-    maxTokens: 4096,
+    maxTokens: 8192,
   },
   DETAILED: {
     instruction:
@@ -122,7 +129,7 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
  */
 export async function reducePartials(
   partials,
-  { instruction, cfg, maxTokens, stage, meta, batchCharLimit, reasoningEffort, combineState }
+  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState }
 ) {
   if (partials.length === 1) return partials[0];
 
@@ -156,42 +163,47 @@ export async function reducePartials(
       // inputs (content + provider + model) are unchanged.
       let text = combineState?.get?.(level, i, batchTexts);
       if (!text) {
-        try {
-          text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
-            instruction: reduceInstruction,
-            cfg,
-            maxTokens,
-            stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
-            meta,
-            reasoningEffort,
-          });
-        } catch (err) {
-          // Adaptive sub-split: a specific group can repeatedly stall or blow
-          // the reasoning budget (observed content-dependent on some gateways).
-          // Halve the group — at a paragraph boundary for single texts — and
-          // combine the halves instead, guaranteeing forward progress.
-          if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0) {
-            const half = splitGroup(batchTexts);
-            if (half) {
-              text = await reducePartials(half, {
-                instruction: reduceInstruction,
-                cfg,
-                maxTokens,
-                stage: `${stage} (sub-split)`,
-                meta,
-                batchCharLimit,
-                reasoningEffort,
-                combineState,
-              });
-              combineState?.set?.(level, i, batchTexts, text);
+        if (batchTexts.length === 1 && batches.length > 1) {
+          // An isolated partial summary does not need an expensive LLM call
+          // to "combine" with itself; carry it forward to the next level.
+          text = batchTexts[0];
+        } else {
+          try {
+            text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
+              instruction: reduceInstruction,
+              cfg,
+              maxTokens,
+              stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
+              meta,
+              reasoningEffort,
+            });
+          } catch (err) {
+            // Adaptive sub-split: a specific group can repeatedly stall or blow
+            // the reasoning budget (observed content-dependent on some gateways).
+            // Halve the group — at a paragraph boundary for single texts — and
+            // combine the halves instead, guaranteeing forward progress.
+            if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0) {
+              const half = splitGroup(batchTexts);
+              if (half) {
+                text = await reducePartials(half, {
+                  instruction: reduceInstruction,
+                  cfg,
+                  maxTokens,
+                  stage: `${stage} (sub-split)`,
+                  meta,
+                  batchCharLimit,
+                  reasoningEffort,
+                  combineState,
+                });
+              } else {
+                throw err;
+              }
             } else {
               throw err;
             }
-          } else {
-            throw err;
           }
+          if (text) await combineState?.set?.(level, i, batchTexts, text);
         }
-        if (text) combineState?.set?.(level, i, batchTexts, text);
       }
       combined.push(text);
     }
@@ -230,7 +242,10 @@ function splitGroup(texts) {
 }
 
 /** Persist resumable per-batch state under the owning kind's summary row. */
-async function persistPartials(documentId, userId, state, kind = 'DETAILED') {
+async function persistPartials(documentId, userId, state, kind) {
+  if (!kind) {
+    throw new Error('persistPartials requires an explicit summary kind');
+  }
   await prisma.summary.upsert({
     where: { documentId_kind: { documentId, kind } },
     create: { documentId, userId, kind, content: null, partials: state },
@@ -266,8 +281,8 @@ export async function generateSummary({ userId, documentId, kind }) {
     // Provider-aware batch size: gateways that drop large bodies (Darkbloom)
     // get much smaller batches; configurable via AI_MAP_CHAR_LIMIT /
     // DARKBLOOM_MAP_CHAR_LIMIT.
-    const batchCharLimit = effectiveMapCharLimit(cfg);
-    const batches = buildBatches(texts, batchCharLimit);
+    const mapBatchCharLimit = effectiveMapCharLimit(cfg);
+    const batches = buildBatches(texts, mapBatchCharLimit);
 
     // Resume + cross-kind reuse: section summaries saved by EITHER kind are
     // interchangeable (identical map instruction) and keyed by an exact input
@@ -342,14 +357,14 @@ export async function generateSummary({ userId, documentId, kind }) {
           ? state.combine.levels[level][idx].text
           : null;
       },
-      set(level, idx, batchTexts, text) {
+      async set(level, idx, batchTexts, text) {
         state.combine = state.combine?.sig === combineSig ? state.combine : { sig: combineSig, levels: {} };
         state.combine.levels[level] = state.combine.levels[level] ?? {};
         state.combine.levels[level][idx] = {
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
           text,
         };
-        persistPartials(documentId, userId, state);
+        await persistPartials(documentId, userId, state, kind);
       },
     };
     content = await reducePartials(partialTexts, {
@@ -358,7 +373,7 @@ export async function generateSummary({ userId, documentId, kind }) {
       maxTokens,
       stage: 'combining batch summaries',
       meta,
-      batchCharLimit,
+      batchCharLimit: COMBINE_CHAR_LIMIT,
       reasoningEffort: 'low',
       combineState,
     });

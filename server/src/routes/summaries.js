@@ -36,6 +36,7 @@ summariesRouter.get('/documents/:id/summaries', async (req, res, next) => {
         ? {
             content: null,
             progress: {
+              kind: s.kind,
               done: Object.keys(s.partials.batches ?? {}).length,
               total: s.partials.total ?? null,
               provider: s.partials.provider ?? null,
