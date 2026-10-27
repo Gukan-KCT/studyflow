@@ -552,8 +552,10 @@ export default function FlashcardsTab({ document }) {
   const [count, setCount] = useState('12');
   const [error, setError] = useState('');
 
-  const { getActiveJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
+  const { getActiveJob, getRecentJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
   const activeJob = getActiveJob('FLASHCARDS');
+  const recentJob = getRecentJob('FLASHCARDS');
+  const [dismissedJobId, setDismissedJobId] = useState(null);
 
   const decksQuery = useQuery({
     queryKey: ['document-decks', document.id],
@@ -570,6 +572,7 @@ export default function FlashcardsTab({ document }) {
       api.post(`/documents/${document.id}/decks/generate`, { cardCount: Number(count) }),
     onSuccess: () => {
       setError('');
+      setDismissedJobId(null);
       queryClient.invalidateQueries({ queryKey: ['document-jobs', document.id] });
       queryClient.invalidateQueries({ queryKey: ['active-jobs'] });
     },
@@ -580,12 +583,21 @@ export default function FlashcardsTab({ document }) {
   const percent = progress.percent ?? (activeJob?.status === 'QUEUED' ? 5 : 30);
   const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating cards…');
 
+  const jobFailed = recentJob?.status === 'FAILED' && !activeJob && dismissedJobId !== recentJob.id;
+
   return (
     <div className="space-y-4">
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
           <Button variant="ghost" size="sm" className="ml-2" onClick={() => setError('')}>Dismiss</Button>
+        </div>
+      )}
+
+      {jobFailed && (
+        <div role="alert" className="flex items-center justify-between rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          <span>{recentJob.error || 'Flashcard generation failed — please try again.'}</span>
+          <Button variant="ghost" size="sm" onClick={() => setDismissedJobId(recentJob.id)}>Dismiss</Button>
         </div>
       )}
 

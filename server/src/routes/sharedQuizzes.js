@@ -70,6 +70,24 @@ sharedQuizzesRouter.post('/shared/quiz/:token/start', sharedQuizLimiter, async (
     const body = startSchema.safeParse(req.body);
     const participantName = body.success && body.data.participantName ? body.data.participantName : null;
 
+    // Retry permission: when the owner disabled retries, a browser that
+    // already has an attempt for this share (tracked by an anonymous cookie,
+    // no personal data) is pointed back to it instead of getting a new one.
+    const retryCookie = req.cookies?.[`sq_${share.id}`];
+    if (!share.allowRetry && retryCookie) {
+      const existing = await prisma.sharedQuizAttempt.findUnique({ where: { id: retryCookie } });
+      if (existing && existing.shareId === share.id) {
+        return res.status(409).json({
+          error: { message: 'Retries are disabled for this quiz — your attempt is already recorded', code: 'RETRY_DISABLED' },
+          attempt: {
+            id: existing.id,
+            status: existing.status,
+            totalQuestions: existing.totalQuestions,
+          },
+        });
+      }
+    }
+
     const attempt = await prisma.sharedQuizAttempt.create({
       data: {
         shareId: share.id,
@@ -79,6 +97,14 @@ sharedQuizzesRouter.post('/shared/quiz/:token/start', sharedQuizLimiter, async (
         totalQuestions: share.quiz.questions.length,
         answers: [],
       },
+    });
+
+    // Anonymous session cookie: identifies THIS attempt for retry enforcement
+    // and page-refresh recovery. Random id only — no personal data.
+    res.cookie(`sq_${share.id}`, attempt.id, {
+      httpOnly: true,
+      sameSite: 'lax',
+      maxAge: 90 * 24 * 60 * 60 * 1000,
     });
 
     res.status(201).json({
@@ -128,6 +154,17 @@ sharedQuizzesRouter.post(
       // If already completed, safely return the existing completed attempt (idempotent, prevents score corruption)
       if (attempt.status === 'COMPLETED') {
         return res.json({ attempt });
+      }
+
+      // Retry enforcement: a browser with retries disabled cannot grade a
+      // second attempt (the attemptId is also verified against its cookie).
+      if (!share.allowRetry) {
+        const retryCookie = req.cookies?.[`sq_${share.id}`];
+        if (retryCookie && retryCookie !== attempt.id) {
+          return res.status(409).json({
+            error: { message: 'Retries are disabled for this quiz', code: 'RETRY_DISABLED' },
+          });
+        }
       }
 
       const parsed = submitSchema.safeParse(req.body);
@@ -193,7 +230,7 @@ sharedQuizzesRouter.post(
               explanation: q.explanation ?? null,
               feedback: 'Correct. Matches reference answer.',
             });
-          } else {
+          } else if (share.allowAiGrading) {
             const item = {
               questionId: q.id,
               type: q.type,
@@ -220,6 +257,21 @@ sharedQuizzesRouter.post(
                 points += score;
               })
             );
+          } else {
+            // Owner disabled AI grading for this link: deterministic handling
+            // only — no owner API quota is consumed by anonymous participants.
+            graded.push({
+              questionId: q.id,
+              type: q.type,
+              prompt: q.prompt,
+              given,
+              correct: false,
+              points: 0,
+              maxPoints: 1,
+              referenceAnswer: q.referenceAnswer,
+              explanation: q.explanation ?? null,
+              feedback: 'AI-assisted grading is disabled for this shared quiz — answer matches the reference answer only if identical.',
+            });
           }
         }
       }

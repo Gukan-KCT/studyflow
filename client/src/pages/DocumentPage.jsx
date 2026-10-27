@@ -12,6 +12,7 @@ import DocumentRenderer from '../components/DocumentRenderer.jsx';
 import SummariesTab from '../components/SummariesTab.jsx';
 import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
+import StudyGuideTab from '../components/StudyGuideTab.jsx';
 import TutorTab from '../components/TutorTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
@@ -217,6 +218,7 @@ export default function DocumentPage() {
         onChange={handleTabChange}
         tabs={[
           { value: 'content', label: 'Document' },
+          { value: 'guide', label: 'Study Guide', disabled: !isReady },
           { value: 'summary', label: 'Summaries', disabled: !isReady },
           { value: 'flashcards', label: 'Flashcards', disabled: !isReady },
           { value: 'quiz', label: 'Quizzes', disabled: !isReady },
@@ -251,6 +253,7 @@ export default function DocumentPage() {
             )}
           </>
         )}
+        {tab === 'guide' && isReady && <StudyGuideTab document={doc} />}
         {tab === 'summary' && isReady && <SummariesTab document={doc} />}
         {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
         {tab === 'quiz' && isReady && <QuizzesTab document={doc} />}

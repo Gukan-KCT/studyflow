@@ -3,6 +3,8 @@ import { logger } from '../logger.js';
 import { generateSummary } from './ai/tasks.js';
 import { generateFlashcards } from './ai/flashcards.js';
 import { generateQuiz } from './ai/quiz.js';
+import { runStudyGuideGeneration } from './studyGuide.js';
+import { prepareDocumentMarkdown } from './markdownPrep.js';
 import { notFound, forbidden } from '../errors.js';
 
 const MAX_CONCURRENT_JOBS = 2;
@@ -110,6 +112,17 @@ async function executeJob(job, signal) {
         queueWaitMs,
         totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
       };
+    } else if (type === 'STUDY_GUIDE') {
+      // Ensure the Markdown representation exists (cached, local, no AI)
+      await prepareDocumentMarkdown(documentId);
+      const guide = await prisma.studyGuide.findUnique({ where: { documentId } });
+      if (!guide) throw new Error('Study guide row missing — create it via the study-guide endpoint first');
+      await prisma.studyGuide.update({ where: { id: guide.id }, data: { status: 'GENERATING', errorMessage: null } });
+      // Credentials resolve server-side from the owner's saved settings
+      const { resolveAiConfig } = await import('./ai/config.js');
+      const resolved = await resolveAiConfig(userId);
+      await runStudyGuideGeneration({ guide, cfg: resolved, onProgress, signal });
+      result = { guideId: guide.id };
     } else {
       throw new Error(`Unsupported job type: ${type}`);
     }

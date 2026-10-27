@@ -393,6 +393,33 @@ quizzesRouter.post('/quizzes/:id/share/regenerate', async (req, res, next) => {
   }
 });
 
+/** Update sharing permissions for the active share link. */
+quizzesRouter.patch('/quizzes/:id/share/settings', async (req, res, next) => {
+  try {
+    const quiz = await findOwnedQuiz(req);
+    const data = z
+      .object({
+        allowRetry: z.boolean().optional(),
+        allowAiGrading: z.boolean().optional(),
+      })
+      .parse(req.body ?? {});
+
+    const activeShare = await prisma.quizShare.findFirst({
+      where: { quizId: quiz.id, isActive: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!activeShare) throw notFound('This quiz has no active share link');
+
+    const share = await prisma.quizShare.update({
+      where: { id: activeShare.id },
+      data,
+    });
+    res.json({ share });
+  } catch (err) {
+    next(err);
+  }
+});
+
 quizzesRouter.get('/quizzes/:id/shared-attempts', async (req, res, next) => {
   try {
     const quiz = await findOwnedQuiz(req);

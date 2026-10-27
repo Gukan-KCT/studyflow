@@ -68,6 +68,75 @@ model User {
   usageLogs    AiUsageLog[]
   generationJobs GenerationJob[]
   quizShares   QuizShare[]
+  studyGuides  StudyGuide[]
+}
+
+// Persistent progressive study guide for a document. Sections are persisted
+// individually as they complete so the UI renders progressively and failed
+// runs resume without regenerating completed sections.
+model StudyGuide {
+  id               String   @id @default(uuid()) @db.Uuid
+  documentId       String   @unique @db.Uuid
+  document         Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId           String   @db.Uuid
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Invalidation inputs: regenerate when any of these change
+  sourceHash       String // sha256 of source file (from DocumentMarkdown)
+  converterVersion String
+  promptVersion    String
+  provider         String
+  model            String
+
+  status           String   @default("PENDING") // PENDING | GENERATING | COMPLETED | FAILED | CANCELLED
+  outline          Json?    // [{key,title,required}] deterministic plan
+  errorMessage     String?
+
+  sections         StudyGuideSection[]
+  questions        StudyGuideQuestion[]
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([userId, status])
+}
+
+// One persisted section. key is stable ("big-idea", "must-remember",
+// "compare", "traps", "test-yourself", or custom like "sec-paging").
+// status: PENDING -> GENERATING -> COMPLETED | FAILED.
+model StudyGuideSection {
+  id         String     @id @default(uuid()) @db.Uuid
+  guideId    String     @db.Uuid
+  guide      StudyGuide @relation(fields: [guideId], references: [id], onDelete: Cascade)
+
+  key        String
+  title      String
+  idx        Int // display order
+  required   Boolean    @default(true)
+  status     String     @default("PENDING")
+  content    String?    @db.Text // markdown
+  pageStart  Int?
+  pageEnd    Int?
+  errorMessage String?
+
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  @@unique([guideId, key])
+  @@index([guideId, idx])
+}
+
+// Retrieval-practice questions for the Test Yourself section.
+model StudyGuideQuestion {
+  id        String     @id @default(uuid()) @db.Uuid
+  guideId   String     @db.Uuid
+  guide     StudyGuide @relation(fields: [guideId], references: [id], onDelete: Cascade)
+  idx       Int
+  question  String     @db.Text
+  answer    String     @db.Text
+
+  createdAt DateTime   @default(now())
+
+  @@index([guideId, idx])
 }
 
 // Cached local Markdown representation of a document (no AI involved).
@@ -200,6 +269,7 @@ model Document {
   quizzes    Quiz[]
   chatSessions ChatSession[]
   markdown   DocumentMarkdown?
+  studyGuide StudyGuide?
   generationJobs GenerationJob[]
 
   @@index([userId, status, createdAt])
@@ -415,6 +485,7 @@ enum JobType {
   SUMMARY_DETAILED
   FLASHCARDS
   QUIZ
+  STUDY_GUIDE
 }
 
 enum JobStatus {
@@ -461,6 +532,10 @@ model QuizShare {
   isActive    Boolean   @default(true)
   revokedAt   DateTime?
   expiresAt   DateTime?
+
+  // Owner controls for anonymous participants
+  allowRetry     Boolean @default(true) // visitors may take the quiz more than once
+  allowAiGrading Boolean @default(true) // short answers may use the owner's AI quota
 
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt

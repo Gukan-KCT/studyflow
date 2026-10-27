@@ -18,6 +18,7 @@ import { chatRouter } from './routes/chat.js';
 import { progressRouter } from './routes/progress.js';
 import { usageRouter } from './routes/usage.js';
 import { jobsRouter } from './routes/jobs.js';
+import { guidesRouter } from './routes/guides.js';
 
 export function createApp() {
   const app = express();
@@ -67,6 +68,7 @@ export function createApp() {
   app.use('/api', progressRouter);
   app.use('/api', usageRouter);
   app.use('/api', jobsRouter);
+  app.use('/api', guidesRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

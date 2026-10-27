@@ -1,0 +1,397 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
+import {
+  ArrowLeft, BookOpenCheck, RefreshCw, Lightbulb, ListChecks, GitCompareArrows,
+  AlertTriangle, HelpCircle, CheckCircle2, Circle, Loader2, XCircle, ChevronDown,
+  ChevronRight, Sparkles, Ban, Eye, EyeOff,
+} from 'lucide-react';
+import { api, ApiError } from '../api.js';
+import { Button, Card, Badge, Spinner, ErrorState, ProgressBar } from './ui.jsx';
+import MarkdownLite from './MarkdownLite.jsx';
+import clsx from 'clsx';
+
+const SECTION_ICONS = {
+  'big-idea': Lightbulb,
+  'must-remember': ListChecks,
+  compare: GitCompareArrows,
+  traps: AlertTriangle,
+  'test-yourself': HelpCircle,
+};
+
+function isTerminalJob(status) {
+  return status === 'COMPLETED' || status === 'FAILED' || status === 'CANCELLED';
+}
+
+/** Section display state: completed content, generating, pending, failed, N/A. */
+function sectionState(section) {
+  if (section.status === 'COMPLETED') {
+    // Test Yourself has no markdown content — its data lives in the questions table
+    if (section.key === 'test-yourself') return 'completed';
+    return section.content ? 'completed' : 'not-applicable';
+  }
+  if (section.status === 'FAILED') return 'failed';
+  if (section.status === 'GENERATING') return 'generating';
+  return 'pending';
+}
+
+/* ── Contents sidebar ────────────────────────────────────────────────────── */
+
+function ContentsPanel({ sections, activeKey, onJump, jobActive, onClose }) {
+  const visible = sections.filter((s) => {
+    const st = sectionState(s);
+    return st === 'completed' || st === 'not-applicable' || st === 'generating' || st === 'failed';
+  });
+  return (
+    <nav aria-label="Study guide contents" className="space-y-1">
+      {visible.length === 0 && <p className="px-3 py-2 text-sm text-slate-400">Sections will appear here as they are generated…</p>}
+      {visible.map((s) => {
+        const st = sectionState(s);
+        const Icon = SECTION_ICONS[s.key] ?? BookOpenCheck;
+        return (
+          <button
+            key={s.key}
+            onClick={() => onJump(s.key)}
+            className={clsx(
+              'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors',
+              activeKey === s.key ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'
+            )}
+          >
+            {st === 'completed' ? (
+              <CheckCircle2 aria-hidden className="size-4 shrink-0 text-emerald-500" />
+            ) : st === 'generating' ? (
+              <Loader2 aria-hidden className="size-4 shrink-0 animate-spin text-indigo-500" />
+            ) : st === 'failed' ? (
+              <XCircle aria-hidden className="size-4 shrink-0 text-rose-400" />
+            ) : (
+              <Circle aria-hidden className="size-4 shrink-0 text-slate-300" />
+            )}
+            <span className="flex-1 truncate">{s.title}</span>
+            {st === 'not-applicable' && <span className="text-[10px] text-slate-400">N/A</span>}
+          </button>
+        );
+      })}
+      {jobActive && (
+        <p className="flex items-center gap-2 px-3 pt-2 text-xs text-slate-400">
+          <Loader2 aria-hidden className="size-3 animate-spin" /> More sections are being written…
+        </p>
+      )}
+      {onClose && (
+        <button onClick={onClose} className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-500 lg:hidden">
+          Close contents
+        </button>
+      )}
+    </nav>
+  );
+}
+
+/* ── Test Yourself ───────────────────────────────────────────────────────── */
+
+function TestYourself({ questions }) {
+  const [revealed, setRevealed] = useState({});
+  if (!questions?.length) return null;
+  return (
+    <div className="space-y-3">
+      {questions.map((q, i) => {
+        const open = Boolean(revealed[i]);
+        return (
+          <div key={q.id ?? i} className="rounded-lg border border-slate-200 p-4">
+            <p className="text-sm font-semibold text-slate-900">
+              {i + 1}. {q.question}
+            </p>
+            <button
+              type="button"
+              onClick={() => setRevealed((r) => ({ ...r, [i]: !r[i] }))}
+              aria-expanded={open}
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+            >
+              {open ? <EyeOff aria-hidden className="size-3.5" /> : <Eye aria-hidden className="size-3.5" />}
+              {open ? 'Hide answer' : 'Reveal answer'}
+            </button>
+            {open && (
+              <div className="mt-2 rounded-md bg-emerald-50 px-3 py-2 text-sm leading-relaxed text-emerald-900" role="note">
+                <MarkdownLite content={q.answer} />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ── Section renderer ────────────────────────────────────────────────────── */
+
+function SectionBlock({ section, children }) {
+  const st = sectionState(section);
+  return (
+    <section id={`sg-${section.key}`} className="scroll-mt-24">
+      <h2 className="mb-3 flex items-center gap-2 text-lg font-bold text-slate-900">
+        {section.title}
+        {st === 'generating' && <Loader2 aria-hidden className="size-4 animate-spin text-indigo-500" />}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+function SectionBody({ section }) {
+  const st = sectionState(section);
+  if (st === 'pending') {
+    return <p className="rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-400">Pending — this section will be generated next.</p>;
+  }
+  if (st === 'generating') {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/50 px-4 py-3 text-sm text-indigo-800">
+        <Loader2 aria-hidden className="size-4 animate-spin" /> Writing this section…
+      </div>
+    );
+  }
+  if (st === 'failed') {
+    const reasoningExhausted = /output-token budget on reasoning/i.test(section.errorMessage ?? '');
+    return (
+      <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
+        <p className="font-medium">
+          Could not generate this section because the AI response was
+          {reasoningExhausted ? ' incomplete (the model ran out of its thinking budget).' : ' incomplete.'}
+        </p>
+        <p className="mt-1 text-rose-700/80">Your completed sections are saved. Use Resume generation to retry the remaining sections.</p>
+      </div>
+    );
+  }
+  if (st === 'not-applicable') {
+    return <p className="text-sm italic text-slate-400">Not applicable for this document — the source does not support this section.</p>;
+  }
+  if (section.key === "test-yourself") return null; // questions render below
+  // The container renders the section title as its own heading — strip a
+  // leading duplicate from generated content (applies to already-saved
+  // sections too, without touching stored data).
+  const contentLines = (section.content ?? "").split("\n");
+  let i = 0;
+  while (i < contentLines.length && !contentLines[i].trim()) i += 1;
+  const first = i < contentLines.length ? contentLines[i].match(/^(#{1,2})\s+(.+)$/) : null;
+  if (first && first[2].trim().toLowerCase() === (section.title ?? "").trim().toLowerCase()) {
+    return <MarkdownLite content={contentLines.slice(i + 1).join("\n").trim()} className="leading-relaxed text-slate-700" />;
+  }
+  return <MarkdownLite content={section.content} className="leading-relaxed text-slate-700" />;
+}
+
+/* ── Main tab ────────────────────────────────────────────────────────────── */
+
+export default function StudyGuideTab({ document }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [activeKey, setActiveKey] = useState(null);
+  const [mobileContentsOpen, setMobileContentsOpen] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const mainRef = useRef(null);
+
+  const guideQuery = useQuery({
+    queryKey: ['study-guide', document.id],
+    queryFn: () => api.get(`/documents/${document.id}/study-guide`),
+    retry: (count, err) => (err instanceof ApiError && err.status === 404 ? false : count < 2),
+  });
+
+  const guide = guideQuery.data?.guide ?? null;
+  const job = guideQuery.data?.job ?? null;
+  const jobActive = job && (job.status === 'QUEUED' || job.status === 'RUNNING');
+
+  // Poll faster while a job is active; stop entirely at terminal states
+  useEffect(() => {
+    if (!jobActive) return undefined;
+    const t = setInterval(() => queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] }), 2500);
+    return () => clearInterval(t);
+  }, [jobActive, document.id, queryClient]);
+
+  const generate = useMutation({
+    mutationFn: () => api.post(`/documents/${document.id}/study-guide`),
+    onSuccess: () => {
+      setActionError('');
+      queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
+    },
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not start study guide generation'),
+  });
+
+  const cancel = useMutation({
+    mutationFn: () => api.post(`/study-guides/${guide.id}/cancel`),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] }),
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Cancellation failed'),
+  });
+
+  const sections = guide?.sections ?? [];
+  const questions = guide?.questions ?? [];
+  const completedCount = sections.filter((s) => s.status === 'COMPLETED').length;
+  const generatingStage = job?.progress?.stage;
+  const percent = job?.progress?.percent;
+
+  const jump = (key) => {
+    setActiveKey(key);
+    setMobileContentsOpen(false);
+    window.document.getElementById(`sg-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  // Track the section currently in view
+  useEffect(() => {
+    if (!sections.length) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            const key = e.target.id.replace('sg-', '');
+            setActiveKey(key);
+            break;
+          }
+        }
+      },
+      { rootMargin: '-30% 0px -60% 0px' }
+    );
+    sections.forEach((s) => {
+      const el = window.document.getElementById(`sg-${s.key}`);
+      if (el) observer.observe(el);
+    });
+    return () => observer.disconnect();
+  }, [sections]);
+
+  // ── State: guide being created for the first time ──
+  if (guideQuery.status === 'pending') return <Spinner label="Checking for a study guide…" />;
+  if (guideQuery.status === 'error') {
+    if (guideQuery.error instanceof ApiError && guideQuery.error.status === 404 && guideQuery.error.details?.code !== 'NO_GUIDE') {
+      // real error (not the no-guide sentinel)
+    }
+    const isNoGuide = guideQuery.error?.message?.includes('No study guide yet');
+    if (!isNoGuide) {
+      return <ErrorState error={guideQuery.error} onRetry={guideQuery.refetch} />;
+    }
+  }
+
+  const noGuide = !guide;
+
+  return (
+    <div>
+      {/* Header */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <button onClick={() => navigate('/library')} className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-indigo-600">
+          <ArrowLeft aria-hidden className="size-4" /> Back
+        </button>
+        <div className="flex items-center gap-2">
+          <BookOpenCheck aria-hidden className="size-5 text-indigo-600" />
+          <h2 className="text-lg font-bold text-slate-900">Study Guide</h2>
+          <span className="text-sm text-slate-400">· {document.title}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          {jobActive && (
+            <Button variant="ghost" size="sm" className="text-rose-600 hover:bg-rose-50" onClick={() => cancel.mutate()} loading={cancel.isPending}>
+              <Ban aria-hidden className="size-4" /> Cancel
+            </Button>
+          )}
+          {!noGuide && !jobActive && guide.status !== 'COMPLETED' && (
+            <Button size="sm" onClick={() => generate.mutate()} loading={generate.isPending}>
+              <RefreshCw aria-hidden className="size-4" /> Resume generation
+            </Button>
+          )}
+          {!noGuide && !jobActive && guide.status === 'COMPLETED' && (
+            <Button variant="secondary" size="sm" onClick={() => generate.mutate()} loading={generate.isPending}>
+              <RefreshCw aria-hidden className="size-4" /> Regenerate
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {actionError && (
+        <div role="alert" className="mb-4 rounded-lg bg-rose-50 px-4 py-2.5 text-sm text-rose-700">{actionError}</div>
+      )}
+
+      {/* No guide yet: generation entry point */}
+      {noGuide && (
+        <Card className="flex flex-col items-center gap-3 p-10 text-center">
+          <div className="grid size-12 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
+            <Sparkles aria-hidden className="size-6" />
+          </div>
+          <h3 className="text-base font-semibold text-slate-900">Generate a study guide for “{document.title}”</h3>
+          <p className="max-w-md text-sm text-slate-500">
+            Structured sections — The Big Idea, Must Remember, Compare &amp; Contrast, Traps and Test Yourself —
+            written from this document's content. Sections appear here progressively as they are written.
+          </p>
+          {(generate.isPending || guideQuery.isFetching) && <Spinner label="Starting…" className="py-2" />}
+          <Button onClick={() => generate.mutate()} loading={generate.isPending} disabled={generate.isPending}>
+            <Sparkles aria-hidden className="size-4" /> Generate study guide
+          </Button>
+        </Card>
+      )}
+
+      {/* Guide with progressive layout */}
+      {guide && (
+        <div className="grid gap-6 lg:grid-cols-[230px_1fr]">
+          {/* Contents — sidebar on desktop, collapsible on mobile */}
+          <Card className="h-fit p-3 lg:sticky lg:top-24">
+            <h3 className="mb-2 px-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Contents</h3>
+            <div className={clsx(mobileContentsOpen ? 'block' : 'hidden', 'lg:block')}>
+              <ContentsPanel
+                sections={sections}
+                activeKey={activeKey}
+                onJump={jump}
+                jobActive={Boolean(jobActive)}
+                onClose={() => setMobileContentsOpen(false)}
+              />
+            </div>
+            <button
+              onClick={() => setMobileContentsOpen((v) => !v)}
+              aria-expanded={mobileContentsOpen}
+              className="mt-1 flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium text-slate-600 lg:hidden"
+            >
+              Show contents ({completedCount}/{sections.length})
+              {mobileContentsOpen ? <ChevronDown aria-hidden className="size-4" /> : <ChevronRight aria-hidden className="size-4" />}
+            </button>
+          </Card>
+
+          {/* Main area */}
+          <div ref={mainRef} className="min-w-0">
+            {/* Progress while generating */}
+            {jobActive && (
+              <Card className="mb-5 border-indigo-100 bg-indigo-50/40 p-4">
+                <div className="flex items-center gap-3">
+                  <Loader2 aria-hidden className="size-5 shrink-0 animate-spin text-indigo-500" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-indigo-900">{generatingStage || 'Generating study guide…'}</p>
+                    <p className="text-xs text-indigo-700">
+                      {completedCount} of {sections.length} sections saved · generation continues in the background if you navigate away
+                    </p>
+                  </div>
+                </div>
+                {typeof percent === 'number' && <ProgressBar value={percent} className="mt-2.5" />}
+              </Card>
+            )}
+
+            {/* Terminal failure / cancelled banner (keep completed sections readable) */}
+            {(guide.status === 'FAILED' || guide.status === 'CANCELLED') && (
+              <div role="alert" className="mb-5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+                <p className="font-semibold">{guide.status === 'FAILED' ? 'Generation failed' : 'Generation cancelled'}</p>
+                {guide.errorMessage && <p className="mt-0.5">{guide.errorMessage}</p>}
+                {completedCount > 0 && (
+                  <p className="mt-1 text-rose-700/80">
+                    {completedCount} completed section{completedCount === 1 ? '' : 's'} are kept below — resuming will only write the rest.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Sections in canonical order */}
+            <div className="space-y-8">
+              {sections.map((s) => (
+                <SectionBlock key={s.key} section={s}>
+                  <SectionBody section={s} />
+                  {s.key === 'test-yourself' && sectionState(s) === 'completed' && <div className="mt-4"><TestYourself questions={questions} /></div>}
+                </SectionBlock>
+              ))}
+              {sections.length === 0 && (
+                <Card className="p-8 text-center text-sm text-slate-400">
+                  {jobActive ? 'The first section is being written…' : 'No sections were generated.'}
+                </Card>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

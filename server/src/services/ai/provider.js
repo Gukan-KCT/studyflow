@@ -392,7 +392,17 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         attemptNo,
         batchChars: payloadSize,
       });
-      return { text: response.text, model: response.modelVersion ?? model };
+      const res = { text: response.text, model: response.modelVersion ?? model };
+      const finishReason = candidate?.finishReason;
+      if (finishReason) {
+        Object.defineProperty(res, 'finishReason', {
+          value: finishReason,
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return res;
     } catch (rawErr) {
       if (signal?.aborted) {
         throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
@@ -473,7 +483,17 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         attemptNo: 1,
         batchChars: payloadChars(messages, system),
       });
-      return { text, model: data.model ?? model };
+      const res = { text, model: data.model ?? model };
+      const finishReason = data?.stop_reason;
+      if (finishReason) {
+        Object.defineProperty(res, 'finishReason', {
+          value: finishReason,
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return res;
     } catch (err) {
       await trackUsage({
         ...meta,
@@ -534,7 +554,29 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
     const attemptStarted = Date.now();
     try {
       const data = await attempt();
-      const text = data.choices?.[0]?.message?.content ?? '';
+      const choice = data.choices?.[0];
+      const text = choice?.message?.content ?? '';
+      const finishReason = choice?.finish_reason;
+
+      // Detect empty output and reasoning-token exhaustion (thinking models)
+      if (!text.trim()) {
+        const usage = extractUsage(provider, data?.usage);
+        const exhaustedReasoning =
+          finishReason === 'length' ||
+          (usage?.reasoningTokens > 0 && usage?.outputTokens != null && usage.outputTokens <= usage.reasoningTokens);
+
+        if (exhaustedReasoning) {
+          throw new AiProviderError(
+            `${label} spent its output-token budget on reasoning without producing visible text — raise the token budget or reduce item count`,
+            { status: 502, kind: 'provider', transient: true }
+          );
+        }
+        throw new AiProviderError(
+          `${label} returned an empty response — try again`,
+          { status: 502, kind: 'provider', transient: true }
+        );
+      }
+
       await trackUsage({
         ...meta,
         provider,
@@ -545,7 +587,16 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         attemptNo,
         batchChars: payloadChars(messages, system),
       });
-      return { text, model: data.model ?? model };
+      const res = { text, model: data.model ?? model };
+      if (finishReason) {
+        Object.defineProperty(res, 'finishReason', {
+          value: finishReason,
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return res;
     } catch (err) {
       if (signal?.aborted) {
         throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });

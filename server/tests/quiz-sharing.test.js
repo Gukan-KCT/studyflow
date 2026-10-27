@@ -86,10 +86,18 @@ vi.mock('../src/lib/prisma.js', () => ({
           updatedAt: new Date(),
           revokedAt: null,
           expiresAt: null,
+          allowRetry: true,
+          allowAiGrading: true,
           ...data,
         };
         sharesDb.push(record);
         return record;
+      }),
+      update: vi.fn(async ({ where, data }) => {
+        const idx = sharesDb.findIndex((item) => item.id === where.id);
+        if (idx === -1) throw new Error('share not found');
+        sharesDb[idx] = { ...sharesDb[idx], ...data };
+        return sharesDb[idx];
       }),
       updateMany: vi.fn(async ({ where, data }) => {
         let count = 0;
@@ -144,16 +152,18 @@ vi.mock('../src/lib/prisma.js', () => ({
   waitForDatabase: vi.fn(),
 }));
 
+const gradeShortAnswerMock = vi.fn(async ({ given }) => {
+  if (given && given.toLowerCase().includes('multiple threads')) {
+    return { score: 1, feedback: 'Accurate explanation of thread concurrency and timing dependency.' };
+  }
+  return { score: 0, feedback: 'Incomplete or missing key concurrency concepts.' };
+});
+
 vi.mock('../src/services/ai/quiz.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    gradeShortAnswer: vi.fn(async ({ prompt, referenceAnswer, given }) => {
-      if (given && given.toLowerCase().includes('multiple threads')) {
-        return { score: 1, feedback: 'Accurate explanation of thread concurrency and timing dependency.' };
-      }
-      return { score: 0, feedback: 'Incomplete or missing key concurrency concepts.' };
-    }),
+    gradeShortAnswer: gradeShortAnswerMock,
   };
 });
 
@@ -506,5 +516,151 @@ describe('StudyFlow — Shareable Quiz Links & Server-Side Grading', () => {
       expect(attemptsRes.body.attempts).toHaveLength(1);
       expect(attemptsRes.body.attempts[0].participantName).toBe('Grace');
     });
+  });
+});
+
+describe('StudyFlow — Owner sharing permissions & public attempt controls', () => {
+  function shareAlice() {
+    return request(app)
+      .post(`/api/quizzes/${quiz1.id}/share`)
+      .set('Cookie', `${COOKIE_NAME}=${tokenAlice}`)
+      .expect(201);
+  }
+
+  it('a quiz that has never been shared returns 404 for anonymous visitors (private quiz protection)', async () => {
+    const res = await request(app).get('/api/shared/quiz/00000000-not-shared-token-000000');
+    expect(res.status).toBe(404);
+  });
+
+  it('public quiz and attempt responses never expose owner data, API keys, or provider config', async () => {
+    await shareAlice();
+    const token = sharesDb[0].token;
+    const res = await request(app).get(`/api/shared/quiz/${token}`).expect(200);
+    const bodyText = JSON.stringify(res.body).toLowerCase();
+    expect(bodyText).not.toContain('apikey');
+    expect(bodyText).not.toContain('api_key');
+    expect(bodyText).not.toContain('authorization');
+    expect(bodyText).not.toContain('baseurl');
+    expect(bodyText).not.toContain(userAlice.email);
+    expect(res.body.quiz.questions[0].correctIndex).toBeUndefined();
+    expect(res.body.quiz.questions[1].referenceAnswer).toBeUndefined();
+  });
+
+  it('owner can update sharing permissions; non-owners cannot', async () => {
+    await shareAlice();
+
+    const res = await request(app)
+      .patch(`/api/quizzes/${quiz1.id}/share/settings`)
+      .set('Cookie', `${COOKIE_NAME}=${tokenAlice}`)
+      .send({ allowRetry: false, allowAiGrading: false })
+      .expect(200);
+    expect(res.body.share.allowRetry).toBe(false);
+    expect(res.body.share.allowAiGrading).toBe(false);
+
+    // non-owner cannot change settings (quiz lookup is owner-scoped → 404)
+    await request(app)
+      .patch(`/api/quizzes/${quiz1.id}/share/settings`)
+      .set('Cookie', `${COOKIE_NAME}=${tokenBob}`)
+      .send({ allowRetry: true })
+      .expect(404);
+
+    // settings endpoint requires an active share
+    await request(app)
+      .post(`/api/quizzes/${quiz1.id}/share/revoke`)
+      .set('Cookie', `${COOKIE_NAME}=${tokenAlice}`)
+      .expect(200);
+    await request(app)
+      .patch(`/api/quizzes/${quiz1.id}/share/settings`)
+      .set('Cookie', `${COOKIE_NAME}=${tokenAlice}`)
+      .send({ allowRetry: true })
+      .expect(404);
+  });
+
+  it('allowRetry=false blocks a second attempt from the same browser and returns the recorded one', async () => {
+    await shareAlice();
+    sharesDb[0].allowRetry = false;
+    const token = sharesDb[0].token;
+
+    // first attempt allowed; anonymous cookie returned
+    const start1 = await request(app)
+      .post(`/api/shared/quiz/${token}/start`)
+      .send({ participantName: 'Visitor' })
+      .expect(201);
+    const cookie = start1.headers['set-cookie'].find((c) => c.startsWith('sq_'));
+    expect(cookie).toBeTruthy();
+
+    // complete it
+    await request(app)
+      .post(`/api/shared/quiz/${token}/attempts/${start1.body.attempt.id}/submit`)
+      .set('Cookie', cookie)
+      .send({ answers: [{ questionId: quiz1.questions[0].id, given: 2 }] })
+      .expect(200);
+
+    // second start from the same browser → 409 with the recorded attempt
+    const start2 = await request(app)
+      .post(`/api/shared/quiz/${token}/start`)
+      .set('Cookie', cookie)
+      .send({})
+      .expect(409);
+    expect(start2.body.error.code).toBe('RETRY_DISABLED');
+    expect(start2.body.attempt.id).toBe(start1.body.attempt.id);
+
+    // a different attempt id from the same browser → 404 (unknown attempt)
+    await request(app)
+      .post(`/api/shared/quiz/${token}/attempts/55555555-5555-5555-5555-999999999999/submit`)
+      .set('Cookie', cookie)
+      .send({ answers: [] })
+      .expect(404);
+  });
+
+  it('allowRetry=true (default) still permits multiple attempts (backward compatible)', async () => {
+    await shareAlice();
+    const token = sharesDb[0].token;
+    await request(app).post(`/api/shared/quiz/${token}/start`).expect(201);
+    await request(app).post(`/api/shared/quiz/${token}/start`).expect(201);
+  });
+
+  it('allowAiGrading=false grades non-exact short answers deterministically WITHOUT consuming the owner AI quota', async () => {
+    await shareAlice();
+    sharesDb[0].allowAiGrading = false;
+    const token = sharesDb[0].token;
+
+    const start = await request(app)
+      .post(`/api/shared/quiz/${token}/start`)
+      .send({})
+      .expect(201);
+
+    const aiCallsBefore = gradeShortAnswerMock.mock.calls.length;
+    const submit = await request(app)
+      .post(`/api/shared/quiz/${token}/attempts/${start.body.attempt.id}/submit`)
+      .send({
+        answers: [
+          { questionId: quiz1.questions[0].id, given: 2 },
+          { questionId: quiz1.questions[1].id, given: 'Threads racing on shared data with timing-dependent outcomes.' },
+        ],
+      })
+      .expect(200);
+
+    expect(gradeShortAnswerMock.mock.calls.length).toBe(aiCallsBefore); // no AI grading call
+    const shortAnswer = submit.body.attempt.answers.find((a) => a.type === 'SHORT_ANSWER');
+    expect(shortAnswer.correct).toBe(false);
+    expect(shortAnswer.points).toBe(0);
+    expect(shortAnswer.feedback).toMatch(/AI-assisted grading is disabled/i);
+  });
+
+  it('allowAiGrading=true (default) still AI-grades non-exact short answers (backward compatible)', async () => {
+    await shareAlice();
+    const token = sharesDb[0].token;
+    const start = await request(app).post(`/api/shared/quiz/${token}/start`).send({}).expect(201);
+    const aiCallsBefore = gradeShortAnswerMock.mock.calls.length;
+
+    await request(app)
+      .post(`/api/shared/quiz/${token}/attempts/${start.body.attempt.id}/submit`)
+      .send({
+        answers: [{ questionId: quiz1.questions[1].id, given: 'multiple threads access shared data and the outcome depends on timing.' }],
+      })
+      .expect(200);
+
+    expect(gradeShortAnswerMock.mock.calls.length).toBe(aiCallsBefore + 1);
   });
 });

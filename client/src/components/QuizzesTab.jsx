@@ -241,11 +241,21 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
     onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not regenerate link'),
   });
 
+  const settingsMutation = useMutation({
+    mutationFn: (patch) => api.patch(`/quizzes/${quiz.id}/share/settings`, patch),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
+    },
+    onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Could not update sharing settings'),
+  });
+
   const shareData = shareQuery.data;
   const share = shareData?.share;
   const shareUrl = shareData?.shareUrl;
   const totalSharedAttempts = shareData?.totalSharedAttempts ?? 0;
   const isActive = share?.isActive ?? false;
+  const allowRetry = share?.allowRetry ?? true;
+  const allowAiGrading = share?.allowAiGrading ?? true;
 
   async function handleCopy() {
     if (!shareUrl) return;
@@ -326,6 +336,44 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
             ) : (
               <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600 border border-slate-200">
                 This link was revoked. Recipients will see an inactive message and cannot take the quiz until a new link is generated.
+              </div>
+            )}
+
+            {/* Anonymous participant permissions (owner controls) */}
+            {isActive && (
+              <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+                <p className="text-xs font-semibold text-slate-600 uppercase tracking-wider">Participant permissions</p>
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <span className="text-xs text-slate-600">
+                    <span className="block font-medium text-slate-800">Allow retries</span>
+                    <span className="block text-slate-500">Visitors may take the quiz more than once.</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={allowRetry}
+                    disabled={settingsMutation.isPending}
+                    onChange={(e) => settingsMutation.mutate({ allowRetry: e.target.checked })}
+                    className="mt-0.5 size-4 shrink-0 accent-indigo-600"
+                    aria-label="Allow visitors to retake this quiz"
+                  />
+                </label>
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <span className="text-xs text-slate-600">
+                    <span className="block font-medium text-slate-800">AI-grade short answers</span>
+                    <span className="block text-slate-500">
+                      Uses your configured AI provider (your API quota) for non-exact short answers.
+                      Disable for deterministic-only grading.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={allowAiGrading}
+                    disabled={settingsMutation.isPending}
+                    onChange={(e) => settingsMutation.mutate({ allowAiGrading: e.target.checked })}
+                    className="mt-0.5 size-4 shrink-0 accent-indigo-600"
+                    aria-label="AI-grade short answers on the public link"
+                  />
+                </label>
               </div>
             )}
 
@@ -519,8 +567,10 @@ export default function QuizzesTab({ document }) {
   const [shareTarget, setShareTarget] = useState(null);
   const [attemptsTarget, setAttemptsTarget] = useState(null);
 
-  const { getActiveJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
+  const { getActiveJob, getRecentJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
   const activeJob = getActiveJob('QUIZ');
+  const recentJob = getRecentJob('QUIZ');
+  const [dismissedJobId, setDismissedJobId] = useState(null);
 
   const quizzesQuery = useQuery({
     queryKey: ['document-quizzes', document.id],
@@ -536,6 +586,7 @@ export default function QuizzesTab({ document }) {
       api.post(`/documents/${document.id}/quizzes/generate`, { questionCount: Number(count) }),
     onSuccess: () => {
       setError('');
+      setDismissedJobId(null);
       queryClient.invalidateQueries({ queryKey: ['document-jobs', document.id] });
       queryClient.invalidateQueries({ queryKey: ['active-jobs'] });
     },
@@ -567,12 +618,21 @@ export default function QuizzesTab({ document }) {
   const percent = progress.percent ?? (activeJob?.status === 'QUEUED' ? 5 : 30);
   const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating quiz questions…');
 
+  const jobFailed = recentJob?.status === 'FAILED' && !activeJob && dismissedJobId !== recentJob.id;
+
   return (
     <div className="space-y-4">
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
           <Button variant="ghost" size="sm" className="ml-2" onClick={() => setError('')}>Dismiss</Button>
+        </div>
+      )}
+
+      {jobFailed && (
+        <div role="alert" className="flex items-center justify-between rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          <span>{recentJob.error || 'Quiz generation failed — please try again.'}</span>
+          <Button variant="ghost" size="sm" onClick={() => setDismissedJobId(recentJob.id)}>Dismiss</Button>
         </div>
       )}
 

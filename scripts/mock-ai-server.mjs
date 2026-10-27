@@ -31,6 +31,25 @@ function buildReply(userContent) {
   const terms = Object.entries(words).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([w]) => w);
   const [t1, t2, t3, t4] = [terms[0] ?? 'concepts', terms[1] ?? 'topics', terms[2] ?? 'material', terms[3] ?? 'details'];
 
+  if (/The Big Idea|Must Remember|Compare & Contrast|Traps/i.test(userContent)) {
+    return [
+      `## Study Section: **${t1}** and ${t2}`,
+      '',
+      `The document explains ${t1} and how it relates to ${t2}. ${t3.charAt(0).toUpperCase()}${t3.slice(1)} is covered in detail.`,
+      '',
+      `- ${t1}: a key concept described in the provided content`,
+      `- ${t2}: another distinct concept from the material`,
+      `- ${t3}: connected to both of the above`,
+    ].join('\n');
+  }
+  if (/retrieval-practice questions/i.test(userContent)) {
+    return JSON.stringify({
+      questions: [
+        { question: `What role does ${t1} play in the document?`, answer: `${t1} is one of the main concepts, connected to ${t2} and ${t3}.` },
+        { question: `How do ${t2} and ${t3} relate?`, answer: `Both appear in the document as supporting details of ${t1}.` },
+      ],
+    });
+  }
   if (/compact study summary/i.test(userContent)) {
     return [
       `This material covers **${t1}** and ${t2} with key terms highlighted.`,

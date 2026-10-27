@@ -1,7 +1,7 @@
 # StudyFlow — Project Architecture & Implementation Context
 
-**Last Verified:** October 26, 2026  
-**Audited Starting Commit:** `81cab35`  
+**Last Verified:** October 27, 2026  
+**Audited Starting Commit:** `f6ddf95`  
 **Target Audience:** AI Engineering Agents & Core Contributors
 
 ---
@@ -9,9 +9,9 @@
 ## 1. Product & Architecture Overview
 
 StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to upload course materials and documents to create and manage:
-- Resumable compact and detailed study summaries.
+- Resumable compact and detailed study summaries via background generation jobs.
 - Flashcards with spaced-repetition scheduling (SM-2-lite).
-- Auto-graded quizzes (multiple-choice and short-answer).
+- Auto-graded quizzes (multiple-choice and short-answer) with shareable quiz links.
 - Document-grounded AI tutor chat with page citations.
 - Full-text searchable library and hierarchical subject folders.
 - Spaced review streaks, quiz progress analytics, and AI token/cost telemetry.
@@ -20,10 +20,10 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 
 | Area | Component | Implementation Details | Verified Status |
 |---|---|---|---|
-| **Frontend Framework** | React 19.0.0 | Single-page application using Vite 6.2.0 | Fact (from package.json) |
+| **Frontend Framework** | React 19.0.0 | Single-page application using Vite 6.2.0 / 6.4.5 | Fact (from package.json) |
 | **Styling** | Tailwind CSS 4.0.9 | `@tailwindcss/vite` plugin, dark/light utility classes | Fact |
 | **Client State / Cache** | TanStack React Query 5.66.0 | Handles server state, query invalidation, refetching | Fact |
-| **Client Routing** | React Router DOM 7.3.0 | Declarative routes with `RequireAuth` protection | Fact |
+| **Client Routing** | React Router DOM 7.3.0 | Declarative routes with `RequireAuth` protection and public shared quiz route | Fact |
 | **Icons & Document UI** | Lucide React, PDF.js | `lucide-react` 0.487.0, `pdfjs-dist` 5.4.149 | Fact |
 | **Backend Runtime** | Node.js (ESM) | `type: module`, Express 4.21.2 | Fact |
 | **Database & ORM** | PostgreSQL 17, Prisma 6.5.0 | Embedded Postgres for local dev, raw FTS SQL migration | Fact |
@@ -31,7 +31,7 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 | **Security & Auth** | JWT, Bcryptjs, AES-256-GCM | `jsonwebtoken` 9.0.2, `bcryptjs` 3.0.2, native `crypto` | Fact |
 | **File Extraction** | PDF.js, Mammoth, Fflate | `pdfjs-dist` (PDF), `mammoth` (DOCX), `fflate` (PPTX) | Fact |
 | **AI Client SDKs** | `@google/genai` 2.31.0 | Official SDK for Gemini; fetch for OpenAI-compat/Groq/Anthropic | Fact |
-| **Testing Engine** | Vitest 3.0.8 / 3.2.7 | 12 test files, 120 pure unit/integration tests | Fact (120/120 passing) |
+| **Testing Engine** | Vitest 3.0.8 / 3.2.7 | 21 test files, 205 pure unit/integration/regression tests | Fact (205/205 passing) |
 
 ---
 
@@ -43,8 +43,8 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 |---|---|
 | `app.js` | `createApp()`: Configures Helmet, CORS, Cookie-Parser, rate limiters, mounts all routers, attaches 404 and global error handlers. |
 | `config.js` | `config`: Zod-validated environment config. Loads `.env` via `process.loadEnvFile`. Generates ephemeral secrets in non-prod if keys are missing. |
-| `errors.js` | `AppError`, `badRequest()`, `unauthorized()`, `notFound()`, `conflict()`, `unprocessable()`, `payloadTooLarge()`, `badGateway()`. |
-| `index.js` | Process entrypoint: waits for database readiness (`waitForDatabase()`), starts HTTP server on `PORT`, handles graceful `SIGINT`/`SIGTERM`. |
+| `errors.js` | `AppError`, `badRequest()`, `unauthorized()`, `notFound()`, `forbidden()`, `conflict()`, `unprocessable()`, `payloadTooLarge()`, `badGateway()`. |
+| `index.js` | Process entrypoint: waits for database readiness (`waitForDatabase()`), reconciles interrupted jobs on startup (`reconcileOnStartup()`), starts HTTP server on `PORT`, handles graceful `SIGINT`/`SIGTERM`. |
 | `logger.js` | `logger`: Structured JSON logging to console (`info`, `warn`, `error`). |
 | `lib/prisma.js` | `prisma`: PrismaClient singleton. `waitForDatabase()`: Polls PostgreSQL connection on startup with exponential backoff. |
 | `middleware/auth.js` | `attachUser`: Reads `sf_session` cookie and verifies JWT; `requireAuth`: Gates authenticated routes; `issueSessionToken`: Signs 7-day JWT. |
@@ -52,15 +52,17 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 | `middleware/rateLimit.js` | Express rate-limit configurations: `globalLimiter` (300/min), `authLimiter` (20/15min), `aiLimiter` (60/15min), `uploadLimiter` (30/hr). |
 | `routes/auth.js` | `/api/auth`: Register, login (sets httpOnly cookie), logout, me, and change password. |
 | `routes/chat.js` | `/api/chat`: List chat sessions, retrieve messages, delete session, and send message (`POST /messages`) with grounded tutor answers. |
-| `routes/decks.js` | `/api/decks`, `/api/cards`, `/api/review`: Deck CRUD, card CRUD, AI flashcard generation, due review queue (`/review/queue`), card rating (`/review/answer`). |
+| `routes/decks.js` | `/api/decks`, `/api/cards`, `/api/review`: Deck CRUD, card CRUD, AI flashcard generation enqueue, due review queue (`/review/queue`), card rating (`/review/answer`). |
 | `routes/documents.js` | `/api/documents`: Upload with magic-byte sniffing, list documents, get document text, edit title/subject, delete, reprocess, file stream, and Markdown preparation (`prepare-markdown`). |
-| `routes/health.js` | `/health`, `/api/health`: Health probe returning `{ status: 'ok', uptime }`. |
+| `routes/health.js` | `/health`, `/api/health`: Health probe returning `{ ok: true, service: 'studyflow-api', db: 'up', time }`. |
+| `routes/jobs.js` | `/api/jobs`: List generation jobs (`activeOnly` filter), get job status/progress/timing (`/jobs/:id`), and cancel job (`POST /jobs/:id/cancel`). |
 | `routes/progress.js` | `/api/progress/overview`: Aggregates 14-day study activity, consecutive review streak, total documents, and average quiz scores. |
-| `routes/quizzes.js` | `/api/quizzes`, `/api/attempts`: List quizzes, get quiz (strips answers), generate quiz, delete quiz, start attempt, and submit attempt with auto-grading. |
+| `routes/quizzes.js` | `/api/quizzes`, `/api/attempts`: List quizzes, get quiz (strips answers), enqueue quiz generation, delete quiz, start attempt, submit attempt with auto-grading, create share link (`/quizzes/:id/share`), take shared quiz (`/quizzes/shared/:token`), and submit shared attempt (`/quizzes/shared/:token/attempt`). |
 | `routes/settings.js` | `/api/settings/ai`: Get settings (masked key hints), update settings (preserves per-provider configs in `aiProviderConfigs`), and connection test (`/test`). |
 | `routes/subjects.js` | `/api/subjects`: Subject hierarchy CRUD with loop/cycle detection up to 10 levels. |
-| `routes/summaries.js` | `/api/documents/:id/summaries`: List summaries (exposes resume progress for interrupted runs) and trigger summary generation (`/generate`). |
+| `routes/summaries.js` | `/api/documents/:id/summaries`: List summaries (exposes resume progress for interrupted runs) and enqueue summary generation (`/generate`). |
 | `routes/usage.js` | `/api/usage`: SQL-aggregated usage overview (`/overview`), daily trends (`/daily`), dimension breakdown (`/breakdown`), paginated attempt history (`/history`), and CSV export (`/export.csv`). |
+| `services/jobQueue.js` | Background generation worker queue: bounded concurrency (2), atomic reservation, progress throttling (400ms / stage change), cancel propagation via AbortController, fenced status transitions (`updateMany` with `status: 'RUNNING'`), startup reconciliation, and stage timing metrics in `progress.timing`. |
 | `services/storage.js` | Pluggable file storage (`local` disk or `s3`). `storage.put()`, `storage.get()`, `storage.delete()`, `generateStorageKey()`. Path traversal protected. |
 | `services/crypto.js` | `encryptSecret()`, `decryptSecret()`: AES-256-GCM encryption at rest using `APP_ENCRYPTION_KEY`. `secretHint()`: Returns masked string (`…xxxx`). |
 | `services/chunker.js` | `chunkText()`: Legacy plain-text chunking with page range assignment. |
@@ -68,15 +70,15 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 | `services/srs.js` | `scheduleCard()`: SM-2-lite spaced repetition algorithm calculating `ease`, `intervalDays`, `repetitions`, and `dueAt`. |
 | `services/usage.js` | `trackUsage()`, `extractUsage()`, `newOperationId()`, `newRequestId()`: Logs every provider attempt to `AiUsageLog`. Never breaks on failure. |
 | `services/documentSource.js` | `loadDocumentSource()`: Loads document + chunks with distinct per-stage errors (`NEEDS_OCR`, processing, missing chunks). `assertGrounded()`, `assertGroundedVocabulary()`. |
-| `services/markdown.js` | Format converters: `convertPdf`, `convertDocx`, `convertPptx`, `convertTxt`. `chunkMarkdown`: Heading-aware structure chunking with page carry-forward. |
+| `services/markdown.js` | Format converters: `convertPdf`, `convertDocx`, `convertPptx` (handles slide titles and shapes cleanly), `convertTxt`. `chunkMarkdown`: Heading-aware structure chunking with page carry-forward. |
 | `services/markdownPrep.js` | `prepareDocumentMarkdown()`: Idempotent orchestrator. Reuses cached `DocumentMarkdown` row matching SHA-256 hash and version (`md-v1`). Atomically saves markdown chunks. |
-| `services/ai/config.js` | `AI_PROVIDERS`, `PROVIDER_DEFAULT_BASE_URLS`, `effectiveMapCharLimit()` (4k for Darkbloom, 12k default), `resolveAiConfig()`. |
+| `services/ai/config.js` | `AI_PROVIDERS`, `PROVIDER_DEFAULT_BASE_URLS`, `effectiveMapCharLimit()` (4k for Darkbloom, 12k default), `effectiveCombineCharLimit()` (6k for Darkbloom, 8k default), `providerTokenCeiling()`, `isReasoningModel()`, `calculateItemTokenBudget()`, `resolveAiConfig()`. |
 | `services/ai/pricing.js` | `estimateCostUsd()`: Estimates request cost based on provider token counts and cached token rates. |
-| `services/ai/provider.js` | `chatCompletion()`: Unified provider adapter for Gemini, Groq, Anthropic, and OpenAI-compatible gateways. Scrubbed errors and double-deadline timeout. |
-| `services/ai/mapreduce.js` | `buildBatches()`, `batchSignature()`, `callWithPacing()` (rate-limit waiting via `Retry-After`), `mapWithConcurrency()` (bounded parallel batches). |
-| `services/ai/tasks.js` | `generateSummary()`: Coordinates direct vs map-reduce summaries, cross-kind section reuse, map batch execution, combine recursion (`reducePartials`), adaptive sub-splitting, and combine checkpointing. |
-| `services/ai/flashcards.js` | `generateFlashcards()`: Generates structured flashcards via JSON mode, validates with `GeneratedCardsSchema`, and deduplicates. |
-| `services/ai/quiz.js` | `generateQuiz()`: Generates MCQ and Short-Answer questions via `GeneratedQuizSchema`. `gradeShortAnswer()`: AI grading of student answers against reference text. |
+| `services/ai/provider.js` | `chatCompletion()`: Unified provider adapter with AbortController signal propagation, strict fail-fast error classification (400/401/403/404 are non-transient), bounded retry for fast 502/503s, scrubbed secrets, non-enumerable `finishReason` attachment for truncation detection, and double-deadline timeout. |
+| `services/ai/mapreduce.js` | `buildBatches()`, `batchSignature()`, `callWithPacing()`, `mapWithConcurrency()` (bounded parallel batches with immediate sibling worker abort and `Promise.allSettled` draining). |
+| `services/ai/tasks.js` | `generateSummary()`: Coordinates direct vs map-reduce summaries, cross-kind section reuse, map batch execution, combine recursion (`reducePartials` with concurrency 2), adaptive sub-splitting, serialized checkpoint persistence (`persistQueue`), and detailed stage timing. |
+| `services/ai/flashcards.js` | `generateFlashcards()`: Generates structured flashcards via JSON mode, calculates item-based token budgets (`calculateItemTokenBudget`), plans batches bounded by `MAX_CARDS_PER_CALL = 8`, rescues valid cards via `parseOrRecoverCards`, adaptively sub-splits truncated batches, deduplicates, persists and resumes checkpoints in `job.progress.partials`, and records timing. |
+| `services/ai/quiz.js` | `generateQuiz()`: Generates MCQ and Short-Answer questions via `SingleQuestionSchema` / `GeneratedQuizSchema`, calculates item-based token budgets, plans batches bounded by `MAX_QUIZ_PER_CALL = 6`, rescues valid questions via `parseOrRecoverQuiz`, adaptively sub-splits truncated batches, deduplicates, persists and resumes checkpoints in `job.progress.partials`, and records timing. `gradeShortAnswer()`: AI grading with deterministic answer fallback (`isExactAnswerMatch`). |
 | `services/ai/tutor.js` | `tutorAnswer()`: Answers questions strictly from FTS-retrieved chunks. Enforces inline citations (`[S1]`, `[S2]`) and drops ungrounded references. |
 
 ### Client Source Files (`client/src/`)
@@ -84,25 +86,27 @@ StudyFlow is a personal, RemNote-inspired AI study platform. It allows users to 
 | File Path | Role & Components |
 |---|---|
 | `main.jsx` | React DOM root mounting `App` inside TanStack `QueryClientProvider` and `BrowserRouter`. |
-| `App.jsx` | App shell, `AuthProvider`, public `/login` route, protected routes (`/`, `/library`, `/library/:id`, `/review`, `/progress`, `/usage`, `/settings`). |
+| `App.jsx` | App shell, `AuthProvider`, public `/login` and `/quiz/share/:token` routes, protected routes (`/`, `/library`, `/library/:id`, `/review`, `/progress`, `/usage`, `/settings`). |
 | `api.js` | `api.get()`, `api.post()`, `api.put()`, `api.patch()`, `api.delete()`, `fetchFile()`. Handles CSRF, `same-origin` credentials, timeout aborts, and `ApiError`. |
 | `auth.jsx` | React context providing `user`, `status`, `login()`, `register()`, and `logout()`. |
+| `lib/useJobs.js` | Custom hooks (`useActiveJobs`, `useDocumentJobs`) tracking active generation jobs with polling and query invalidation. |
 | `pages/Dashboard.jsx` | User greeting, quick jump cards to Library, Review, and Progress. |
 | `pages/Library.jsx` | Document grid/list, subject filter sidebar, upload modal trigger, document status badges. |
 | `pages/DocumentPage.jsx` | Comprehensive document view with tabs: Extracted Text / PDF Viewer, Summaries, Flashcards, Quizzes, AI Tutor. |
+| `pages/SharedQuizPage.jsx` | Standalone public quiz-taking interface for shared quizzes with anonymous display name entry, progress bar, timer, and score summary. |
 | `pages/Review.jsx` | Interactive spaced repetition session: flip card, rate (`AGAIN`, `HARD`, `GOOD`, `EASY`), progress bar, session completion summary. |
 | `pages/Progress.jsx` | 14-day study activity chart, consecutive review streak, total documents, quiz score statistics. |
 | `pages/Settings.jsx` | AI provider selector, model picker (with Groq/Gemini suggestions), encrypted key input, base URL, server-side connection tester. |
 | `pages/Usage.jsx` | AI analytics dashboard: token totals, success/error rates, daily volume, provider/model breakdown, request history, and CSV download. |
-| `components/SummariesTab.jsx` | Summary display with Markdown rendering, compact/detailed generate buttons, and resume banner for interrupted runs. |
-| `components/FlashcardsTab.jsx` | Deck viewer, card flip preview, manual card creator/editor, deck delete modal, and AI generation trigger. |
-| `components/QuizzesTab.jsx` | Quiz list, quiz runner (MCQ selector & text area), score reveal with feedback badges, and question history. |
+| `components/GenerationIndicator.jsx` | Global sticky banner showing active and recently completed background generation jobs across the app. |
+| `components/SummariesTab.jsx` | Summary display with Markdown rendering, compact/detailed generate buttons, background job progress card with cancellation button. |
+| `components/FlashcardsTab.jsx` | Deck viewer, card flip preview, manual card creator/editor, deck delete modal, and AI generation trigger via background job queue. |
+| `components/QuizzesTab.jsx` | Quiz list, quiz runner (MCQ selector & text area), score reveal with feedback badges, question history, and share quiz modal. |
 | `components/TutorTab.jsx` | Chat message thread, citation chips with page jump links, message input, and session management. |
 | `components/PdfViewer.jsx` | Canvas-based PDF viewer rendering pages via `pdfjs-dist` with page navigation controls. |
 | `components/MarkdownLite.jsx` | Lightweight, safe Markdown renderer converting headers, bold, italics, bullets, and code blocks to HTML elements. |
 | `components/UploadModal.jsx` | Drag-and-drop file upload dialog with format guidance and subject folder assignment. |
 | `components/ui.jsx` | Reusable UI components: `Button`, `Card`, `Badge`, `Modal`, `Input`, `Select`, `Textarea`, `ProgressBar`, `Spinner`, `EmptyState`, `ErrorState`. |
-
 ---
 
 ## 3. Database Models & Persistence Conventions
@@ -118,6 +122,8 @@ erDiagram
     User ||--o| Settings : configures
     User ||--o{ ReviewLog : records
     User ||--o{ QuizAttempt : submits
+    User ||--o{ GenerationJob : enqueues
+    User ||--o{ QuizShare : creates
 
     Subject ||--o{ Subject : "parent/child"
     Subject ||--o{ Document : categorizes
@@ -128,11 +134,14 @@ erDiagram
     Document ||--o{ Deck : originates
     Document ||--o{ Quiz : originates
     Document ||--o{ ChatSession : contextualizes
+    Document ||--o{ GenerationJob : targets
 
     Deck ||--o{ Flashcard : contains
     Flashcard ||--o{ ReviewLog : logs
     Quiz ||--o{ QuizQuestion : contains
     Quiz ||--o{ QuizAttempt : records
+    Quiz ||--o{ QuizShare : shares
+    QuizShare ||--o{ SharedQuizAttempt : records
     ChatSession ||--o{ ChatMessage : contains
 ```
 
@@ -211,20 +220,24 @@ flowchart TD
 
 ## 5. Summary Generation & Map-Reduce Architecture
 
-When generating a summary (`POST /api/documents/:id/summaries/generate`):
+When generating a summary (`POST /api/documents/:id/summaries/generate` or via `jobQueue`):
 1. **Source Loading:** `loadDocumentSource` fetches chunks where `source = 'markdown'`. If none exist, falls back to `source = 'legacy'`.
 2. **Direct Execution:** If document length $\le 14,000$ characters, executes a single `summarizeTexts` call.
 3. **Map-Reduce Execution:** If document length $> 14,000$ characters:
    - Divides chunks into batches using `effectiveMapCharLimit` (4,000 characters for Darkbloom; 12,000 for standard endpoints).
    - Checks `Summary.partials` of the requested kind and its sibling kind. If a batch signature matches, the existing text is reused.
    - Unfinished batches run with bounded concurrency of 2 (`mapWithConcurrency`).
-   - Each batch saves its checkpoint immediately to `Summary.partials.batches[i]`.
+   - Each batch saves its checkpoint immediately to `Summary.partials.batches[i]` via serialized `persistQueue`.
 4. **Combine (Reduce) Execution:**
-   - `reducePartials` merges batches recursively under the batch character limit.
+   - `reducePartials` merges batches recursively under `effectiveCombineCharLimit` (6,000 chars for Darkbloom; 8,000 for standard endpoints).
+   - Groups run with bounded concurrency of 2 (`combineWithConcurrency`).
    - Checks `state.combine.levels[level][idx]` to reuse intermediate combine groups.
-   - If a group encounters a timeout or empty response, `splitGroup` adaptively cuts the text at paragraph boundaries and retries the halves.
+   - If a group encounters a timeout or empty response, `splitGroup` adaptively cuts the text at paragraph boundaries and retries the halves (recursion depth bounded to 2).
+   - Checkpoint persistence calls pass `kind` explicitly (`persistPartials(documentId, userId, state, kind)`) and are serialized through `persistQueue` to eliminate race conditions.
    - `assertGroundedVocabulary` ensures the summary contains distinctive source terms.
    - Saves final summary in `Summary.content` and sets `partials = null`.
+5. **Cancellation & Lifecycle:**
+   - If a job is cancelled or a fatal error occurs in any branch, `internalAbort` immediately signals all sibling workers, aborts in-flight HTTP requests via `AbortController`, and drains remaining queue items.
 
 ---
 
@@ -235,7 +248,8 @@ When generating a summary (`POST /api/documents/:id/summaries/generate`):
    - Base URL: `https://api.darkbloom.dev/v1`
    - Active Model: `ternary-bonsai-2-27b`
    - Map Batch Limit: Capped at 4,000 characters (`DARKBLOOM_MAP_CHAR_LIMIT`) because gateway drops large request payloads.
-   - Reasoning Token Depletion: When `maxTokens = 4096`, the model spends all 4096 tokens on internal reasoning (`reasoningTokens: 4096, outputTokens: 4096`), returning 0 visible text characters. Budget must be increased to 8192.
+   - Combine Char Limit: 6,000 characters (down from 8,000) to keep token footprint well within provider limits.
+   - Reasoning Token Allowance: Increased to 8192 for combine passes with `reasoningEffort: 'low'`, preventing internal reasoning from exhausting the entire token allocation.
 2. **Google Gemini (`gemini`):**
    - Uses official `@google/genai` SDK.
    - Server-side only; API keys scrubbed from error logs via `normalizeGeminiError`.
@@ -281,9 +295,11 @@ docker compose up --build -d
 
 | Item | Status | Verified Evidence |
 |---|---|---|
-| **120 Tests Passing** | **Verified Fact** | Ran `npm test -w server` on 2026-10-26: 12 test files passed, 120/120 tests passed in 5.55s. |
-| **Reasoning Token Depletion Bug** | **Verified Fact** | Inspected `AiUsageLog` entries for Darkbloom: 5 consecutive combine calls had `outputTokens: 4096` and `reasoningTokens: 4096`, producing 0 visible text. |
-| **`persistPartials` Kind Discrepancy** | **Verified Fact** | `server/src/services/ai/tasks.js` line 352 inside `combineState.set(...)` calls `persistPartials(documentId, userId, state)` omitting `kind`, defaulting to `'DETAILED'`. |
+| **205 Tests Passing** | **Verified Fact** | Ran `npm test -w server` on 2026-10-27: 21 test files passed, 205/205 tests passed in 6.54s. |
+| **Reasoning Token Depletion & Low Effort Fix** | **Verified Fact** | Configured `reasoningEffort: 'low'` and `maxTokens: 8192` for combine passes across all reasoning workloads. Unit tests verify payload inclusion. |
+| **`persistPartials` Explicit Kind & Serialized Persistence** | **Verified Fact** | `server/src/services/ai/tasks.js` explicitly passes `kind` to `persistPartials` and gates writes through `persistQueue`, eliminating write interleaving. |
 | **Saved Map Checkpoints for Memory_Management** | **Verified Fact** | Database query confirmed document `db28249f-6079-4323-87a3-f037ea27e376` has 5/5 completed map batches saved in `Summary.partials`. |
-| **Node.js 24 Libuv Handle Crash** | **Unverified Historical Finding** | Suspected in previous benchmark reports on Windows, but not conclusively reproduced or observed in current service logs. |
-| **Darkbloom Endpoint 8192 max_tokens Acceptance** | **Unverified Assumption** | Needs verification during execution to confirm whether the gateway accepts `max_tokens: 8192` without rejecting the request. |
+| **Deterministic Grading Bypass** | **Verified Fact** | `server/src/services/ai/quiz.js` implements deterministic evaluation for exact/normalized answer keys, saving 6–7s AI latency on objective questions. |
+| **Worker Ownership Fencing** | **Verified Fact** | `server/src/services/jobQueue.js` executes conditional state update (`updateMany({ where: { id, status: 'RUNNING' } })`), preventing orphaned completions. |
+| **Darkbloom Endpoint 8192 max_tokens Acceptance** | **Unverified Live Assumption** | Code configured and verified in test mocks; needs live gateway verification during controlled execution to confirm provider accepts `max_tokens: 8192`. |
+

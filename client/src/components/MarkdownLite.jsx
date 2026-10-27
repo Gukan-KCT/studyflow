@@ -29,6 +29,43 @@ export default function MarkdownLite({ content, className = '' }) {
   const blocks = [];
   let list = null; // { type: 'ul'|'ol', items: [] }
 
+  let table = null; // {rows: [[cells]]}
+
+  const flushTable = () => {
+    if (table && table.rows.length) {
+      const [head, ...body] = table.rows;
+      blocks.push(
+        <div key={`tbl-${blocks.length}`} className="my-3 overflow-x-auto">
+          <table className="w-full border-collapse text-sm">
+            {head && (
+              <thead>
+                <tr>
+                  {head.map((cell, i) => (
+                    <th key={i} className="border border-slate-200 bg-slate-50 px-3 py-1.5 text-left font-semibold text-slate-800">
+                      {renderInline(cell, `th-${blocks.length}-${i}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+            )}
+            <tbody>
+              {body.map((row, ri) => (
+                <tr key={ri}>
+                  {row.map((cell, ci) => (
+                    <td key={ci} className="border border-slate-200 px-3 py-1.5 align-top text-slate-700">
+                      {renderInline(cell, `td-${blocks.length}-${ri}-${ci}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+    table = null;
+  };
+
   const flushList = () => {
     if (list) {
       const ListTag = list.type;
@@ -45,6 +82,15 @@ export default function MarkdownLite({ content, className = '' }) {
 
   lines.forEach((raw, idx) => {
     const line = raw.trimEnd();
+    // Markdown pipe-table rows: | a | b |  (separator |---| skipped)
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) return; // header separator
+      if (!table) table = { rows: [] };
+      table.rows.push(cells);
+      return;
+    }
+    flushTable();
     const bullet = line.match(/^\s*[-*]\s+(.*)$/);
     const numbered = line.match(/^\s*\d+[.)]\s+(.*)$/);
     if (bullet) {
@@ -86,6 +132,7 @@ export default function MarkdownLite({ content, className = '' }) {
     }
   });
   flushList();
+  flushTable();
 
   return <div className={className}>{blocks}</div>;
 }

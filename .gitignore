@@ -11,3 +11,6 @@ storage/
 .DS_Store
 Thumbs.db
 .fixtures/
+.tunnel/
+.*-log.txt
+*-log.txt

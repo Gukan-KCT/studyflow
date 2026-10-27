@@ -101,7 +101,18 @@ export default function SharedQuizPage() {
       setCurrentIndex(0);
       setAnswers({});
     } catch (err) {
-      setSubmitError(err instanceof ApiError ? err.message : 'Could not start quiz');
+      // Retries disabled: surface the message and fall back to the visitor's
+      // existing attempt (same browser) so they can view their results.
+      if (err instanceof ApiError && err.status === 409 && localStorage.getItem(storageKey)) {
+        try {
+          const res = await api.get(`/shared/quiz/${token}/attempts/${localStorage.getItem(storageKey)}`);
+          setAttempt(res.attempt);
+        } catch {
+          setSubmitError(err.message);
+        }
+      } else {
+        setSubmitError(err instanceof ApiError ? err.message : 'Could not start quiz');
+      }
     } finally {
       setStarting(false);
     }

@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
-import { resolveAiConfig } from './config.js';
+import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
 
-const BATCH_CHAR_LIMIT = 12_000;
+export const MAX_QUIZ_PER_CALL = 6;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
 
 /** Normalize student and reference answer strings for deterministic matching. */
@@ -26,42 +26,149 @@ export function isExactAnswerMatch(given, referenceAnswer) {
 }
 
 /**
- * Strict schemas — invalid AI output never reaches the database.
+ * Strict schema for single quiz question (MCQ or Short Answer).
  * MCQ needs >= 2 options and correctIndex pointing at an existing option.
  */
-export const GeneratedQuizSchema = z.object({
-  questions: z
-    .array(
-      z.union([
-        z.object({
-          type: z.literal('MCQ'),
-          prompt: z.string().trim().min(5).max(600),
-          options: z.array(z.string().trim().min(1).max(300)).min(2).max(6),
-          correctIndex: z.number().int().min(0),
-          explanation: z.string().trim().max(1200).optional(),
-        }),
-        z.object({
-          type: z.literal('SHORT_ANSWER'),
-          prompt: z.string().trim().min(5).max(600),
-          referenceAnswer: z.string().trim().min(1).max(1500),
-          explanation: z.string().trim().max(1200).optional(),
-        }),
-      ])
-    )
-    .min(1)
-    .max(30),
-})
-  .refine(
-    (data) => data.questions.every((q) => q.type !== 'MCQ' || q.correctIndex < q.options.length),
-    { message: 'correctIndex out of range' }
-  );
+export const SingleQuestionSchema = z.union([
+  z
+    .object({
+      type: z.literal('MCQ'),
+      prompt: z.string().trim().min(5).max(600),
+      options: z.array(z.string().trim().min(1).max(300)).min(2).max(6),
+      correctIndex: z.number().int().min(0),
+      explanation: z.string().trim().max(1200).optional(),
+    })
+    .refine((q) => q.correctIndex < q.options.length, {
+      message: 'correctIndex out of range',
+    }),
+  z.object({
+    type: z.literal('SHORT_ANSWER'),
+    prompt: z.string().trim().min(5).max(600),
+    referenceAnswer: z.string().trim().min(1).max(1500),
+    explanation: z.string().trim().max(1200).optional(),
+  }),
+]);
 
-function parseModelJson(raw) {
+/**
+ * Strict schemas — invalid AI output never reaches the database.
+ */
+export const GeneratedQuizSchema = z.object({
+  questions: z.array(SingleQuestionSchema).min(1).max(30),
+});
+
+export function parseModelJson(raw) {
   const cleaned = String(raw).replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end === -1) throw new Error('Model did not return JSON');
   return JSON.parse(cleaned.slice(start, end + 1));
+}
+
+/**
+ * Robust quiz parser with bounded recovery:
+ * 1. Tries standard clean & parse.
+ * 2. If the response was truncated mid-JSON (e.g. by token limits or provider length cuts),
+ *    scans for and rescues all completely formed, schema-valid question objects.
+ * Returns array of questions with non-enumerable `isTruncated` property.
+ */
+export function parseOrRecoverQuiz(raw, finishReason) {
+  if (!raw || typeof raw !== 'string') {
+    throw new Error('Model did not return text');
+  }
+
+  const isFinishReasonLength =
+    finishReason === 'length' || finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens';
+
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+
+  // 1. Fast path: try standard clean & parse
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
+      if (Array.isArray(parsed?.questions)) {
+        const valid = [];
+        for (const q of parsed.questions) {
+          const res = SingleQuestionSchema.safeParse(q);
+          if (res.success) valid.push(res.data);
+        }
+        if (valid.length > 0) {
+          Object.defineProperty(valid, 'isTruncated', {
+            value: isFinishReasonLength,
+            enumerable: false,
+            writable: true,
+            configurable: true,
+          });
+          return valid;
+        }
+      }
+    } catch {
+      // JSON.parse failed, likely due to truncation — proceed to bounded recovery
+    }
+  }
+
+  // 2. Bounded recovery: scan for complete individual question objects inside the text
+  const recovered = [];
+  const arrayStart = cleaned.indexOf('[');
+  const searchStart = arrayStart !== -1 ? arrayStart : 0;
+
+  let depth = 0;
+  let objStart = -1;
+  let inString = false;
+  let escape = false;
+
+  for (let i = searchStart; i < cleaned.length; i++) {
+    const char = cleaned[i];
+
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (char === '\\') {
+        escape = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (char === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (char === '}') {
+      depth--;
+      if (depth === 0 && objStart !== -1) {
+        const objStr = cleaned.slice(objStart, i + 1);
+        try {
+          const parsed = JSON.parse(objStr);
+          const res = SingleQuestionSchema.safeParse(parsed);
+          if (res.success) {
+            recovered.push(res.data);
+          }
+        } catch {
+          // Ignore unparseable object chunk
+        }
+        objStart = -1;
+      }
+    }
+  }
+
+  if (recovered.length > 0) {
+    Object.defineProperty(recovered, 'isTruncated', {
+      value: true,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    return recovered;
+  }
+
+  throw new Error('The AI response could not be parsed as a quiz — try again');
 }
 
 const GENERATION_INSTRUCTION =
@@ -76,12 +183,19 @@ const GENERATION_INSTRUCTION =
   '{"questions":[{"type":"MCQ","prompt":"...","options":["...","..."],"correctIndex":0,"explanation":"..."},' +
   '{"type":"SHORT_ANSWER","prompt":"...","referenceAnswer":"...","explanation":"..."}]} — no fences, no commentary.';
 
-function buildBatches(chunks) {
+/**
+ * Builds quiz generation content batches respecting provider-aware character limits.
+ */
+export function buildQuizBatches(chunks, maxChars = 12_000, targetQuestions = 8) {
+  const desiredBatches = Math.max(1, Math.ceil(targetQuestions / MAX_QUIZ_PER_CALL));
+  const totalChars = chunks.reduce((sum, c) => sum + (c.content?.length ?? 0), 0);
+  const targetCharsPerBatch = Math.min(maxChars, Math.max(2000, Math.ceil(totalChars / desiredBatches)));
+
   const batches = [];
   let current = [];
   let size = 0;
   for (const c of chunks) {
-    if (current.length && size + c.content.length > BATCH_CHAR_LIMIT) {
+    if (current.length && (size + c.content.length > targetCharsPerBatch || size + c.content.length > maxChars)) {
       batches.push(current);
       current = [];
       size = 0;
@@ -91,6 +205,44 @@ function buildBatches(chunks) {
   }
   if (current.length) batches.push(current);
   return batches;
+}
+
+export const buildBatches = buildQuizBatches;
+
+/**
+ * Plans batch tasks so that no individual provider call is asked to produce more
+ * questions than can safely fit in one structured JSON response (MAX_QUIZ_PER_CALL).
+ */
+export function planQuizTasks({ batches, targetQuestions }) {
+  const totalCalls = Math.max(batches.length, Math.ceil(targetQuestions / MAX_QUIZ_PER_CALL));
+  const baseCount = Math.floor(targetQuestions / totalCalls);
+  const remainder = targetQuestions % totalCalls;
+
+  const tasks = [];
+  for (let i = 0; i < totalCalls; i++) {
+    const plannedCount = baseCount + (i < remainder ? 1 : 0);
+    const batchIdx = i % batches.length;
+    const batch = batches[batchIdx];
+    tasks.push({
+      taskIdx: i,
+      batchIdx,
+      batch,
+      plannedCount: Math.max(1, plannedCount),
+    });
+  }
+  return tasks;
+}
+
+export function dedupeQuiz(questions) {
+  const seen = new Set();
+  const out = [];
+  for (const q of questions) {
+    const key = normalizeAnswerText(q.prompt).slice(0, 120);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(q);
+  }
+  return out;
 }
 
 export async function generateQuiz({ userId, documentId, questionCount = 8, title, onProgress, signal, jobId }) {
@@ -115,69 +267,145 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   const meta = { userId, feature: 'quizzes', operationId: jobId || newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const target = Math.max(3, Math.min(20, questionCount));
-  const batches = buildBatches(chunks);
-  const perBatch = Math.ceil(target / batches.length) + 2;
 
-  const batchItems = batches.map((batch, batchIdx) => ({ batch, batchIdx }));
+  const maxBatchChars = effectiveMapCharLimit(cfg);
+  const contentBatches = buildQuizBatches(chunks, maxBatchChars, target);
+  const tasks = planQuizTasks({ batches: contentBatches, targetQuestions: target });
+
+  // Check for existing checkpoints if jobId is provided (resumption)
+  let existingPartials = [];
+  if (jobId) {
+    try {
+      const existingJob = await prisma.generationJob.findUnique({ where: { id: jobId } });
+      if (Array.isArray(existingJob?.progress?.partials)) {
+        existingPartials = existingJob.progress.partials;
+      }
+    } catch {
+      // Non-fatal if DB read fails
+    }
+  }
+
   let completed = 0;
-  const batchOutputs = await mapWithConcurrency(
-    batchItems,
+  const activePartials = [...existingPartials];
+
+  const taskOutputs = await mapWithConcurrency(
+    tasks,
     2,
-    async ({ batch, batchIdx }, _, workerSignal) => {
+    async (task, _, workerSignal) => {
       const activeSignal = workerSignal || signal;
       if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
 
-      const batchStart = Date.now();
-      const labeled = batch
+      // Resumption check: reuse completed task without re-calling provider
+      const cached = activePartials.find((p) => p.taskIdx === task.taskIdx);
+      if (cached && Array.isArray(cached.questions) && cached.questions.length > 0) {
+        completed += 1;
+        onProgress?.({
+          stage: `Generating quiz questions (${completed} of ${tasks.length} sections — reused checkpoint)`,
+          done: completed,
+          total: tasks.length,
+          percent: Math.min(85, 10 + Math.round((completed / tasks.length) * 75)),
+          partials: activePartials,
+        });
+        return cached.questions;
+      }
+
+      const taskStart = Date.now();
+      const labeled = task.batch
         .map((c) =>
           c.pageStart != null
             ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}`
             : c.content
         )
         .join('\n\n---\n\n');
-      const { text } = await chatCompletion({
-        ...cfg,
-        system:
-          'You are an expert exam writer. Use only the provided content. ' +
-          'Always reply with a single valid JSON object.',
-        messages: [
-          { role: 'user', content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} questions.\n\n<content>\n${labeled}\n</content>` },
-        ],
-        maxTokens: 2048,
-        temperature: 0.5,
-        json: true,
-        meta,
-        reasoningEffort: 'low',
-        signal: activeSignal,
-      });
-      assertGrounded(text, 'quiz generation');
-      completed += 1;
-      timing.batches.push({
-        batchIdx,
-        durationMs: Date.now() - batchStart,
-        chars: labeled.length,
-      });
-      onProgress?.({
-        stage: `Generating quiz questions (${completed} of ${batches.length} sections)`,
-        done: completed,
-        total: batches.length,
-        percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
-      });
-      try {
-        const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
-        return parsed.questions;
-      } catch (err) {
-        if (batches.length === 1) {
-          throw new Error('The AI response could not be parsed as a quiz — try again');
+
+      async function runTask(plannedCount, depth = 0) {
+        if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
+
+        const tokenBudget = calculateItemTokenBudget({
+          feature: 'quiz',
+          itemCount: plannedCount,
+          provider: cfg.provider,
+          baseUrl: cfg.baseUrl,
+          model: cfg.model,
+        });
+
+        const completionRes = await chatCompletion({
+          ...cfg,
+          system:
+            'You are an expert exam writer. Use only the provided content. ' +
+            'Always reply with a single valid JSON object.',
+          messages: [
+            {
+              role: 'user',
+              content: `${GENERATION_INSTRUCTION}\nCreate at most ${plannedCount} questions.\n\n<content>\n${labeled}\n</content>`,
+            },
+          ],
+          maxTokens: tokenBudget,
+          temperature: 0.5,
+          json: true,
+          meta,
+          reasoningEffort: 'low',
+          signal: activeSignal,
+        });
+
+        assertGrounded(completionRes.text, 'quiz generation');
+
+        const validQuestions = parseOrRecoverQuiz(
+          completionRes.text,
+          completionRes.finishReason
+        );
+        const isTruncated =
+          Boolean(validQuestions.isTruncated) ||
+          completionRes.finishReason === 'length' ||
+          completionRes.finishReason === 'MAX_TOKENS' ||
+          completionRes.finishReason === 'max_tokens';
+
+        // Adaptive recovery: if response was truncated and produced fewer items than planned,
+        // do not treat as complete success. Sub-split remaining items within bounded policy.
+        if (isTruncated && validQuestions.length < plannedCount && depth < 2) {
+          const needed = plannedCount - validQuestions.length;
+          try {
+            const subQuestions = await runTask(needed, depth + 1);
+            return dedupeQuiz([...validQuestions, ...subQuestions]);
+          } catch {
+            return validQuestions;
+          }
         }
-        console.warn('quiz batch parse failed', { error: err?.message });
+
+        return validQuestions;
+      }
+
+      try {
+        const resultQuestions = await runTask(task.plannedCount, 0);
+        completed += 1;
+        timing.batches.push({
+          taskIdx: task.taskIdx,
+          batchIdx: task.batchIdx,
+          durationMs: Date.now() - taskStart,
+          chars: labeled.length,
+          count: resultQuestions.length,
+        });
+
+        activePartials.push({ taskIdx: task.taskIdx, questions: resultQuestions });
+
+        onProgress?.({
+          stage: `Generating quiz questions (${completed} of ${tasks.length} sections)`,
+          done: completed,
+          total: tasks.length,
+          percent: Math.min(85, 10 + Math.round((completed / tasks.length) * 75)),
+          partials: activePartials,
+        });
+
+        return resultQuestions;
+      } catch (err) {
+        console.warn('quiz task failed', { taskIdx: task.taskIdx, error: err?.message });
         return [];
       }
     },
     { signal }
   );
 
-  const pooled = batchOutputs.flat();
+  const pooled = dedupeQuiz(taskOutputs.flat());
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
   onProgress?.({ stage: 'Saving quiz', percent: 90 });
