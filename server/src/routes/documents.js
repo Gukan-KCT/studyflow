@@ -142,12 +142,38 @@ documentsRouter.get('/documents/:id', async (req, res, next) => {
 documentsRouter.get('/documents/:id/text', async (req, res, next) => {
   try {
     const doc = await findOwnedDocument(req);
-    const chunks = await prisma.documentChunk.findMany({
-      where: { documentId: doc.id },
+    // Prefer structure-aware Markdown chunks created by markdownPrep.js;
+    // legacy plain-text chunks remain fallback so older documents render seamlessly.
+    let chunks = await prisma.documentChunk.findMany({
+      where: { documentId: doc.id, source: 'markdown' },
       orderBy: { idx: 'asc' },
-      select: { idx: true, content: true, pageStart: true, pageEnd: true },
+      select: { idx: true, content: true, pageStart: true, pageEnd: true, source: true, heading: true },
     });
-    res.json({ chunks, status: doc.status, errorMessage: doc.errorMessage });
+    if (chunks.length === 0) {
+      chunks = await prisma.documentChunk.findMany({
+        where: { documentId: doc.id },
+        orderBy: { idx: 'asc' },
+        select: { idx: true, content: true, pageStart: true, pageEnd: true, source: true, heading: true },
+      });
+    }
+
+    // Include canonical full Markdown from DocumentMarkdown when available
+    const mdRecord = await prisma.documentMarkdown.findUnique({
+      where: { documentId: doc.id },
+      select: { status: true, markdown: true, pages: true },
+    });
+
+    const pageCount = Array.isArray(mdRecord?.pages) && mdRecord.pages.length > 0
+      ? mdRecord.pages.length
+      : (doc.pageCount ?? null);
+
+    res.json({
+      chunks,
+      markdown: mdRecord?.status === 'READY' ? mdRecord.markdown : null,
+      pageCount,
+      status: doc.status,
+      errorMessage: doc.errorMessage,
+    });
   } catch (err) {
     next(err);
   }

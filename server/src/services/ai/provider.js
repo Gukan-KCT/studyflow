@@ -168,7 +168,11 @@ async function fetchJsonInner(url, options) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const headers = {
+      connection: 'keep-alive',
+      ...(init.headers ?? {}),
+    };
+    const res = await fetch(url, { ...init, headers, signal: controller.signal });
     const text = await res.text();
     if (!res.ok) {
       throw normalizeProviderError(res.status, text, init.providerLabel ?? 'AI provider', res.headers?.get?.('retry-after'));

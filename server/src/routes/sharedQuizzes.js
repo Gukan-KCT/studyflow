@@ -4,7 +4,7 @@ import { prisma } from '../lib/prisma.js';
 import { sharedQuizLimiter, sharedSubmitLimiter } from '../middleware/rateLimit.js';
 import { notFound, badRequest } from '../errors.js';
 import { publicQuestion, gradeMcq, normalizeGiven } from './quizzes.js';
-import { gradeShortAnswer } from '../services/ai/quiz.js';
+import { gradeShortAnswer, isExactAnswerMatch } from '../services/ai/quiz.js';
 
 export const sharedQuizzesRouter = Router();
 
@@ -144,6 +144,7 @@ sharedQuizzesRouter.post(
       let points = 0;
       const maxPoints = questions.length;
       const graded = [];
+      const aiTasks = [];
 
       for (const q of questions) {
         const rawGiven = submittedMap.get(q.id);
@@ -178,29 +179,53 @@ sharedQuizzesRouter.post(
               explanation: q.explanation ?? null,
               feedback: 'No answer provided',
             });
-            continue;
+          } else if (isExactAnswerMatch(given, q.referenceAnswer)) {
+            points += 1;
+            graded.push({
+              questionId: q.id,
+              type: q.type,
+              prompt: q.prompt,
+              given,
+              correct: true,
+              points: 1,
+              maxPoints: 1,
+              referenceAnswer: q.referenceAnswer,
+              explanation: q.explanation ?? null,
+              feedback: 'Correct. Matches reference answer.',
+            });
+          } else {
+            const item = {
+              questionId: q.id,
+              type: q.type,
+              prompt: q.prompt,
+              given,
+              correct: false,
+              points: 0,
+              maxPoints: 1,
+              referenceAnswer: q.referenceAnswer,
+              explanation: q.explanation ?? null,
+              feedback: '',
+            };
+            graded.push(item);
+            aiTasks.push(
+              gradeShortAnswer({
+                userId: share.userId,
+                prompt: q.prompt,
+                referenceAnswer: q.referenceAnswer,
+                given,
+              }).then(({ score, feedback }) => {
+                item.points = score;
+                item.correct = score >= 1;
+                item.feedback = feedback;
+                points += score;
+              })
+            );
           }
-
-          const { score, feedback } = await gradeShortAnswer({
-            userId: share.userId,
-            prompt: q.prompt,
-            referenceAnswer: q.referenceAnswer,
-            given,
-          });
-          points += score;
-          graded.push({
-            questionId: q.id,
-            type: q.type,
-            prompt: q.prompt,
-            given,
-            correct: score >= 1,
-            points: score,
-            maxPoints: 1,
-            referenceAnswer: q.referenceAnswer,
-            explanation: q.explanation ?? null,
-            feedback,
-          });
         }
+      }
+
+      if (aiTasks.length > 0) {
+        await Promise.all(aiTasks);
       }
 
       const score = maxPoints > 0 ? Math.round((points / maxPoints) * 1000) / 10 : 0;

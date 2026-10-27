@@ -4,6 +4,7 @@ import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
+import { mapWithConcurrency } from './mapreduce.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -79,16 +80,10 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   const batches = buildCardBatches(chunks);
   const perBatch = Math.ceil(target / batches.length) + 2; // buffer for dedupe/losses
 
-  const pooled = [];
-  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+  const batchItems = batches.map((batch, batchIdx) => ({ batch, batchIdx }));
+  let completed = 0;
+  const batchOutputs = await mapWithConcurrency(batchItems, 2, async ({ batch, batchIdx }) => {
     if (signal?.aborted) throw new Error('Generation cancelled by user');
-    const batch = batches[batchIdx];
-    onProgress?.({
-      stage: `Generating flashcards (batch ${batchIdx + 1} of ${batches.length})`,
-      done: pooled.length,
-      total: target,
-      percent: Math.min(85, 10 + Math.round(((batchIdx + 1) / batches.length) * 75)),
-    });
     const labeled = batch
       .map((c) =>
         c.pageStart != null
@@ -107,25 +102,34 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
           content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} cards.\n\n<content>\n${labeled}\n</content>`,
         },
       ],
-      maxTokens: 2000,
+      maxTokens: 1500,
       temperature: 0.4,
       json: true,
       meta,
+      reasoningEffort: 'low',
     });
     assertGrounded(text, 'flashcard generation');
+    completed += 1;
+    onProgress?.({
+      stage: `Generating flashcards (${completed} of ${batches.length} sections)`,
+      done: completed,
+      total: batches.length,
+      percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
+    });
 
     try {
       const parsed = GeneratedCardsSchema.parse(parseModelJson(text));
-      pooled.push(...parsed.cards);
+      return parsed.cards;
     } catch (err) {
-      // One batch failing shouldn't sink the whole deck if others produced cards
       if (batches.length === 1) {
         throw new Error('The AI response could not be parsed as flashcards — try again');
       }
       console.warn('flashcard batch parse failed', { error: err?.message });
+      return [];
     }
-    if (pooled.length >= target * 2) break;
-  }
+  });
+
+  const pooled = batchOutputs.flat();
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
   onProgress?.({ stage: 'Saving flashcard deck', percent: 90 });

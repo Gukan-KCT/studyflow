@@ -147,6 +147,7 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
       temperature: 0,
       timeoutMs: 30_000,
       meta: { userId: req.user.id, feature: 'connection-test', operationId: newOperationId() },
+      reasoningEffort: 'low',
     });
     res.json({
       ok: true,

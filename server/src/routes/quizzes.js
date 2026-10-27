@@ -6,7 +6,7 @@ import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, unprocessable, badRequest } from '../errors.js';
-import { generateQuiz, gradeShortAnswer } from '../services/ai/quiz.js';
+import { generateQuiz, gradeShortAnswer, isExactAnswerMatch } from '../services/ai/quiz.js';
 import { enqueueJob } from '../services/jobQueue.js';
 
 export const quizzesRouter = Router();
@@ -152,12 +152,14 @@ quizzesRouter.post('/attempts/:id/submit', aiLimiter, async (req, res, next) => 
     const graded = [];
     let points = 0;
     let maxPoints = 0;
+    const aiTasks = [];
+
     for (const q of attempt.quiz.questions) {
       const given = normalizeGiven(givenMap[q.id]);
+      maxPoints += 1;
       if (q.type === 'MCQ') {
         const { correct, points: p } = gradeMcq(q, given);
         points += p;
-        maxPoints += 1;
         graded.push({
           questionId: q.id,
           type: q.type,
@@ -171,27 +173,68 @@ quizzesRouter.post('/attempts/:id/submit', aiLimiter, async (req, res, next) => 
           feedback: correct ? 'Correct.' : (q.explanation ?? 'Incorrect.'),
         });
       } else {
-        maxPoints += 1;
-        const { score, feedback } = await gradeShortAnswer({
-          userId: req.user.id,
-          prompt: q.prompt,
-          referenceAnswer: q.referenceAnswer,
-          given,
-        });
-        points += score;
-        graded.push({
-          questionId: q.id,
-          type: q.type,
-          prompt: q.prompt,
-          given,
-          correct: score >= 1,
-          points: score,
-          maxPoints: 1,
-          referenceAnswer: q.referenceAnswer,
-          explanation: q.explanation ?? null,
-          feedback,
-        });
+        // SHORT_ANSWER: Deterministic fast-paths first
+        if (!given) {
+          graded.push({
+            questionId: q.id,
+            type: q.type,
+            prompt: q.prompt,
+            given: '',
+            correct: false,
+            points: 0,
+            maxPoints: 1,
+            referenceAnswer: q.referenceAnswer,
+            explanation: q.explanation ?? null,
+            feedback: 'No answer provided',
+          });
+        } else if (isExactAnswerMatch(given, q.referenceAnswer)) {
+          points += 1;
+          graded.push({
+            questionId: q.id,
+            type: q.type,
+            prompt: q.prompt,
+            given,
+            correct: true,
+            points: 1,
+            maxPoints: 1,
+            referenceAnswer: q.referenceAnswer,
+            explanation: q.explanation ?? null,
+            feedback: 'Correct. Matches reference answer.',
+          });
+        } else {
+          // AI grading for semantic evaluation: executed in parallel
+          const item = {
+            questionId: q.id,
+            type: q.type,
+            prompt: q.prompt,
+            given,
+            correct: false,
+            points: 0,
+            maxPoints: 1,
+            referenceAnswer: q.referenceAnswer,
+            explanation: q.explanation ?? null,
+            feedback: '',
+          };
+          graded.push(item);
+          aiTasks.push(
+            gradeShortAnswer({
+              userId: req.user.id,
+              prompt: q.prompt,
+              referenceAnswer: q.referenceAnswer,
+              given,
+            }).then(({ score, feedback }) => {
+              item.points = score;
+              item.correct = score >= 1;
+              item.feedback = feedback;
+              points += score;
+            })
+          );
+        }
       }
+    }
+
+    if (aiTasks.length > 0) {
+      await Promise.all(aiTasks);
     }
 
     const score = maxPoints > 0 ? Math.round((points / maxPoints) * 1000) / 10 : 0;

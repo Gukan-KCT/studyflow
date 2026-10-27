@@ -1,11 +1,10 @@
 import { prisma } from '../../lib/prisma.js';
 import { logger } from '../../logger.js';
-import { resolveAiConfig } from './config.js';
+import { resolveAiConfig, effectiveMapCharLimit, effectiveCombineCharLimit } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing, mapWithConcurrency } from './mapreduce.js';
 export { batchSignature, persistPartials, PROMPTS, COMBINE_CHAR_LIMIT };
 import { newOperationId } from '../usage.js';
-import { effectiveMapCharLimit } from './config.js';
 import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '../documentSource.js';
 
 /**
@@ -129,7 +128,7 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
  */
 export async function reducePartials(
   partials,
-  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState }
+  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState, depth = 0 }
 ) {
   if (partials.length === 1) return partials[0];
 
@@ -150,6 +149,18 @@ export async function reducePartials(
       size += p.length;
     }
     if (current.length) batches.push(current);
+
+    // If every batch is a single item, pair them up so combine actually reduces items
+    if (batches.every((b) => b.length === 1) && batches.length > 1) {
+      batches.length = 0;
+      for (let j = 0; j < texts.length; j += 2) {
+        batches.push(texts.slice(j, j + 2));
+      }
+    }
+
+    if (level >= 10) {
+      throw new Error('Combine pass exceeded maximum level limit without reducing to a single summary');
+    }
 
     const reduceInstruction =
       'Combine the following partial summaries of one document into a single coherent summary.\n' +
@@ -182,8 +193,9 @@ export async function reducePartials(
             // the reasoning budget (observed content-dependent on some gateways).
             // Halve the group — at a paragraph boundary for single texts — and
             // combine the halves instead, guaranteeing forward progress.
-            if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0) {
-              if (batchTexts.length > 1) {
+            // Bounded depth (depth < 2) prevents endless recursive splitting.
+            if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0 && depth < 2) {
+              if (batchTexts.length > 2) {
                 const mid = Math.ceil(batchTexts.length / 2);
                 const groupA = batchTexts.slice(0, mid);
                 const groupB = batchTexts.slice(mid);
@@ -197,6 +209,7 @@ export async function reducePartials(
                     batchCharLimit,
                     reasoningEffort,
                     combineState,
+                    depth: depth + 1,
                   }),
                   reducePartials(groupB, {
                     instruction: reduceInstruction,
@@ -207,6 +220,7 @@ export async function reducePartials(
                     batchCharLimit,
                     reasoningEffort,
                     combineState,
+                    depth: depth + 1,
                   }),
                 ]);
                 text = await reducePartials([subA, subB], {
@@ -218,7 +232,59 @@ export async function reducePartials(
                   batchCharLimit,
                   reasoningEffort,
                   combineState,
+                  depth: depth + 1,
                 });
+              } else if (batchTexts.length === 2) {
+                // If there are exactly 2 texts, splitting into 2 single items would return
+                // the exact same 2 items unchanged. Instead, attempt to split each individual text.
+                const splitA = splitSingleText(batchTexts[0]);
+                const splitB = splitSingleText(batchTexts[1]);
+                if (splitA || splitB) {
+                  const subA = splitA
+                    ? await reducePartials(splitA, {
+                        instruction: reduceInstruction,
+                        cfg,
+                        maxTokens,
+                        stage: `${stage} (sub-split A)`,
+                        meta,
+                        batchCharLimit,
+                        reasoningEffort,
+                        combineState,
+                        depth: depth + 1,
+                      })
+                    : batchTexts[0];
+                  const subB = splitB
+                    ? await reducePartials(splitB, {
+                        instruction: reduceInstruction,
+                        cfg,
+                        maxTokens,
+                        stage: `${stage} (sub-split B)`,
+                        meta,
+                        batchCharLimit,
+                        reasoningEffort,
+                        combineState,
+                        depth: depth + 1,
+                      })
+                    : batchTexts[1];
+
+                  if (subA.length < batchTexts[0].length || subB.length < batchTexts[1].length) {
+                    text = await reducePartials([subA, subB], {
+                      instruction: reduceInstruction,
+                      cfg,
+                      maxTokens,
+                      stage: `${stage} (sub-merge)`,
+                      meta,
+                      batchCharLimit,
+                      reasoningEffort,
+                      combineState,
+                      depth: depth + 1,
+                    });
+                  } else {
+                    throw err;
+                  }
+                } else {
+                  throw err;
+                }
               } else {
                 const half = splitSingleText(batchTexts[0]);
                 if (half) {
@@ -231,6 +297,7 @@ export async function reducePartials(
                     batchCharLimit,
                     reasoningEffort,
                     combineState,
+                    depth: depth + 1,
                   });
                 } else {
                   throw err;
@@ -319,7 +386,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       maxTokens,
       stage: 'summarizing the document',
       meta,
-      reasoningEffort: 'medium',
+      reasoningEffort: 'low',
     });
   } else {
     // Map: summarize chunk batches with resumable partials; Reduce: merge.
@@ -390,7 +457,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           maxTokens: 4096,
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
           meta,
-          reasoningEffort: 'medium',
+          reasoningEffort: 'low',
         });
         state.batches[i] = {
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
@@ -449,7 +516,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       maxTokens,
       stage: 'combining batch summaries',
       meta,
-      batchCharLimit: COMBINE_CHAR_LIMIT,
+      batchCharLimit: effectiveCombineCharLimit(cfg),
       reasoningEffort: 'low',
       combineState,
     });

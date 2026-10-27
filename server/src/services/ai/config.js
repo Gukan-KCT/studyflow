@@ -26,6 +26,15 @@ export function effectiveMapCharLimit({ provider, baseUrl } = {}) {
   return DEFAULT_MAP_CHAR_LIMIT;
 }
 
+const DEFAULT_COMBINE_CHAR_LIMIT = Number(process.env.AI_COMBINE_CHAR_LIMIT) || 8_000;
+const DARKBLOOM_COMBINE_CHAR_LIMIT = Number(process.env.DARKBLOOM_COMBINE_CHAR_LIMIT) || 6_000;
+
+export function effectiveCombineCharLimit({ provider, baseUrl } = {}) {
+  const url = String(baseUrl ?? '');
+  if (/darkbloom/i.test(url)) return DARKBLOOM_COMBINE_CHAR_LIMIT;
+  return DEFAULT_COMBINE_CHAR_LIMIT;
+}
+
 /**
  * Resolve the effective AI config for a user: their saved Settings (key stored
  * encrypted) with environment defaults as fallback. The plaintext key exists

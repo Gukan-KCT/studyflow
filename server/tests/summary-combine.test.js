@@ -21,6 +21,7 @@ vi.mock('../src/services/documentSource.js', () => ({
 vi.mock('../src/services/ai/config.js', () => ({
   resolveAiConfig: vi.fn(),
   effectiveMapCharLimit: vi.fn(() => 4000),
+  effectiveCombineCharLimit: vi.fn(() => 6000),
 }));
 
 vi.mock('../src/services/ai/provider.js', () => ({

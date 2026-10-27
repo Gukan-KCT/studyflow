@@ -8,6 +8,7 @@ import {
 import { api } from '../api.js';
 import PageShell from '../components/PageShell.jsx';
 import PdfViewer from '../components/PdfViewer.jsx';
+import DocumentRenderer from '../components/DocumentRenderer.jsx';
 import SummariesTab from '../components/SummariesTab.jsx';
 import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
@@ -40,40 +41,6 @@ const STATUS_BADGE = {
   FAILED: { label: 'Failed', tone: 'red' },
 };
 
-function ExtractedTextView({ documentId, fileExt }) {
-  const textQuery = useQuery({
-    queryKey: ['document-text', documentId],
-    queryFn: () => api.get(`/documents/${documentId}/text`),
-  });
-
-  if (textQuery.status === 'pending') return <Spinner label="Loading extracted text…" />;
-  if (textQuery.status === 'error') return <ErrorState error={textQuery.error} onRetry={textQuery.refetch} />;
-
-  const { chunks } = textQuery.data;
-  if (!chunks?.length) {
-    return <EmptyState icon={FileText} title="No extracted text" description="Text appears here once processing completes." />;
-  }
-  const unit = unitLabel(fileExt);
-  return (
-    <div className="space-y-5">
-      {chunks.map((chunk) => {
-        // A chunk may span multiple pages; break it under each page header it covers
-        const isPaged = chunk.pageStart != null;
-        return (
-          <div key={chunk.idx}>
-            {isPaged && (
-              <h3 className="mb-1.5 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
-                {unit.charAt(0).toUpperCase() + unit.slice(1)} {chunk.pageStart}
-                {chunk.pageEnd > chunk.pageStart ? `–${chunk.pageEnd}` : ''}
-              </h3>
-            )}
-            <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-700">{chunk.content}</p>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 function ProcessingNotice({ document: doc, onReprocess }) {
   if (doc.status === 'PROCESSING' || doc.status === 'PENDING') {
@@ -270,9 +237,7 @@ export default function DocumentPage() {
                     <PdfViewer documentId={doc.id} />
                   </div>
                 ) : (
-                  <div className="max-h-[calc(100vh-320px)] min-h-[480px] overflow-y-auto px-6 py-5">
-                    <ExtractedTextView documentId={doc.id} fileExt={doc.fileExt} />
-                  </div>
+                  <DocumentRenderer document={doc} />
                 )}
               </Card>
             )}
@@ -293,12 +258,12 @@ export default function DocumentPage() {
           <TutorTab
             document={doc}
             onJumpToPage={(citation) => {
-              if (citation.page && isPdf) {
-                handleTabChange('content');
-                // PdfViewer picks up the page via its own state; jump is best-effort
-                window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
-              } else {
-                handleTabChange('content');
+              handleTabChange('content');
+              if (citation.page) {
+                // Both PdfViewer and DocumentRenderer listen to 'sf:jump-page'
+                setTimeout(() => {
+                  window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
+                }, 100);
               }
             }}
           />

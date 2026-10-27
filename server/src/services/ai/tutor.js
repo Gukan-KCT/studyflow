@@ -5,7 +5,7 @@ import { retrieveChunks } from '../retrieval.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 
-const MAX_CONTEXT_CHARS = 12_000;
+const MAX_CONTEXT_CHARS = 6_000;
 const MAX_HISTORY_MESSAGES = 8;
 
 function pageTag(chunk, unit) {
@@ -75,8 +75,9 @@ export async function tutorAnswer({ userId, documentId, question, history = [] }
           'Answer using only these excerpts and cite them like [S1]. If they do not answer the question, say so.',
       },
     ],
-    maxTokens: 1200,
+    maxTokens: 1024,
     temperature: 0.3,
+    reasoningEffort: 'low',
   });
 
   assertGrounded(text, 'tutor answer');

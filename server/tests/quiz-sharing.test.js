@@ -144,14 +144,18 @@ vi.mock('../src/lib/prisma.js', () => ({
   waitForDatabase: vi.fn(),
 }));
 
-vi.mock('../src/services/ai/quiz.js', () => ({
-  gradeShortAnswer: vi.fn(async ({ prompt, referenceAnswer, given }) => {
-    if (given && given.toLowerCase().includes('multiple threads')) {
-      return { score: 1, feedback: 'Accurate explanation of thread concurrency and timing dependency.' };
-    }
-    return { score: 0, feedback: 'Incomplete or missing key concurrency concepts.' };
-  }),
-}));
+vi.mock('../src/services/ai/quiz.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    gradeShortAnswer: vi.fn(async ({ prompt, referenceAnswer, given }) => {
+      if (given && given.toLowerCase().includes('multiple threads')) {
+        return { score: 1, feedback: 'Accurate explanation of thread concurrency and timing dependency.' };
+      }
+      return { score: 0, feedback: 'Incomplete or missing key concurrency concepts.' };
+    }),
+  };
+});
 
 const { createApp } = await import('../src/app.js');
 const app = createApp();

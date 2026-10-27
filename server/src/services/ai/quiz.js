@@ -4,9 +4,26 @@ import { resolveAiConfig } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
+import { mapWithConcurrency } from './mapreduce.js';
 
 const BATCH_CHAR_LIMIT = 12_000;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
+
+/** Normalize student and reference answer strings for deterministic matching. */
+export function normalizeAnswerText(str) {
+  return String(str ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.,/#!$%^&*;:{}=\-_`~()?"']/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+/** Check if student answer matches reference answer deterministically (ignoring case, punct, spacing). */
+export function isExactAnswerMatch(given, referenceAnswer) {
+  const normGiven = normalizeAnswerText(given);
+  const normRef = normalizeAnswerText(referenceAnswer);
+  return normGiven.length > 0 && normGiven === normRef;
+}
 
 /**
  * Strict schemas — invalid AI output never reaches the database.
@@ -52,7 +69,8 @@ const GENERATION_INSTRUCTION =
   'Mix question types: about 60% multiple choice and 40% short answer.\n' +
   'Rules:\n' +
   '- MCQ: exactly one correct option; plausible distractors; correctIndex is the 0-based position.\n' +
-  '- SHORT_ANSWER: include a model referenceAnswer a grader can compare against.\n' +
+  '- SHORT_ANSWER: include a concise model referenceAnswer a grader can compare against.\n' +
+  '- Keep explanations concise (1-2 sentences).\n' +
   '- Vary difficulty and cover different parts of the content. Use the content only.\n' +
   'Respond with ONLY a JSON object of shape ' +
   '{"questions":[{"type":"MCQ","prompt":"...","options":["...","..."],"correctIndex":0,"explanation":"..."},' +
@@ -87,16 +105,10 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   const batches = buildBatches(chunks);
   const perBatch = Math.ceil(target / batches.length) + 2;
 
-  const pooled = [];
-  for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+  const batchItems = batches.map((batch, batchIdx) => ({ batch, batchIdx }));
+  let completed = 0;
+  const batchOutputs = await mapWithConcurrency(batchItems, 2, async ({ batch, batchIdx }) => {
     if (signal?.aborted) throw new Error('Generation cancelled by user');
-    const batch = batches[batchIdx];
-    onProgress?.({
-      stage: `Generating quiz questions (batch ${batchIdx + 1} of ${batches.length})`,
-      done: pooled.length,
-      total: target,
-      percent: Math.min(85, 10 + Math.round(((batchIdx + 1) / batches.length) * 75)),
-    });
     const labeled = batch
       .map((c) =>
         c.pageStart != null
@@ -112,23 +124,33 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
       messages: [
         { role: 'user', content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} questions.\n\n<content>\n${labeled}\n</content>` },
       ],
-      maxTokens: 3000,
+      maxTokens: 2048,
       temperature: 0.5,
       json: true,
       meta,
+      reasoningEffort: 'low',
     });
     assertGrounded(text, 'quiz generation');
+    completed += 1;
+    onProgress?.({
+      stage: `Generating quiz questions (${completed} of ${batches.length} sections)`,
+      done: completed,
+      total: batches.length,
+      percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
+    });
     try {
       const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
-      pooled.push(...parsed.questions);
+      return parsed.questions;
     } catch (err) {
       if (batches.length === 1) {
         throw new Error('The AI response could not be parsed as a quiz — try again');
       }
       console.warn('quiz batch parse failed', { error: err?.message });
+      return [];
     }
-    if (pooled.length >= target * 2) break;
-  }
+  });
+
+  const pooled = batchOutputs.flat();
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
   onProgress?.({ stage: 'Saving quiz', percent: 90 });
@@ -184,6 +206,7 @@ export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given 
     temperature: 0.1,
     json: true,
     meta,
+    reasoningEffort: 'low',
   });
   try {
     const parsed = z
