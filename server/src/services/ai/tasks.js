@@ -55,18 +55,25 @@ function formatChunkForPrompt(chunk, unit) {
   return `${label}${chunk.content}`;
 }
 
-async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta, reasoningEffort }) {
+export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta, reasoningEffort, signal }) {
   const joined = texts.join('\n\n---\n\n');
+  if (signal?.aborted) throw new Error('Generation cancelled by user');
+
   // Flaky-gateway resilience: retry a LIMITED number of times with backoff for
-  // transient failure classes — timeouts (observed non-deterministic stalls),
-  // network errors, provider hiccups, empty replies (reasoning budget) and
-  // ungrounded answers. Permanent errors (auth / rate-limit-after-pacing /
-  // model) are NEVER retried here. Rate limits are waited out inside
-  // callWithPacing before any of this applies.
+  // transient failure classes — fast network hiccups, 502/503s, and temporary
+  // empty reasoning replies. Permanent errors (auth / invalid model / bad request /
+  // cancellation / 404s) are NEVER retried. Rate limits are handled by callWithPacing.
   const maxRetries = 2;
-  const retryableKind = (err) => ['timeout', 'network', 'provider'].includes(err?.kind);
+  const retryableKind = (err) => {
+    if (!err || signal?.aborted) return false;
+    if (err.kind === 'auth' || err.kind === 'cancelled') return false;
+    if (err.status === 404 || err.status === 400 || err.status === 422) return false;
+    if (typeof err.transient === 'boolean') return err.transient;
+    return (err.kind === 'timeout' || err.kind === 'network') && err.transient !== false;
+  };
 
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
     let text;
     try {
       ({ text } = await callWithPacing(
@@ -82,10 +89,12 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
             meta,
             reasoningEffort,
             timeoutMs: 180_000, // slow gateways: typical 45-65s, observed outliers past 120s
+            signal,
           }),
         stage
       ));
     } catch (err) {
+      if (signal?.aborted) throw new Error('Generation cancelled by user');
       if (attempt < maxRetries && retryableKind(err)) {
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); // backoff
         continue;
@@ -100,6 +109,7 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
         // Reasoning models can exhaust max_tokens before emitting any text
         const err = new Error('The model returned an empty response — likely spent its token budget on reasoning. Retry, or raise the model token budget');
         err.kind = 'provider';
+        err.transient = true; // allow bounded retry in case of a temporary reasoning burst
         err.stage = stage;
         throw err;
       }
@@ -111,7 +121,8 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
       }
       return trimmed;
     } catch (err) {
-      if (attempt < maxRetries && retryableKind(err)) {
+      if (signal?.aborted) throw new Error('Generation cancelled by user');
+      if (attempt < maxRetries && (retryableKind(err) || err.message?.includes('token budget on reasoning'))) {
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); // backoff
         continue;
       }
@@ -128,13 +139,15 @@ async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta,
  */
 export async function reducePartials(
   partials,
-  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState, depth = 0 }
+  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState, depth = 0, signal, timingCollector }
 ) {
   if (partials.length === 1) return partials[0];
 
   let texts = partials;
   let level = 0;
   while (texts.length > 1) {
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+
     // Plan this level's batches under the char budget
     const batches = [];
     let current = [];
@@ -167,151 +180,204 @@ export async function reducePartials(
       'Merge duplicates, keep every distinct key fact, and follow the same output format:\n' +
       instruction;
 
-    const combined = [];
-    for (let i = 0; i < batches.length; i++) {
-      const batchTexts = batches[i];
-      // Checkpoint lookup: reuse a completed combine result when the exact
-      // inputs (content + provider + model) are unchanged.
-      let text = combineState?.get?.(level, i, batchTexts);
-      if (!text) {
+    const levelTiming = { level, groups: [] };
+    const batchEntries = batches.map((batchTexts, i) => ({ batchTexts, i }));
+
+    // Independent combine groups at the same reduction level execute with bounded
+    // concurrency (2) to minimize wall time on slow providers while respecting rate limits.
+    const combined = await mapWithConcurrency(
+      batchEntries,
+      Math.min(2, batches.length),
+      async ({ batchTexts, i }, _, workerSignal) => {
+        const activeSignal = workerSignal || signal;
+        if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
+
+        const groupStart = Date.now();
+        // Checkpoint lookup: reuse a completed combine result when the exact
+        // inputs (content + provider + model) are unchanged.
+        let text = combineState?.get?.(level, i, batchTexts);
+        if (text) {
+          levelTiming.groups.push({
+            groupIndex: i,
+            durationMs: Date.now() - groupStart,
+            reused: true,
+            chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
+          });
+          return text;
+        }
+
         if (batchTexts.length === 1 && batches.length > 1) {
           // An isolated partial summary does not need an expensive LLM call
           // to "combine" with itself; carry it forward to the next level.
           text = batchTexts[0];
-        } else {
-          try {
-            text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
-              instruction: reduceInstruction,
-              cfg,
-              maxTokens,
-              stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
-              meta,
-              reasoningEffort,
-            });
-          } catch (err) {
-            // Adaptive sub-split: a specific group can repeatedly stall or blow
-            // the reasoning budget (observed content-dependent on some gateways).
-            // Halve the group — at a paragraph boundary for single texts — and
-            // combine the halves instead, guaranteeing forward progress.
-            // Bounded depth (depth < 2) prevents endless recursive splitting.
-            if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0 && depth < 2) {
-              if (batchTexts.length > 2) {
-                const mid = Math.ceil(batchTexts.length / 2);
-                const groupA = batchTexts.slice(0, mid);
-                const groupB = batchTexts.slice(mid);
-                const [subA, subB] = await Promise.all([
-                  reducePartials(groupA, {
-                    instruction: reduceInstruction,
-                    cfg,
-                    maxTokens,
-                    stage: `${stage} (sub-split A)`,
-                    meta,
-                    batchCharLimit,
-                    reasoningEffort,
-                    combineState,
-                    depth: depth + 1,
-                  }),
-                  reducePartials(groupB, {
-                    instruction: reduceInstruction,
-                    cfg,
-                    maxTokens,
-                    stage: `${stage} (sub-split B)`,
-                    meta,
-                    batchCharLimit,
-                    reasoningEffort,
-                    combineState,
-                    depth: depth + 1,
-                  }),
-                ]);
-                text = await reducePartials([subA, subB], {
+          levelTiming.groups.push({
+            groupIndex: i,
+            durationMs: 0,
+            singleton: true,
+            chars: text.length,
+          });
+          return text;
+        }
+
+        try {
+          text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
+            instruction: reduceInstruction,
+            cfg,
+            maxTokens,
+            stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
+            meta,
+            reasoningEffort,
+            signal: activeSignal,
+          });
+          levelTiming.groups.push({
+            groupIndex: i,
+            durationMs: Date.now() - groupStart,
+            reused: false,
+            chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
+          });
+        } catch (err) {
+          if (activeSignal?.aborted || err.kind === 'cancelled') {
+            throw new Error('Generation cancelled by user');
+          }
+          // Adaptive sub-split: a specific group can repeatedly stall or blow
+          // the reasoning budget (observed content-dependent on some gateways).
+          // Halve the group — at a paragraph boundary for single texts — and
+          // combine the halves instead, guaranteeing forward progress.
+          // Bounded depth (depth < 2) prevents endless recursive splitting.
+          if (['timeout', 'provider', 'network'].includes(err.kind) && batchTexts.length > 0 && depth < 2) {
+            if (batchTexts.length > 2) {
+              const mid = Math.ceil(batchTexts.length / 2);
+              const groupA = batchTexts.slice(0, mid);
+              const groupB = batchTexts.slice(mid);
+              const [subA, subB] = await Promise.all([
+                reducePartials(groupA, {
                   instruction: reduceInstruction,
                   cfg,
                   maxTokens,
-                  stage: `${stage} (sub-merge)`,
+                  stage: `${stage} (sub-split A)`,
                   meta,
                   batchCharLimit,
                   reasoningEffort,
                   combineState,
                   depth: depth + 1,
-                });
-              } else if (batchTexts.length === 2) {
-                // If there are exactly 2 texts, splitting into 2 single items would return
-                // the exact same 2 items unchanged. Instead, attempt to split each individual text.
-                const splitA = splitSingleText(batchTexts[0]);
-                const splitB = splitSingleText(batchTexts[1]);
-                if (splitA || splitB) {
-                  const subA = splitA
-                    ? await reducePartials(splitA, {
-                        instruction: reduceInstruction,
-                        cfg,
-                        maxTokens,
-                        stage: `${stage} (sub-split A)`,
-                        meta,
-                        batchCharLimit,
-                        reasoningEffort,
-                        combineState,
-                        depth: depth + 1,
-                      })
-                    : batchTexts[0];
-                  const subB = splitB
-                    ? await reducePartials(splitB, {
-                        instruction: reduceInstruction,
-                        cfg,
-                        maxTokens,
-                        stage: `${stage} (sub-split B)`,
-                        meta,
-                        batchCharLimit,
-                        reasoningEffort,
-                        combineState,
-                        depth: depth + 1,
-                      })
-                    : batchTexts[1];
-
-                  if (subA.length < batchTexts[0].length || subB.length < batchTexts[1].length) {
-                    text = await reducePartials([subA, subB], {
+                  signal: activeSignal,
+                  timingCollector,
+                }),
+                reducePartials(groupB, {
+                  instruction: reduceInstruction,
+                  cfg,
+                  maxTokens,
+                  stage: `${stage} (sub-split B)`,
+                  meta,
+                  batchCharLimit,
+                  reasoningEffort,
+                  combineState,
+                  depth: depth + 1,
+                  signal: activeSignal,
+                  timingCollector,
+                }),
+              ]);
+              text = await reducePartials([subA, subB], {
+                instruction: reduceInstruction,
+                cfg,
+                maxTokens,
+                stage: `${stage} (sub-merge)`,
+                meta,
+                batchCharLimit,
+                reasoningEffort,
+                combineState,
+                depth: depth + 1,
+                signal: activeSignal,
+                timingCollector,
+              });
+            } else if (batchTexts.length === 2) {
+              // If there are exactly 2 texts, splitting into 2 single items would return
+              // the exact same 2 items unchanged. Instead, attempt to split each individual text.
+              const splitA = splitSingleText(batchTexts[0]);
+              const splitB = splitSingleText(batchTexts[1]);
+              if (splitA || splitB) {
+                const subA = splitA
+                  ? await reducePartials(splitA, {
                       instruction: reduceInstruction,
                       cfg,
                       maxTokens,
-                      stage: `${stage} (sub-merge)`,
+                      stage: `${stage} (sub-split A)`,
                       meta,
                       batchCharLimit,
                       reasoningEffort,
                       combineState,
                       depth: depth + 1,
-                    });
-                  } else {
-                    throw err;
-                  }
-                } else {
-                  throw err;
-                }
-              } else {
-                const half = splitSingleText(batchTexts[0]);
-                if (half) {
-                  text = await reducePartials(half, {
+                      signal: activeSignal,
+                      timingCollector,
+                    })
+                  : batchTexts[0];
+                const subB = splitB
+                  ? await reducePartials(splitB, {
+                      instruction: reduceInstruction,
+                      cfg,
+                      maxTokens,
+                      stage: `${stage} (sub-split B)`,
+                      meta,
+                      batchCharLimit,
+                      reasoningEffort,
+                      combineState,
+                      depth: depth + 1,
+                      signal: activeSignal,
+                      timingCollector,
+                    })
+                  : batchTexts[1];
+
+                if (subA.length < batchTexts[0].length || subB.length < batchTexts[1].length) {
+                  text = await reducePartials([subA, subB], {
                     instruction: reduceInstruction,
                     cfg,
                     maxTokens,
-                    stage: `${stage} (sub-split)`,
+                    stage: `${stage} (sub-merge)`,
                     meta,
                     batchCharLimit,
                     reasoningEffort,
                     combineState,
                     depth: depth + 1,
+                    signal: activeSignal,
+                    timingCollector,
                   });
                 } else {
                   throw err;
                 }
+              } else {
+                throw err;
               }
             } else {
-              throw err;
+              const half = splitSingleText(batchTexts[0]);
+              if (half) {
+                text = await reducePartials(half, {
+                  instruction: reduceInstruction,
+                  cfg,
+                  maxTokens,
+                  stage: `${stage} (sub-split)`,
+                  meta,
+                  batchCharLimit,
+                  reasoningEffort,
+                  combineState,
+                  depth: depth + 1,
+                  signal: activeSignal,
+                  timingCollector,
+                });
+              } else {
+                throw err;
+              }
             }
+          } else {
+            throw err;
           }
-          if (text) await combineState?.set?.(level, i, batchTexts, text);
         }
-      }
-      combined.push(text);
-    }
+        if (text) await combineState?.set?.(level, i, batchTexts, text);
+        return text;
+      },
+      { signal }
+    );
+
+    timingCollector?.combineLevels?.push(levelTiming);
     texts = combined;
     level += 1;
   }
@@ -362,8 +428,22 @@ async function persistPartials(documentId, userId, state, kind) {
   });
 }
 
-export async function generateSummary({ userId, documentId, kind, onProgress, signal }) {
+export async function generateSummary({ userId, documentId, kind, onProgress, signal, jobId }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
+
+  const jobStart = Date.now();
+  const timing = {
+    jobId: jobId ?? null,
+    prepMs: 0,
+    mapMs: 0,
+    combineMs: 0,
+    persistMs: 0,
+    totalDurationMs: 0,
+    mapBatches: [],
+    combineLevels: [],
+  };
+
+  const prepStart = Date.now();
   // Shared retrieval for BOTH compact and detailed summaries: guarantees the
   // document exists, is owned, is READY, and has persisted, non-empty chunks —
   // with distinct per-stage errors instead of an empty source payload.
@@ -371,15 +451,30 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   onProgress?.({ stage: 'Analyzing document structure', percent: 5 });
 
   const cfg = await resolveAiConfig(userId);
+  timing.prepMs = Date.now() - prepStart;
+
   const { instruction, maxTokens } = PROMPTS[kind];
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
-  const meta = { userId, feature: 'summaries', operationId: newOperationId() };
+  const meta = { userId, feature: 'summaries', operationId: jobId || newOperationId() };
+
+  // Serialized persistence queue: prevents concurrent database writes from
+  // racing or corrupting checkpoint state when multiple batches or groups complete simultaneously.
+  let persistQueue = Promise.resolve();
+  const queuedPersist = (st) => {
+    persistQueue = persistQueue
+      .then(() => persistPartials(documentId, userId, st, kind))
+      .catch((err) => {
+        logger.warn('Failed to persist checkpoint', { err: err.message });
+      });
+    return persistQueue;
+  };
 
   let content;
   const totalChars = chunks.reduce((n, c) => n + c.content.length, 0);
   if (totalChars <= DIRECT_CHAR_LIMIT) {
     if (signal?.aborted) throw new Error('Generation cancelled by user');
     onProgress?.({ stage: 'Summarizing document', percent: 30 });
+    const directStart = Date.now();
     content = await summarizeTexts(chunks.map((c) => formatChunkForPrompt(c, unit)), {
       instruction,
       cfg,
@@ -387,7 +482,9 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       stage: 'summarizing the document',
       meta,
       reasoningEffort: 'low',
+      signal,
     });
+    timing.mapMs = Date.now() - directStart;
   } else {
     // Map: summarize chunk batches with resumable partials; Reduce: merge.
     const texts = chunks.map((c) => formatChunkForPrompt(c, unit));
@@ -423,7 +520,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
         }
       }
     }
-    await persistPartials(documentId, userId, state, kind);
+    await queuedPersist(state);
 
     const mapInstruction =
       `Summarize this PART of a longer study document (${unit}s may be labeled like [${unit} 3]). ` +
@@ -444,12 +541,19 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       percent: Math.round((reused / batches.length) * 40) + 10,
     });
 
+    const mapStart = Date.now();
     await mapWithConcurrency(
       batches.map((batch, i) => ({ batch, i })),
       2,
-      async ({ batch, i }) => {
-        if (signal?.aborted) throw new Error('Generation cancelled by user');
-        if (state.batches[i]?.text) return; // reused from checkpoint
+      async ({ batch, i }, _, workerSignal) => {
+        const activeSignal = workerSignal || signal;
+        if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
+
+        const batchStart = Date.now();
+        if (state.batches[i]?.text) {
+          timing.mapBatches.push({ batchIndex: i, durationMs: 0, reused: true });
+          return; // reused from checkpoint
+        }
         const batchTexts = batch.indices.map((idx) => texts[idx]);
         const text = await summarizeTexts(batchTexts, {
           instruction: mapInstruction,
@@ -458,12 +562,19 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
           meta,
           reasoningEffort: 'low',
+          signal: activeSignal,
         });
         state.batches[i] = {
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
           text,
         };
-        await persistPartials(documentId, userId, state, kind);
+        timing.mapBatches.push({
+          batchIndex: i,
+          durationMs: Date.now() - batchStart,
+          reused: false,
+          chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
+        });
+        await queuedPersist(state);
         const doneBatches = Object.keys(state.batches).length;
         onProgress?.({
           stage: `Summarizing batch ${i + 1} of ${batches.length}`,
@@ -471,8 +582,10 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           total: batches.length,
           percent: Math.min(80, 10 + Math.round((doneBatches / batches.length) * 70)),
         });
-      }
+      },
+      { signal }
     );
+    timing.mapMs = Date.now() - mapStart;
     const partialTexts = batches.map((_, i) => state.batches[i].text);
 
     if (signal?.aborted) throw new Error('Generation cancelled by user');
@@ -501,7 +614,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
           text,
         };
-        await persistPartials(documentId, userId, state, kind);
+        await queuedPersist(state);
         onProgress?.({
           stage: 'Combining batch summaries',
           done: batches.length,
@@ -510,6 +623,8 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
         });
       },
     };
+
+    const combineStart = Date.now();
     content = await reducePartials(partialTexts, {
       instruction,
       cfg,
@@ -519,7 +634,10 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       batchCharLimit: effectiveCombineCharLimit(cfg),
       reasoningEffort: 'low',
       combineState,
+      signal,
+      timingCollector: timing,
     });
+    timing.combineMs = Date.now() - combineStart;
   }
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
@@ -532,10 +650,14 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   // distinctive vocabulary — never save fluent but source-free output.
   assertGroundedVocabulary(content, chunks.map((c) => c.content), { context: kind.toLowerCase() + ' summary' });
 
+  const persistStart = Date.now();
   const summary = await prisma.summary.upsert({
     where: { documentId_kind: { documentId, kind } },
     create: { userId, documentId, kind, content, provider: cfg.provider, model: cfg.model, partials: null },
     update: { content, provider: cfg.provider, model: cfg.model, partials: null },
   });
-  return summary;
+  timing.persistMs = Date.now() - persistStart;
+  timing.totalDurationMs = Date.now() - jobStart;
+
+  return { ...summary, timing };
 }

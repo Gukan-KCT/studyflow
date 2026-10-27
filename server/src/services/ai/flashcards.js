@@ -68,13 +68,26 @@ function dedupe(cards) {
   return out;
 }
 
-export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal }) {
+export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal, jobId }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
+
+  const jobStart = Date.now();
+  const timing = {
+    jobId: jobId ?? null,
+    prepMs: 0,
+    batches: [],
+    persistMs: 0,
+    totalDurationMs: 0,
+  };
+
+  const prepStart = Date.now();
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
   onProgress?.({ stage: 'Reading document and preparing batches', percent: 10 });
 
   const cfg = await resolveAiConfig(userId);
-  const meta = { userId, feature: 'flashcards', operationId: newOperationId() };
+  timing.prepMs = Date.now() - prepStart;
+
+  const meta = { userId, feature: 'flashcards', operationId: jobId || newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const target = Math.max(4, Math.min(30, cardCount));
   const batches = buildCardBatches(chunks);
@@ -82,52 +95,66 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
 
   const batchItems = batches.map((batch, batchIdx) => ({ batch, batchIdx }));
   let completed = 0;
-  const batchOutputs = await mapWithConcurrency(batchItems, 2, async ({ batch, batchIdx }) => {
-    if (signal?.aborted) throw new Error('Generation cancelled by user');
-    const labeled = batch
-      .map((c) =>
-        c.pageStart != null
-          ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}`
-          : c.content
-      )
-      .join('\n\n---\n\n');
-    const { text } = await chatCompletion({
-      ...cfg,
-      system:
-        'You are an expert study assistant creating flashcards. Use only the provided content. ' +
-        'Always reply with a single valid JSON object.',
-      messages: [
-        {
-          role: 'user',
-          content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} cards.\n\n<content>\n${labeled}\n</content>`,
-        },
-      ],
-      maxTokens: 1500,
-      temperature: 0.4,
-      json: true,
-      meta,
-      reasoningEffort: 'low',
-    });
-    assertGrounded(text, 'flashcard generation');
-    completed += 1;
-    onProgress?.({
-      stage: `Generating flashcards (${completed} of ${batches.length} sections)`,
-      done: completed,
-      total: batches.length,
-      percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
-    });
+  const batchOutputs = await mapWithConcurrency(
+    batchItems,
+    2,
+    async ({ batch, batchIdx }, _, workerSignal) => {
+      const activeSignal = workerSignal || signal;
+      if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
 
-    try {
-      const parsed = GeneratedCardsSchema.parse(parseModelJson(text));
-      return parsed.cards;
-    } catch (err) {
-      if (batches.length === 1) {
-        throw new Error('The AI response could not be parsed as flashcards — try again');
+      const batchStart = Date.now();
+      const labeled = batch
+        .map((c) =>
+          c.pageStart != null
+            ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}`
+            : c.content
+        )
+        .join('\n\n---\n\n');
+      const { text } = await chatCompletion({
+        ...cfg,
+        system:
+          'You are an expert study assistant creating flashcards. Use only the provided content. ' +
+          'Always reply with a single valid JSON object.',
+        messages: [
+          {
+            role: 'user',
+            content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} cards.\n\n<content>\n${labeled}\n</content>`,
+          },
+        ],
+        maxTokens: 1500,
+        temperature: 0.4,
+        json: true,
+        meta,
+        reasoningEffort: 'low',
+        signal: activeSignal,
+      });
+      assertGrounded(text, 'flashcard generation');
+      completed += 1;
+      timing.batches.push({
+        batchIdx,
+        durationMs: Date.now() - batchStart,
+        chars: labeled.length,
+      });
+      onProgress?.({
+        stage: `Generating flashcards (${completed} of ${batches.length} sections)`,
+        done: completed,
+        total: batches.length,
+        percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
+      });
+
+      try {
+        const parsed = GeneratedCardsSchema.parse(parseModelJson(text));
+        return parsed.cards;
+      } catch (err) {
+        if (batches.length === 1) {
+          throw new Error('The AI response could not be parsed as flashcards — try again');
+        }
+        console.warn('flashcard batch parse failed', { error: err?.message });
+        return [];
       }
-      console.warn('flashcard batch parse failed', { error: err?.message });
-      return [];
-    }
-  });
+    },
+    { signal }
+  );
 
   const pooled = batchOutputs.flat();
 
@@ -139,6 +166,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
     throw new Error('No valid flashcards could be generated from this document — try again');
   }
 
+  const persistStart = Date.now();
   const deck = await prisma.deck.create({
     data: {
       userId,
@@ -149,5 +177,8 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
     },
     include: { cards: true },
   });
-  return deck;
+  timing.persistMs = Date.now() - persistStart;
+  timing.totalDurationMs = Date.now() - jobStart;
+
+  return { ...deck, timing };
 }

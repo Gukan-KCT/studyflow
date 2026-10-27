@@ -34,8 +34,8 @@ async function updateJobProgress(jobId, progress, force = false) {
   }
 
   try {
-    await prisma.generationJob.update({
-      where: { id: jobId },
+    await prisma.generationJob.updateMany({
+      where: { id: jobId, status: 'RUNNING' },
       data: { progress },
     });
   } catch (err) {
@@ -50,29 +50,34 @@ async function executeJob(job, signal) {
   const { id: jobId, userId, documentId, type, params } = job;
   const onProgress = (p) => updateJobProgress(jobId, p);
 
+  const queueWaitMs =
+    job.startedAt && job.createdAt
+      ? Math.max(0, new Date(job.startedAt).getTime() - new Date(job.createdAt).getTime())
+      : 0;
+  const executionStart = Date.now();
+
   logger.info('Starting background generation job', { jobId, userId, documentId, type });
 
   try {
     let result = null;
+    let timing = null;
 
-    if (type === 'SUMMARY_COMPACT') {
+    if (type === 'SUMMARY_COMPACT' || type === 'SUMMARY_DETAILED') {
+      const kind = type === 'SUMMARY_COMPACT' ? 'COMPACT' : 'DETAILED';
       const summary = await generateSummary({
         userId,
         documentId,
-        kind: 'COMPACT',
+        kind,
         onProgress,
         signal,
+        jobId,
       });
       result = { summaryId: summary.id, kind: summary.kind };
-    } else if (type === 'SUMMARY_DETAILED') {
-      const summary = await generateSummary({
-        userId,
-        documentId,
-        kind: 'DETAILED',
-        onProgress,
-        signal,
-      });
-      result = { summaryId: summary.id, kind: summary.kind };
+      timing = {
+        ...summary.timing,
+        queueWaitMs,
+        totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
+      };
     } else if (type === 'FLASHCARDS') {
       const deck = await generateFlashcards({
         userId,
@@ -81,8 +86,14 @@ async function executeJob(job, signal) {
         deckName: params?.name,
         onProgress,
         signal,
+        jobId,
       });
       result = { deckId: deck.id, cardCount: deck.cards?.length ?? 0 };
+      timing = {
+        ...deck.timing,
+        queueWaitMs,
+        totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
+      };
     } else if (type === 'QUIZ') {
       const quiz = await generateQuiz({
         userId,
@@ -91,8 +102,14 @@ async function executeJob(job, signal) {
         title: params?.title,
         onProgress,
         signal,
+        jobId,
       });
       result = { quizId: quiz.id, questionCount: quiz.questions?.length ?? 0 };
+      timing = {
+        ...quiz.timing,
+        queueWaitMs,
+        totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
+      };
     } else {
       throw new Error(`Unsupported job type: ${type}`);
     }
@@ -101,18 +118,24 @@ async function executeJob(job, signal) {
       throw new Error('Generation cancelled by user');
     }
 
-    // Mark completed once result is persisted
-    await prisma.generationJob.update({
-      where: { id: jobId },
+    // Fenced completion: atomically transition from RUNNING to COMPLETED.
+    // If the job was cancelled or retried concurrently, this update will match
+    // 0 rows, preventing a late worker from overwriting the newer/cancelled status.
+    const completeClaim = await prisma.generationJob.updateMany({
+      where: { id: jobId, status: 'RUNNING' },
       data: {
         status: 'COMPLETED',
         result,
-        progress: { stage: 'Complete', percent: 100 },
+        progress: { stage: 'Complete', percent: 100, timing },
         completedAt: new Date(),
       },
     });
 
-    logger.info('Background generation job completed successfully', { jobId, type });
+    if (completeClaim.count > 0) {
+      logger.info('Background generation job completed successfully', { jobId, type });
+    } else {
+      logger.warn('Job was no longer in RUNNING state upon completion; stale worker fenced', { jobId, type });
+    }
   } catch (err) {
     const isCancelled = signal?.aborted || err.message === 'Generation cancelled by user';
     const finalStatus = isCancelled ? 'CANCELLED' : 'FAILED';
@@ -125,8 +148,10 @@ async function executeJob(job, signal) {
       error: cleanError,
     });
 
-    await prisma.generationJob.update({
-      where: { id: jobId },
+    // Fenced terminal update: only update if still RUNNING.
+    // If user cancelled, or job was restarted, don't overwrite with a stale failure.
+    await prisma.generationJob.updateMany({
+      where: { id: jobId, status: 'RUNNING' },
       data: {
         status: finalStatus,
         error: cleanError,

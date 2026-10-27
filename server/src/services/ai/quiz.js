@@ -93,13 +93,26 @@ function buildBatches(chunks) {
   return batches;
 }
 
-export async function generateQuiz({ userId, documentId, questionCount = 8, title, onProgress, signal }) {
+export async function generateQuiz({ userId, documentId, questionCount = 8, title, onProgress, signal, jobId }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
+
+  const jobStart = Date.now();
+  const timing = {
+    jobId: jobId ?? null,
+    prepMs: 0,
+    batches: [],
+    persistMs: 0,
+    totalDurationMs: 0,
+  };
+
+  const prepStart = Date.now();
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
   onProgress?.({ stage: 'Reading document and preparing questions', percent: 10 });
 
   const cfg = await resolveAiConfig(userId);
-  const meta = { userId, feature: 'quizzes', operationId: newOperationId() };
+  timing.prepMs = Date.now() - prepStart;
+
+  const meta = { userId, feature: 'quizzes', operationId: jobId || newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const target = Math.max(3, Math.min(20, questionCount));
   const batches = buildBatches(chunks);
@@ -107,48 +120,62 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
   const batchItems = batches.map((batch, batchIdx) => ({ batch, batchIdx }));
   let completed = 0;
-  const batchOutputs = await mapWithConcurrency(batchItems, 2, async ({ batch, batchIdx }) => {
-    if (signal?.aborted) throw new Error('Generation cancelled by user');
-    const labeled = batch
-      .map((c) =>
-        c.pageStart != null
-          ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}`
-          : c.content
-      )
-      .join('\n\n---\n\n');
-    const { text } = await chatCompletion({
-      ...cfg,
-      system:
-        'You are an expert exam writer. Use only the provided content. ' +
-        'Always reply with a single valid JSON object.',
-      messages: [
-        { role: 'user', content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} questions.\n\n<content>\n${labeled}\n</content>` },
-      ],
-      maxTokens: 2048,
-      temperature: 0.5,
-      json: true,
-      meta,
-      reasoningEffort: 'low',
-    });
-    assertGrounded(text, 'quiz generation');
-    completed += 1;
-    onProgress?.({
-      stage: `Generating quiz questions (${completed} of ${batches.length} sections)`,
-      done: completed,
-      total: batches.length,
-      percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
-    });
-    try {
-      const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
-      return parsed.questions;
-    } catch (err) {
-      if (batches.length === 1) {
-        throw new Error('The AI response could not be parsed as a quiz — try again');
+  const batchOutputs = await mapWithConcurrency(
+    batchItems,
+    2,
+    async ({ batch, batchIdx }, _, workerSignal) => {
+      const activeSignal = workerSignal || signal;
+      if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
+
+      const batchStart = Date.now();
+      const labeled = batch
+        .map((c) =>
+          c.pageStart != null
+            ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}`
+            : c.content
+        )
+        .join('\n\n---\n\n');
+      const { text } = await chatCompletion({
+        ...cfg,
+        system:
+          'You are an expert exam writer. Use only the provided content. ' +
+          'Always reply with a single valid JSON object.',
+        messages: [
+          { role: 'user', content: `${GENERATION_INSTRUCTION}\nCreate at most ${perBatch} questions.\n\n<content>\n${labeled}\n</content>` },
+        ],
+        maxTokens: 2048,
+        temperature: 0.5,
+        json: true,
+        meta,
+        reasoningEffort: 'low',
+        signal: activeSignal,
+      });
+      assertGrounded(text, 'quiz generation');
+      completed += 1;
+      timing.batches.push({
+        batchIdx,
+        durationMs: Date.now() - batchStart,
+        chars: labeled.length,
+      });
+      onProgress?.({
+        stage: `Generating quiz questions (${completed} of ${batches.length} sections)`,
+        done: completed,
+        total: batches.length,
+        percent: Math.min(85, 10 + Math.round((completed / batches.length) * 75)),
+      });
+      try {
+        const parsed = GeneratedQuizSchema.parse(parseModelJson(text));
+        return parsed.questions;
+      } catch (err) {
+        if (batches.length === 1) {
+          throw new Error('The AI response could not be parsed as a quiz — try again');
+        }
+        console.warn('quiz batch parse failed', { error: err?.message });
+        return [];
       }
-      console.warn('quiz batch parse failed', { error: err?.message });
-      return [];
-    }
-  });
+    },
+    { signal }
+  );
 
   const pooled = batchOutputs.flat();
 
@@ -160,6 +187,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
     throw new Error('No valid quiz questions could be generated from this document — try again');
   }
 
+  const persistStart = Date.now();
   const quiz = await prisma.quiz.create({
     data: {
       userId,
@@ -180,7 +208,10 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
     },
     include: { questions: { orderBy: { idx: 'asc' } } },
   });
-  return quiz;
+  timing.persistMs = Date.now() - persistStart;
+  timing.totalDurationMs = Date.now() - jobStart;
+
+  return { ...quiz, timing };
 }
 
 /** Grade a SHORT_ANSWER response against the reference answer. Returns {score, feedback}. */

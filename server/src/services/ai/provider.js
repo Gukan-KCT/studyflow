@@ -114,18 +114,20 @@ function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
     return new AiProviderError(`Invalid ${provider} API key or insufficient permissions — check the key in Settings`, {
       status: 502,
       kind: 'auth',
+      transient: false,
     });
   }
   if (status === 429) {
     return new AiProviderError(
       `${provider} rate limit or quota was hit${detail ? `: ${detail.slice(0, 160)}` : ''}. The request pauses and retries automatically; keep this open or retry in a minute.`,
-      { status: 429, kind: 'rate_limit', retryAfterMs }
+      { status: 429, kind: 'rate_limit', retryAfterMs, transient: false }
     );
   }
   if (status === 404) {
     return new AiProviderError(`Model or endpoint not found on ${provider}${detail ? `: ${detail.slice(0, 160)}` : ''} — check the model ID in Settings`, {
       status: 502,
       kind: 'provider',
+      transient: false,
     });
   }
   if (status === 502 || status === 503) {
@@ -136,18 +138,21 @@ function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
   }
   return new AiProviderError(
     `${provider} request failed (${status})${detail ? `: ${detail}` : ''}`,
-    { status: 502, kind: 'provider' }
+    { status: 502, kind: 'provider', transient: false }
   );
 }
 
 async function fetchJson(url, options) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...init } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal, ...init } = options;
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
   // HARD outer deadline: on some platforms (observed on Windows/undici) a
   // socket can ignore AbortController cancellation and hang forever. Racing
   // the whole request against timeout+5s guarantees the caller always gets a
   // rejection, even when the in-request abort never propagates.
   return Promise.race([
-    fetchJsonInner(url, { timeoutMs, ...init }),
+    fetchJsonInner(url, { timeoutMs, signal, ...init }),
     new Promise((_, reject) =>
       setTimeout(
         () =>
@@ -164,9 +169,16 @@ async function fetchJson(url, options) {
 }
 
 async function fetchJsonInner(url, options) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...init } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, ...init } = options;
+  if (userSignal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onUserAbort = () => controller.abort();
+  if (userSignal) {
+    userSignal.addEventListener('abort', onUserAbort, { once: true });
+  }
   try {
     const headers = {
       connection: 'keep-alive',
@@ -179,6 +191,9 @@ async function fetchJsonInner(url, options) {
     }
     return text ? JSON.parse(text) : {};
   } catch (err) {
+    if (userSignal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
     if (err.name === 'AbortError') {
       throw new AiProviderError(
         `The AI provider did not respond within ${Math.round(timeoutMs / 1000)}s — check the base URL or try again`,
@@ -199,6 +214,7 @@ async function fetchJsonInner(url, options) {
     });
   } finally {
     clearTimeout(timer);
+    if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
   }
 }
 
@@ -282,7 +298,10 @@ function payloadChars(messages, system) {
 }
 
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
-async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta }) {
+async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal }) {
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const payloadSize = payloadChars(messages, system);
   const contents = messages.map((m) => ({
@@ -295,10 +314,17 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
   // reason immediately; auth/config/quota/model errors are never retried.
   const maxAttempts = 2;
   for (let attemptNo = 1; ; attemptNo++) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
     const requestId = newRequestId();
     const startedAt = Date.now();
     const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
     const controller = new AbortController();
+    const onSignalAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener('abort', onSignalAbort, { once: true });
+    }
 
     try {
       // Single deadline: reject with the clear timeout reason FIRST, then
@@ -368,6 +394,9 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
       });
       return { text: response.text, model: response.modelVersion ?? model };
     } catch (rawErr) {
+      if (signal?.aborted) {
+        throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      }
       // Normalize SDK/network errors so retries and telemetry see AiProviderError
       const err = rawErr instanceof AiProviderError ? rawErr : normalizeGeminiError(rawErr, apiKey);
       await trackUsage({
@@ -385,6 +414,8 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
       if (attemptNo >= maxAttempts || !retryable) throw err;
       await new Promise((resolve) => setTimeout(resolve, 750));
+    } finally {
+      if (signal) signal.removeEventListener('abort', onSignalAbort);
     }
   }
 }
@@ -394,13 +425,16 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
  * `json: true` asks for structured JSON output where the provider supports it
  * (OpenAI response_format / Gemini responseMimeType); callers still validate.
  */
-export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort }) {
+export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal }) {
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
   // Validation failures happen BEFORE any provider request — never logged.
   if (!apiKey) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
 
   if (provider === 'gemini') {
-    return geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta });
+    return geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal });
   }
 
   if (provider === 'anthropic') {
@@ -411,6 +445,7 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
         method: 'POST',
         providerLabel: 'Anthropic',
         timeoutMs,
+        signal,
         headers: {
           'content-type': 'application/json',
           'x-api-key': apiKey,
@@ -465,6 +500,7 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
       method: 'POST',
       providerLabel: label,
       timeoutMs,
+      signal,
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${apiKey}`,
@@ -491,6 +527,9 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxAttempts = 2;
   for (let attemptNo = 1; ; attemptNo++) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
     const requestId = newRequestId();
     const attemptStarted = Date.now();
     try {
@@ -508,6 +547,9 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
       });
       return { text, model: data.model ?? model };
     } catch (err) {
+      if (signal?.aborted) {
+        throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      }
       const elapsed = Date.now() - attemptStarted;
       await trackUsage({
         ...meta,
