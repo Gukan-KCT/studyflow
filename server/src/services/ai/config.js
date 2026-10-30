@@ -72,9 +72,14 @@ const DEFAULT_SECTION_MAX_TOKENS = Number(process.env.STUDY_GUIDE_SECTION_MAX_TO
 const DARKBLOOM_SECTION_MAX_TOKENS = Number(process.env.DARKBLOOM_SECTION_MAX_TOKENS) || 8192;
 const SECTION_MAX_TOKENS_HARD_CAP = 16_384;
 
-export function effectiveSectionMaxTokens({ baseUrl } = {}) {
+export function effectiveSectionMaxTokens({ baseUrl, provider, model, isLocal, isReasoning } = {}) {
   const url = String(baseUrl ?? '');
-  const base = /darkbloom/i.test(url) ? DARKBLOOM_SECTION_MAX_TOKENS : DEFAULT_SECTION_MAX_TOKENS;
+  const reasoning =
+    /darkbloom/i.test(url) ||
+    Boolean(isReasoning) ||
+    isReasoningModel({ provider, model, baseUrl });
+  const local = Boolean(isLocal) || isLocalEndpoint({ provider, baseUrl });
+  const base = reasoning || local ? DARKBLOOM_SECTION_MAX_TOKENS : DEFAULT_SECTION_MAX_TOKENS;
   return Math.min(base, SECTION_MAX_TOKENS_HARD_CAP);
 }
 
@@ -102,12 +107,13 @@ export const PROVIDER_DEFAULT_OUTPUT_TOKEN_LIMITS = {
  * Return the supported hard ceiling for output tokens for the given provider/endpoint.
  * Guaranteed not to exceed verified provider capacity while accommodating large requests.
  */
-export function providerTokenCeiling({ provider, baseUrl } = {}) {
+export function providerTokenCeiling({ provider, baseUrl, isLocal } = {}) {
   const envLimit = Number(process.env.AI_MAX_OUTPUT_TOKENS);
   if (Number.isFinite(envLimit) && envLimit > 0) return envLimit;
 
   const url = String(baseUrl ?? '');
   if (/darkbloom/i.test(url)) return 8192;
+  if (isLocal || isLocalEndpoint({ provider, baseUrl })) return 8192;
   return PROVIDER_DEFAULT_OUTPUT_TOKEN_LIMITS[provider] ?? 4096;
 }
 
@@ -139,14 +145,17 @@ export function calculateItemTokenBudget({ feature, itemCount, provider, baseUrl
   const effectiveModel = model || cfg?.model;
 
   const count = Math.max(1, Number(itemCount) || 1);
-  const reasoning = isReasoningModel({
-    provider: effectiveProvider,
-    baseUrl: effectiveBaseUrl,
-    model: effectiveModel,
-  });
+  const reasoning =
+    Boolean(cfg?.isReasoning) ||
+    isReasoningModel({
+      provider: effectiveProvider,
+      baseUrl: effectiveBaseUrl,
+      model: effectiveModel,
+    });
   const ceiling = providerTokenCeiling({
     provider: effectiveProvider,
     baseUrl: effectiveBaseUrl,
+    isLocal: cfg?.isLocal,
   });
 
   // Base allowance for system prompt, JSON wrappers, and reasoning overhead
@@ -156,10 +165,12 @@ export function calculateItemTokenBudget({ feature, itemCount, provider, baseUrl
   let tokensPerItem = 140; // Flashcards: front (term) + back (answer)
   if (feature === 'quiz' || feature === 'quizzes') {
     tokensPerItem = 360; // MCQ has 4 options, feedback, explanation, metadata
+  } else if (feature === 'study-guide' || feature === 'test-yourself' || feature === 'study-guide-questions') {
+    tokensPerItem = 280; // Question + 1-3 sentence answer + JSON formatting
   }
 
   const rawBudget = baseOverhead + count * tokensPerItem;
-  const minFloor = reasoning ? 2560 : 1024;
+  const minFloor = reasoning ? 3072 : 1536;
   const budget = Math.max(minFloor, rawBudget);
 
   return Math.min(budget, ceiling);
@@ -170,8 +181,181 @@ export function calculateItemTokenBudget({ feature, itemCount, provider, baseUrl
  * encrypted) with environment defaults as fallback. The plaintext key exists
  * only inside the server process, never in any API response.
  */
-export async function resolveAiConfig(userId) {
-  const settings = await prisma.settings.findUnique({ where: { userId } });
+/**
+ * Resolve the effective AI config for a user:
+ * 1. Explicit feature override (highest precedence)
+ * 2. Background job snapshotted profile configuration (prevents running jobs from mutating)
+ * 3. Specific profile requested by ID
+ * 4. User's active saved AI model profile (with auto-migration from legacy Settings)
+ * 5. Legacy Settings row or environment defaults as fallback
+ *
+ * The plaintext key exists only inside the server process, never in any API response.
+ */
+export async function resolveAiConfig(userId, options = {}) {
+  // 1. Explicit feature override takes highest precedence:
+  if (options?.explicitCfg) {
+    return options.explicitCfg;
+  }
+
+  // 2. Job-specific resolution (preserves original configuration of running/retrying jobs)
+  if (options?.jobId && prisma.generationJob?.findUnique) {
+    try {
+      const job = await prisma.generationJob.findUnique({ where: { id: options.jobId } });
+      if (job?.params?.aiConfigSnapshot) {
+        const snap = job.params.aiConfigSnapshot;
+        let apiKey = null;
+
+        // Try resolving key from live profile if it still exists
+        if (job.params.aiProfileId && prisma.aiModelProfile?.findFirst) {
+          const liveProfile = await prisma.aiModelProfile.findFirst({
+            where: { id: job.params.aiProfileId, userId },
+          });
+          if (liveProfile?.apiKeyEncrypted) {
+            apiKey = decryptSecret(liveProfile.apiKeyEncrypted);
+          }
+        }
+
+        // If key wasn't on live profile (or profile was deleted), fall back to snapshotted ciphertext
+        if (!apiKey && job.params.aiApiKeyEncrypted) {
+          apiKey = decryptSecret(job.params.aiApiKeyEncrypted);
+        } else if (!apiKey && config.aiDefaults.apiKey) {
+          apiKey = config.aiDefaults.apiKey;
+        }
+
+        const isLocal = Boolean(
+          snap.isLocal ||
+          snap.connectionType === 'local' ||
+          isLocalEndpoint({ provider: snap.provider, baseUrl: snap.baseUrl })
+        );
+
+        if (!apiKey && !isLocal) {
+          throw badRequest(
+            'AI is not configured yet — set your provider, model and API key in Settings first'
+          );
+        }
+
+        return {
+          provider: snap.provider,
+          model: snap.model,
+          baseUrl: snap.baseUrl || undefined,
+          apiKey,
+          apiKeyEncrypted: job.params.aiApiKeyEncrypted || null,
+          isLocal,
+          contextLimit: snap.contextLimit || undefined,
+          outputLimit: snap.outputLimit || undefined,
+          isReasoning: Boolean(snap.isReasoning || isReasoningModel({ provider: snap.provider, model: snap.model, baseUrl: snap.baseUrl })),
+          reasoningEffort: snap.reasoningEffort || undefined,
+          profileId: job.params.aiProfileId || null,
+          profileVersion: job.params.aiProfileVersion || 1,
+        };
+      }
+    } catch (jobErr) {
+      // If job lookup fails, fall through to active profile
+    }
+  }
+
+  // 3. Specific profile resolution by profileId:
+  if (options?.profileId && prisma.aiModelProfile?.findFirst) {
+    const profile = await prisma.aiModelProfile.findFirst({
+      where: { id: options.profileId, userId },
+    });
+    if (profile) {
+      let apiKey = null;
+      if (profile.apiKeyEncrypted) {
+        apiKey = decryptSecret(profile.apiKeyEncrypted);
+      } else if (config.aiDefaults.apiKey) {
+        apiKey = config.aiDefaults.apiKey;
+      }
+
+      const isLocal = Boolean(
+        profile.connectionType === 'local' ||
+        isLocalEndpoint({ provider: profile.provider, baseUrl: profile.baseUrl })
+      );
+
+      if (!apiKey && !isLocal) {
+        throw badRequest(
+          'AI is not configured yet — set your provider, model and API key in Settings first'
+        );
+      }
+
+      return {
+        provider: profile.provider,
+        model: profile.model,
+        baseUrl: profile.baseUrl || undefined,
+        apiKey,
+        apiKeyEncrypted: profile.apiKeyEncrypted || null,
+        isLocal,
+        contextLimit: profile.contextLimit || undefined,
+        outputLimit: profile.outputLimit || undefined,
+        isReasoning: Boolean(profile.isReasoning || isReasoningModel({ provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl })),
+        reasoningEffort: profile.reasoningEffort || undefined,
+        profileId: profile.id,
+        profileVersion: profile.version,
+      };
+    }
+  }
+
+  // 4. Global active profile for the authenticated user:
+  let activeProfile = null;
+  if (prisma.aiModelProfile?.findFirst) {
+    try {
+      activeProfile = await prisma.aiModelProfile.findFirst({
+        where: { userId, isActive: true },
+      });
+
+      // If no active profile, check if user needs auto-migration from legacy Settings:
+      if (!activeProfile && prisma.aiModelProfile?.count) {
+        const profileCount = await prisma.aiModelProfile.count({ where: { userId } });
+        if (profileCount === 0) {
+          const { migrateLegacySettingsToProfiles } = await import('./profiles.js');
+          await migrateLegacySettingsToProfiles(userId);
+          activeProfile = await prisma.aiModelProfile.findFirst({
+            where: { userId, isActive: true },
+          });
+        }
+      }
+    } catch {
+      // If table read fails in test mocking, fallback gracefully
+    }
+  }
+
+  if (activeProfile) {
+    let apiKey = null;
+    if (activeProfile.apiKeyEncrypted) {
+      apiKey = decryptSecret(activeProfile.apiKeyEncrypted);
+    } else if (config.aiDefaults.apiKey) {
+      apiKey = config.aiDefaults.apiKey;
+    }
+
+    const isLocal = Boolean(
+      activeProfile.connectionType === 'local' ||
+      isLocalEndpoint({ provider: activeProfile.provider, baseUrl: activeProfile.baseUrl })
+    );
+
+    if (!apiKey && !isLocal) {
+      throw badRequest(
+        'AI is not configured yet — set your provider, model and API key in Settings first'
+      );
+    }
+
+    return {
+      provider: activeProfile.provider,
+      model: activeProfile.model,
+      baseUrl: activeProfile.baseUrl || undefined,
+      apiKey,
+      apiKeyEncrypted: activeProfile.apiKeyEncrypted || null,
+      isLocal,
+      contextLimit: activeProfile.contextLimit || undefined,
+      outputLimit: activeProfile.outputLimit || undefined,
+      isReasoning: Boolean(activeProfile.isReasoning || isReasoningModel({ provider: activeProfile.provider, model: activeProfile.model, baseUrl: activeProfile.baseUrl })),
+      reasoningEffort: activeProfile.reasoningEffort || undefined,
+      profileId: activeProfile.id,
+      profileVersion: activeProfile.version,
+    };
+  }
+
+  // 5. Fallback to existing Settings row or env defaults (pure backward compatibility):
+  const settings = prisma.settings?.findUnique ? await prisma.settings.findUnique({ where: { userId } }).catch(() => null) : null;
 
   let provider = settings?.aiProvider || config.aiDefaults.provider;
   let model = settings?.aiModel || config.aiDefaults.model;
@@ -185,10 +369,23 @@ export async function resolveAiConfig(userId) {
   }
 
   if (!provider) provider = 'openai';
-  if (!apiKey || !model) {
+  const isLocal = isLocalEndpoint({ provider, baseUrl });
+
+  if ((!apiKey && !isLocal) || !model) {
     throw badRequest(
       'AI is not configured yet — set your provider, model and API key in Settings first'
     );
   }
-  return { provider, apiKey, model, baseUrl: baseUrl || undefined };
+
+  return {
+    provider,
+    apiKey,
+    apiKeyEncrypted: settings?.aiApiKeyEncrypted || null,
+    model,
+    baseUrl: baseUrl || undefined,
+    isLocal,
+    isReasoning: isReasoningModel({ provider, model, baseUrl }),
+    profileId: settings?.activeModelProfileId || null,
+    profileVersion: 1,
+  };
 }

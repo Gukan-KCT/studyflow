@@ -4,7 +4,7 @@ import { chatCompletion } from './ai/provider.js';
 import { callWithPacing } from './ai/mapreduce.js';
 import { assertGrounded, assertGroundedVocabulary } from './documentSource.js';
 import { newOperationId } from './usage.js';
-import { effectiveSectionMaxTokens } from './ai/config.js';
+import { effectiveSectionMaxTokens, calculateItemTokenBudget } from './ai/config.js';
 import { publishJobEvent } from './jobStream.js';
 
 /**
@@ -52,11 +52,141 @@ export const SECTION_PROMPTS = {
     'If the content supports no traps, reply with exactly: NOT_APPLICABLE',
 };
 
-const QUESTIONS_INSTRUCTION =
-  'Create retrieval-practice questions that a student can answer from the provided document content. ' +
+export const QUESTIONS_INSTRUCTION =
+  'Create retrieval-practice questions that a student can answer directly from the provided document content. ' +
   'Cover the main concepts with minimal overlap between questions; mix definitions, comparisons and applications. ' +
   'Keep answers concise (1-3 sentences or a short list). ' +
   'Respond with ONLY a JSON object of shape {"questions":[{"question":"...","answer":"..."}]} — no fences, no commentary.';
+
+export function parseOrRecoverQuestions(raw, finishReason) {
+  if (!raw || typeof raw !== 'string') {
+    const err = new Error('Model did not return text');
+    err.kind = 'provider';
+    throw err;
+  }
+
+  const isFinishReasonLength =
+    finishReason === 'length' || finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens';
+
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+
+  // 1. Fast path: try standard clean & parse
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
+      const list = parsed.questions || parsed.items || (Array.isArray(parsed) ? parsed : []);
+      if (Array.isArray(list)) {
+        const valid = [];
+        for (const q of list) {
+          if (q && typeof q.question === 'string' && typeof q.answer === 'string') {
+            const question = String(q.question).trim().slice(0, 1000);
+            const answer = String(q.answer).trim().slice(0, 2000);
+            if (question.length > 8 && answer.length > 2) {
+              valid.push({ question, answer });
+            }
+          }
+        }
+        if (valid.length > 0) {
+          Object.defineProperty(valid, 'isTruncated', {
+            value: isFinishReasonLength,
+            enumerable: false,
+            writable: true,
+            configurable: true,
+          });
+          return valid;
+        }
+      }
+    } catch {
+      // JSON.parse failed, likely due to truncation — proceed to object rescue
+    }
+  }
+
+  // 2. Bounded recovery: scan for complete individual question objects inside the text
+  const recovered = [];
+  const arrayStart = cleaned.indexOf('[');
+  const searchStart = arrayStart !== -1 ? arrayStart : 0;
+
+  let depth = 0;
+  let objStart = -1;
+  let inString = false;
+  let escape = false;
+
+  for (let i = searchStart; i < cleaned.length; i++) {
+    const char = cleaned[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (char === '\\') {
+        escape = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (char === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (char === '}') {
+      depth--;
+      if (depth === 0 && objStart !== -1) {
+        const objStr = cleaned.slice(objStart, i + 1);
+        try {
+          const parsed = JSON.parse(objStr);
+          if (parsed && typeof parsed.question === 'string' && typeof parsed.answer === 'string') {
+            const question = String(parsed.question).trim().slice(0, 1000);
+            const answer = String(parsed.answer).trim().slice(0, 2000);
+            if (question.length > 8 && answer.length > 2) {
+              recovered.push({ question, answer });
+            }
+          }
+        } catch {
+          // ignore unparseable chunk
+        }
+        objStart = -1;
+      }
+    }
+  }
+
+  if (recovered.length > 0) {
+    Object.defineProperty(recovered, 'isTruncated', {
+      value: true,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    return recovered;
+  }
+
+  const err = new Error('No valid questions in model response');
+  err.kind = 'provider';
+  throw err;
+}
+
+export function deduplicateQuestions(questions) {
+  if (!Array.isArray(questions)) return [];
+  const seen = new Set();
+  const deduped = [];
+  for (const q of questions) {
+    if (!q || typeof q.question !== 'string' || typeof q.answer !== 'string') continue;
+    const norm = q.question.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      deduped.push({
+        question: q.question.trim(),
+        answer: q.answer.trim(),
+      });
+    }
+  }
+  return deduped;
+}
 
 function parseModelJson(raw) {
   const cleaned = String(raw).replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
@@ -305,12 +435,19 @@ export function stripDuplicateHeading(markdown, sectionTitle) {
   return String(markdown ?? '').trim();
 }
 
-async function generateQuestions({ cfg, chunks, headingsSummary, signal, count = 5 }) {
-  const spread = selectContextChunks(chunks, 'questions', Math.min(6, chunks.length));
-  const labeled = spread.map((c) => c.content).join('\n\n---\n\n');
+export async function generateQuestionsSingleBatch({
+  cfg,
+  chunks,
+  headingsSummary,
+  count = 5,
+  maxTokens,
+  signal,
+  jobId,
+}) {
+  const labeled = chunks.map((c) => c.content).join('\n\n---\n\n');
   const orientation =
     headingsSummary ||
-    spread.map((c) => c.heading).filter(Boolean).join('; ') ||
+    chunks.map((c) => c.heading).filter(Boolean).join('; ') ||
     '(continuous study document)';
 
   const res = await callWithPacing(
@@ -323,10 +460,10 @@ async function generateQuestions({ cfg, chunks, headingsSummary, signal, count =
         messages: [
           {
             role: 'user',
-            content: `${QUESTIONS_INSTRUCTION}\nDocument outline (for orientation): ${orientation}\nCreate exactly ${count} questions.\n\n<document>\n${labeled}\n</document>`,
+            content: `${QUESTIONS_INSTRUCTION}\nDocument outline (for orientation): ${orientation}\nCreate exactly ${count} retrieval-practice questions.\n\n<document>\n${labeled}\n</document>`,
           },
         ],
-        maxTokens: 2500,
+        maxTokens,
         temperature: 0.4,
         json: true,
         meta: { userId: cfg.userId, feature: 'study-guide', operationId: newOperationId() },
@@ -334,28 +471,191 @@ async function generateQuestions({ cfg, chunks, headingsSummary, signal, count =
         signal,
         timeoutMs: 180_000,
       }),
-    'Creating practice questions'
+    'Creating practice questions',
+    {
+      onWait: ({ waitMs, waits, maxWaits }) => {
+        if (jobId) {
+          publishJobEvent(jobId, 'job_progress', {
+            stage: `Rate limited by AI provider — waiting ${Math.round(waitMs / 1000)}s before retry ${waits}/${maxWaits}...`,
+          });
+        }
+      },
+    }
   );
 
-  const parsed = parseModelJson(res?.text ?? '');
-  const questions = (parsed.questions ?? [])
-    .filter((q) => q && typeof q.question === 'string' && typeof q.answer === 'string')
-    .map((q) => ({ question: String(q.question).trim().slice(0, 1000), answer: String(q.answer).trim().slice(0, 2000) }))
-    .filter((q) => q.question.length > 8 && q.answer.length > 2)
-    .slice(0, count);
-  if (questions.length === 0) {
-    const err = new Error('No valid questions in model response');
-    err.kind = 'provider';
-    throw err;
-  }
-  // grounding: every question must reference the document's own vocabulary
-  assertGroundedVocabulary(
-    questions.map((q) => `${q.question} ${q.answer}`).join('\n'),
-    spread.map((c) => c.content),
-    { minHits: 2, context: 'study-guide questions' }
-  );
+  const questions = parseOrRecoverQuestions(res?.text ?? '', res?.finishReason);
   return { questions, queueWaitMs: res?.queueWaitMs || 0 };
 }
+
+/**
+ * Adaptive question generation with multi-tier recovery:
+ * Attempt 1: Standard calculated token budget for target count.
+ * Attempt 2: Higher token budget & split batching (2 smaller batches) to prevent output token starvation.
+ * Attempt 3: Half-chunk context with minimal question count (3 questions).
+ */
+export async function generateTestYourself({
+  cfg,
+  chunks,
+  headingsSummary,
+  signal,
+  count = 5,
+  jobId,
+}) {
+  const targetChunks = selectContextChunks(chunks, 'questions', Math.min(6, chunks.length));
+  const baseBudget = Math.max(
+    effectiveSectionMaxTokens(cfg),
+    calculateItemTokenBudget({ feature: 'study-guide', itemCount: count, cfg })
+  );
+
+  const attempts = [
+    { type: 'single', maxTokens: baseBudget, chunks: targetChunks, count },
+    {
+      type: count >= 4 ? 'split' : 'single',
+      maxTokens: Math.min(baseBudget * 2, 16_384),
+      chunks: targetChunks,
+      count: count >= 4 ? count : Math.max(3, count),
+    },
+    {
+      type: 'single',
+      maxTokens: Math.min(baseBudget * 2, 16_384),
+      chunks: halveChunks(targetChunks),
+      count: 3,
+    },
+  ];
+
+  let lastErr = null;
+  let totalQueueWaitMs = 0;
+  let rescuedQuestions = [];
+
+  for (let attempt = 0; attempt < attempts.length; attempt++) {
+    const config = attempts[attempt];
+    if (signal?.aborted) throw new Error('Generation cancelled by user');
+
+    try {
+      if (config.type === 'split') {
+        const batch1Count = Math.ceil(config.count / 2);
+        const batch2Count = Math.floor(config.count / 2);
+        const half1 = config.chunks.slice(0, Math.ceil(config.chunks.length / 2));
+        const half2 = config.chunks.slice(Math.ceil(config.chunks.length / 2));
+
+        const res1 = await generateQuestionsSingleBatch({
+          cfg,
+          chunks: half1.length ? half1 : config.chunks,
+          headingsSummary,
+          count: batch1Count,
+          maxTokens: config.maxTokens,
+          signal,
+          jobId,
+        });
+        totalQueueWaitMs += res1.queueWaitMs || 0;
+
+        const res2 = await generateQuestionsSingleBatch({
+          cfg,
+          chunks: half2.length ? half2 : config.chunks,
+          headingsSummary,
+          count: batch2Count,
+          maxTokens: config.maxTokens,
+          signal,
+          jobId,
+        });
+        totalQueueWaitMs += res2.queueWaitMs || 0;
+
+        const combined = deduplicateQuestions([...res1.questions, ...res2.questions]);
+        if (combined.length === 0) {
+          const err = new Error('No valid questions produced in split batches');
+          err.kind = 'provider';
+          throw err;
+        }
+
+        assertGroundedVocabulary(
+          combined.map((q) => `${q.question} ${q.answer}`).join('\n'),
+          config.chunks.map((c) => c.content),
+          { minHits: 2, context: 'study-guide questions' }
+        );
+
+        return { questions: combined.slice(0, count), queueWaitMs: totalQueueWaitMs };
+      }
+
+      // Single attempt
+      const res = await generateQuestionsSingleBatch({
+        cfg,
+        chunks: config.chunks,
+        headingsSummary,
+        count: config.count,
+        maxTokens: config.maxTokens,
+        signal,
+        jobId,
+      });
+      totalQueueWaitMs += res.queueWaitMs || 0;
+
+      const questions = deduplicateQuestions(res.questions);
+      if (questions.length > 0) {
+        rescuedQuestions = questions;
+      }
+      if (questions.length === 0) {
+        const err = new Error('No valid questions in model response');
+        err.kind = 'provider';
+        throw err;
+      }
+
+      if (questions.length >= config.count || (questions.length >= 3 && !res.questions.isTruncated)) {
+        assertGroundedVocabulary(
+          questions.map((q) => `${q.question} ${q.answer}`).join('\n'),
+          config.chunks.map((c) => c.content),
+          { minHits: 2, context: 'study-guide questions' }
+        );
+        return { questions: questions.slice(0, count), queueWaitMs: totalQueueWaitMs };
+      }
+
+      if (attempt < attempts.length - 1) {
+        logger.warn('study-guide test-yourself received partial questions, attempting escalation', {
+          attempt: attempt + 1,
+          received: questions.length,
+          wanted: config.count,
+        });
+        continue;
+      }
+
+      assertGroundedVocabulary(
+        questions.map((q) => `${q.question} ${q.answer}`).join('\n'),
+        config.chunks.map((c) => c.content),
+        { minHits: 2, context: 'study-guide questions' }
+      );
+      return { questions: questions.slice(0, count), queueWaitMs: totalQueueWaitMs };
+    } catch (err) {
+      lastErr = err;
+      if (['auth', 'rate_limit', 'cancelled'].includes(err?.kind) || /model/i.test(err?.message ?? '')) {
+        throw err;
+      }
+      if (!['provider', 'timeout', 'network'].includes(err?.kind)) {
+        throw err;
+      }
+      logger.warn('study-guide test-yourself attempt failed, escalating recovery', {
+        attempt: attempt + 1,
+        of: attempts.length,
+        kind: err.kind,
+        message: err.message,
+        type: config.type,
+      });
+    }
+  }
+
+  // If all attempts failed with errors, but we previously rescued valid questions:
+  if (rescuedQuestions.length >= 2) {
+    try {
+      assertGroundedVocabulary(
+        rescuedQuestions.map((q) => `${q.question} ${q.answer}`).join('\n'),
+        targetChunks.map((c) => c.content),
+        { minHits: 2, context: 'study-guide questions' }
+      );
+      return { questions: rescuedQuestions.slice(0, count), queueWaitMs: totalQueueWaitMs };
+    } catch {}
+  }
+
+  throw lastErr;
+}
+
+export const generateQuestions = generateTestYourself;
 
 function sectionPlan(chunks) {
   return [...REQUIRED_SECTIONS.map((s) => ({ ...s, required: !s.optional })), { key: 'test-yourself', title: 'Test Yourself', required: true }];
@@ -464,12 +764,13 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal, 
 
     try {
       if (section.key === 'test-yourself') {
-        const questionsRes = await generateQuestions({
+        const questionsRes = await generateTestYourself({
           cfg: cfgWithUser,
           chunks: sectionChunks,
           headingsSummary: contentMap.headingsSummary,
           signal,
           count: 5,
+          jobId,
         });
         const questions = Array.isArray(questionsRes) ? questionsRes : questionsRes.questions;
         timing.queueWaitMs += (questionsRes?.queueWaitMs || 0);

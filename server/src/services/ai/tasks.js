@@ -528,7 +528,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
   onProgress?.({ stage: 'Analyzing document structure', percent: 5 });
 
-  const cfg = explicitCfg || (await resolveAiConfig(userId));
+  const cfg = explicitCfg || (await resolveAiConfig(userId, { jobId }));
   timing.prepMs = Date.now() - prepStart;
 
   const { instruction, maxTokens } = PROMPTS[kind];

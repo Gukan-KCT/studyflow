@@ -3,7 +3,7 @@ import { config } from '../../config.js';
 import { badGateway, badRequest } from '../../errors.js';
 import { PROVIDER_DEFAULT_BASE_URLS } from './config.js';
 import { trackUsage, extractUsage, newRequestId } from '../usage.js';
-import { defaultInferenceLimiter } from './limiter.js';
+import { defaultInferenceLimiter, isLocalEndpoint } from './limiter.js';
 
 /**
  * Backend-only AI provider adapter. API keys never reach the frontend; every
@@ -442,12 +442,13 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
 /**
  * Non-streaming chat request across providers.
  */
-async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal }) {
+async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal, isLocal }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
+  const local = Boolean(isLocal || isLocalEndpoint({ provider, baseUrl }));
   // Validation failures happen BEFORE any provider request — never logged.
-  if (!apiKey) throw badRequest('No API key configured — add one in Settings');
+  if (!apiKey && !local) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
 
   if (provider === 'gemini') {
@@ -530,7 +531,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
       signal,
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({
         model,
@@ -1108,7 +1109,7 @@ async function streamOpenAiStyle({
     signal,
     headers: {
       'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
+      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
     },
     body: JSON.stringify({
       model,
@@ -1251,7 +1252,8 @@ export async function streamCompletion(options) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
-  if (!apiKey) throw badRequest('No API key configured — add one in Settings');
+  const isLocal = Boolean(options?.isLocal || isLocalEndpoint({ provider, baseUrl }));
+  if (!apiKey && !isLocal) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
 
   if (provider === 'gemini') {

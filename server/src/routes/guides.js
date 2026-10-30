@@ -63,9 +63,11 @@ guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next
     // Invalidation inputs for this generation
     const sourceHash = md.contentHash;
     const converterVersion = md.converterVersion;
+    const { resolveAiConfig } = await import('../services/ai/config.js');
+    const activeCfg = await resolveAiConfig(req.user.id).catch(() => null);
     const settings = await prisma.settings.findUnique({ where: { userId: req.user.id } });
-    const provider = settings?.aiProvider ?? 'openai';
-    const model = settings?.aiModel ?? '';
+    const provider = activeCfg?.provider ?? settings?.aiProvider ?? 'openai';
+    const model = activeCfg?.model ?? settings?.aiModel ?? '';
 
     const existing = await prisma.studyGuide.findUnique({ where: { documentId: doc.id } });
     const invalidSource =

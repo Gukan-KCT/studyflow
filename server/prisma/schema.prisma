@@ -69,6 +69,7 @@ model User {
   generationJobs GenerationJob[]
   quizShares   QuizShare[]
   studyGuides  StudyGuide[]
+  aiModelProfiles AiModelProfile[]
 }
 
 // Persistent progressive study guide for a document. Sections are persisted
@@ -214,8 +215,45 @@ model Settings {
   // { groq: {apiKeyEncrypted, apiKeyHint, model, baseUrl}, gemini: {...} }
   aiProviderConfigs Json?
 
+  activeModelProfileId String? @db.Uuid
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// Saved AI model profiles: multiple configurations per provider, custom endpoints,
+// local models, and global active model routing across all generation features.
+model AiModelProfile {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @db.Uuid
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name            String    // Display name: e.g. "Local LiquidAI 7B", "Darkbloom Bonsai", "Gemini 3.8 Flash"
+  provider        String    // openai | anthropic | openai-compatible | gemini | groq
+  model           String    // Exact model identifier sent to provider
+  baseUrl         String?   // Custom base URL when applicable
+  apiKeyEncrypted String?   // AES-256-GCM ciphertext, never returned to client
+  apiKeyHint      String?   // e.g. "…7f2a" for UI display only
+  connectionType  String    @default("cloud") // "cloud" | "local"
+  contextLimit    Int?      // Verified context configuration
+  outputLimit     Int?      // Verified output configuration
+  reasoningEffort String?   // "low" | "medium" | "high"
+  isReasoning     Boolean   @default(false)
+  isActive        Boolean   @default(false)
+
+  // Connection testing status: NOT_TESTED | TESTING | CONNECTED | DISCONNECTED | AUTH_FAILED | MODEL_UNAVAILABLE | CONFIG_INVALID
+  status          String    @default("NOT_TESTED")
+  lastTestedAt    DateTime?
+  lastTestError   String?
+  lastLatencyMs   Int?
+
+  version         Int       @default(1)
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([userId, isActive])
+  @@index([userId, createdAt])
 }
 
 model Subject {

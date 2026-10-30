@@ -8,6 +8,14 @@ import { resolveAiConfig, AI_PROVIDERS } from '../services/ai/config.js';
 import { chatCompletion } from '../services/ai/provider.js';
 import { newOperationId } from '../services/usage.js';
 import { badRequest } from '../errors.js';
+import {
+  listProfiles,
+  createProfile,
+  updateProfile,
+  deleteProfile,
+  activateProfile,
+  testProfile,
+} from '../services/ai/profiles.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(attachUser, requireAuth);
@@ -52,7 +60,13 @@ function publicSettings(settings) {
 settingsRouter.get('/settings/ai', async (req, res, next) => {
   try {
     const settings = await prisma.settings.findUnique({ where: { userId: req.user.id } });
-    res.json({ settings: publicSettings(settings) });
+    const profiles = await listProfiles(req.user.id);
+    const active = profiles.find((p) => p.isActive) || null;
+    res.json({
+      settings: publicSettings(settings),
+      profiles,
+      activeProfile: active,
+    });
   } catch (err) {
     next(err);
   }
@@ -123,7 +137,32 @@ settingsRouter.put('/settings/ai', async (req, res, next) => {
       create: { userId: req.user.id, ...update },
       update,
     });
-    res.json({ settings: publicSettings(settings) });
+
+    // Sync active profile or create one if none exists
+    let active = await prisma.aiModelProfile.findFirst({
+      where: { userId: req.user.id, isActive: true },
+    });
+    if (active) {
+      await prisma.aiModelProfile.update({
+        where: { id: active.id },
+        data: {
+          provider: data.aiProvider,
+          model: data.aiModel,
+          baseUrl: data.aiBaseUrl || null,
+          ...(keyEncrypted !== undefined ? { apiKeyEncrypted: keyEncrypted, apiKeyHint } : {}),
+          status: 'NOT_TESTED',
+        },
+      });
+    }
+
+    const profiles = await listProfiles(req.user.id);
+    const activeProf = profiles.find((p) => p.isActive) || null;
+
+    res.json({
+      settings: publicSettings(settings),
+      profiles,
+      activeProfile: activeProf,
+    });
   } catch (err) {
     next(err);
   }
@@ -149,6 +188,22 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
       meta: { userId: req.user.id, feature: 'connection-test', operationId: newOperationId() },
       reasoningEffort: 'low',
     });
+
+    const active = await prisma.aiModelProfile.findFirst({
+      where: { userId: req.user.id, isActive: true },
+    });
+    if (active) {
+      await prisma.aiModelProfile.update({
+        where: { id: active.id },
+        data: {
+          status: 'CONNECTED',
+          lastTestedAt: new Date(),
+          lastLatencyMs: Date.now() - started,
+          lastTestError: null,
+        },
+      }).catch(() => {});
+    }
+
     res.json({
       ok: true,
       latencyMs: Date.now() - started,
@@ -158,10 +213,6 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
     });
   } catch (err) {
     if (err?.kind || err?.status >= 500) {
-      // Provider/network problems are expected test outcomes, not server
-      // faults. kind + elapsedMs let the UI distinguish timeout / network /
-      // auth / model / quota at a glance. The adapter scrubs secrets before
-      // the message reaches here; the log line is for server-side diagnosis.
       const elapsedMs = Date.now() - started;
       logger.warn('ai connection test failed', {
         userId: req.user.id,
@@ -170,6 +221,25 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
         elapsedMs,
         message: err.message, // already key-scrubbed by the provider adapter
       });
+
+      const active = await prisma.aiModelProfile.findFirst({
+        where: { userId: req.user.id, isActive: true },
+      });
+      if (active) {
+        let status = 'DISCONNECTED';
+        if (err.status === 401 || err.kind === 'auth') status = 'AUTH_FAILED';
+        else if (err.status === 404 || err.kind === 'model') status = 'MODEL_UNAVAILABLE';
+        await prisma.aiModelProfile.update({
+          where: { id: active.id },
+          data: {
+            status,
+            lastTestedAt: new Date(),
+            lastLatencyMs: elapsedMs,
+            lastTestError: err.message,
+          },
+        }).catch(() => {});
+      }
+
       return res.json({
         ok: false,
         error: err.message,
@@ -177,6 +247,106 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
         elapsedMs,
       });
     }
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Saved AI Model Profiles API
+// ---------------------------------------------------------------------------
+
+settingsRouter.get('/settings/ai/profiles', async (req, res, next) => {
+  try {
+    const profiles = await listProfiles(req.user.id);
+    const activeProfile = profiles.find((p) => p.isActive) || null;
+    res.json({ profiles, activeProfile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const ProfileCreateSchema = z.object({
+  name: z.string().trim().min(1, 'Display name is required').max(100),
+  provider: z.enum(AI_PROVIDERS),
+  model: z.string().trim().min(1, 'Model identifier is required').max(120),
+  baseUrl: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((v) => !v || /^https?:\/\//.test(v), 'Base URL must start with http:// or https://')
+    .optional()
+    .or(z.literal('')),
+  apiKey: z.string().max(400).optional(),
+  connectionType: z.enum(['cloud', 'local']).optional(),
+  contextLimit: z.coerce.number().int().positive().optional().nullable(),
+  outputLimit: z.coerce.number().int().positive().optional().nullable(),
+  reasoningEffort: z.string().optional().nullable(),
+  isReasoning: z.boolean().optional(),
+  activateImmediately: z.boolean().optional(),
+});
+
+settingsRouter.post('/settings/ai/profiles', async (req, res, next) => {
+  try {
+    const data = ProfileCreateSchema.parse(req.body);
+    const profile = await createProfile(req.user.id, data);
+    res.status(201).json({ profile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const ProfileUpdateSchema = z.object({
+  name: z.string().trim().min(1, 'Display name is required').max(100).optional(),
+  model: z.string().trim().min(1, 'Model identifier is required').max(120).optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((v) => !v || /^https?:\/\//.test(v), 'Base URL must start with http:// or https://')
+    .optional()
+    .or(z.literal('')),
+  apiKey: z.string().max(400).optional(),
+  connectionType: z.enum(['cloud', 'local']).optional(),
+  contextLimit: z.coerce.number().int().positive().optional().nullable(),
+  outputLimit: z.coerce.number().int().positive().optional().nullable(),
+  reasoningEffort: z.string().optional().nullable(),
+  isReasoning: z.boolean().optional(),
+});
+
+settingsRouter.put('/settings/ai/profiles/:id', async (req, res, next) => {
+  try {
+    const data = ProfileUpdateSchema.parse(req.body);
+    const profile = await updateProfile(req.user.id, req.params.id, data);
+    res.json({ profile });
+  } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.delete('/settings/ai/profiles/:id', async (req, res, next) => {
+  try {
+    const result = await deleteProfile(req.user.id, req.params.id);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.post('/settings/ai/profiles/:id/test', async (req, res, next) => {
+  try {
+    const result = await testProfile(req.user.id, req.params.id);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.post('/settings/ai/profiles/:id/activate', async (req, res, next) => {
+  try {
+    const force = Boolean(req.body?.force);
+    const result = await activateProfile(req.user.id, req.params.id, { force });
+    res.json(result);
+  } catch (err) {
     next(err);
   }
 });

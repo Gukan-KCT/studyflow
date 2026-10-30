@@ -121,9 +121,8 @@ async function executeJob(job, signal) {
       const guide = await prisma.studyGuide.findUnique({ where: { documentId } });
       if (!guide) throw new Error('Study guide row missing — create it via the study-guide endpoint first');
       await prisma.studyGuide.update({ where: { id: guide.id }, data: { status: 'GENERATING', errorMessage: null } });
-      // Credentials resolve server-side from the owner's saved settings
       const { resolveAiConfig } = await import('./ai/config.js');
-      const resolved = await resolveAiConfig(userId);
+      const resolved = await resolveAiConfig(userId, { jobId }).catch(() => null);
       const guideResult = await runStudyGuideGeneration({ guide, cfg: resolved, onProgress, signal, jobId });
       result = { guideId: guide.id };
       timing = {
@@ -280,12 +279,41 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
     return existing;
   }
 
+  // Snapshot active AI configuration onto job params to isolate running jobs from configuration changes
+  let aiConfigParams = {};
+  try {
+    const { resolveAiConfig } = await import('./ai/config.js');
+    const aiCfg = await resolveAiConfig(userId);
+    if (aiCfg) {
+      aiConfigParams = {
+        aiProfileId: aiCfg.profileId || null,
+        aiProfileVersion: aiCfg.profileVersion || 1,
+        aiConfigSnapshot: {
+          provider: aiCfg.provider,
+          model: aiCfg.model,
+          baseUrl: aiCfg.baseUrl || null,
+          isLocal: Boolean(aiCfg.isLocal),
+          contextLimit: aiCfg.contextLimit || null,
+          outputLimit: aiCfg.outputLimit || null,
+          isReasoning: Boolean(aiCfg.isReasoning),
+          reasoningEffort: aiCfg.reasoningEffort || null,
+        },
+        aiApiKeyEncrypted: aiCfg.apiKeyEncrypted || null,
+      };
+    }
+  } catch {
+    // If not configured yet, enqueue without snapshot
+  }
+
   const job = await prisma.generationJob.create({
     data: {
       userId,
       documentId: documentId || null,
       type,
-      params,
+      params: {
+        ...params,
+        ...aiConfigParams,
+      },
       status: 'QUEUED',
       progress: { stage: 'Queued for processing', percent: 0 },
     },

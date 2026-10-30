@@ -282,7 +282,7 @@ export function dedupe(cards) {
   return out;
 }
 
-export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal, jobId }) {
+export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal, jobId, explicitCfg }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
   const jobStart = Date.now();
@@ -298,7 +298,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
   onProgress?.({ stage: 'Reading document and preparing batches', percent: 10 });
 
-  const cfg = await resolveAiConfig(userId);
+  const cfg = explicitCfg || (await resolveAiConfig(userId, { jobId }));
   timing.prepMs = Date.now() - prepStart;
 
   const meta = { userId, feature: 'flashcards', operationId: jobId || newOperationId() };
