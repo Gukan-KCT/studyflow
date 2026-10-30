@@ -5,6 +5,12 @@ import { issueSessionToken, COOKIE_NAME } from '../src/middleware/auth.js';
 process.env.NODE_ENV = 'test';
 
 const userAlice = { id: '00000000-0000-0000-0000-000000000001', email: 'alice@example.com' };
+const gradeShortAnswerMock = vi.fn(async ({ given }) => {
+  if (given && given.toLowerCase().includes("multiple threads")) {
+    return { score: 1, feedback: "Accurate explanation of thread concurrency and timing dependency." };
+  }
+  return { score: 0, feedback: "Incomplete or missing key concurrency concepts." };
+});
 const userBob = { id: '00000000-0000-0000-0000-000000000002', email: 'bob@example.com' };
 
 const quiz1 = {
@@ -152,13 +158,6 @@ vi.mock('../src/lib/prisma.js', () => ({
   waitForDatabase: vi.fn(),
 }));
 
-const gradeShortAnswerMock = vi.fn(async ({ given }) => {
-  if (given && given.toLowerCase().includes('multiple threads')) {
-    return { score: 1, feedback: 'Accurate explanation of thread concurrency and timing dependency.' };
-  }
-  return { score: 0, feedback: 'Incomplete or missing key concurrency concepts.' };
-});
-
 vi.mock('../src/services/ai/quiz.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -177,6 +176,13 @@ beforeEach(() => {
   sharesDb = [];
   attemptsDb = [];
 });
+
+function shareAlice() {
+  return request(app)
+    .post(`/api/quizzes/${quiz1.id}/share`)
+    .set('Cookie', `${COOKIE_NAME}=${tokenAlice}`)
+    .expect(201);
+}
 
 describe('StudyFlow — Shareable Quiz Links & Server-Side Grading', () => {
   describe('1. Quiz owner link creation & reuse', () => {
@@ -662,5 +668,142 @@ describe('StudyFlow — Owner sharing permissions & public attempt controls', ()
       .expect(200);
 
     expect(gradeShortAnswerMock.mock.calls.length).toBe(aiCallsBefore + 1);
+  });
+});
+
+describe('StudyFlow — Public submission recovery after grading failures', () => {
+  const SA = quiz1.questions[1].id;
+  const MCQ = quiz1.questions[0].id;
+
+  async function startAttempt() {
+    const start = await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/start`)
+      .send({ participantName: 'Recovery tester' })
+      .expect(201);
+    return start.body.attempt.id;
+  }
+
+  function exhaustedReasoningError() {
+    const err = new Error('Darkbloom returned 502 — temporary upstream failure');
+    err.kind = 'provider';
+    err.status = 502;
+    return err;
+  }
+
+  it('persists submitted answers BEFORE grading and stays recoverable when the AI grader fails transiently', async () => {
+    await shareAlice();
+    const attemptId = await startAttempt();
+
+    gradeShortAnswerMock.mockImplementationOnce(async () => { throw exhaustedReasoningError(); });
+
+    const res = await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({
+        answers: [
+          { questionId: MCQ, given: 2 },
+          { questionId: SA, given: 'Threads racing on shared data with timing-dependent outcomes.' },
+        ],
+      })
+      .expect(200);
+
+    expect(res.body.gradingIncomplete).toBe(true);
+    expect(res.body.attempt.status).toBe('IN_PROGRESS');
+    expect(res.body.attempt.answers.submitted).toHaveLength(2);
+    const saResult = res.body.attempt.answers.graded.find((g) => g.questionId === SA);
+    expect(saResult.gradePending).toBe(true);
+    expect(saResult.feedback).toMatch(/grading could not finish|temporarily unavailable/i);
+
+    const row = attemptsDb.find((a) => a.id === attemptId);
+    expect(row.status).toBe('IN_PROGRESS');
+    expect(row.score).toBeNull();
+  });
+
+  it('resubmit finishes ONLY the pending grade, reusing the completed one', async () => {
+    await shareAlice();
+    const attemptId = await startAttempt();
+
+    gradeShortAnswerMock.mockImplementationOnce(async () => { throw exhaustedReasoningError(); });
+    await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({ answers: [{ questionId: MCQ, given: 2 }, { questionId: SA, given: 'multiple threads access shared data and the outcome depends on timing.' }] })
+      .expect(200);
+    const callsAfterFailure = gradeShortAnswerMock.mock.calls.length;
+
+    const res = await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({})
+      .expect(200);
+
+    expect(res.body.attempt.status).toBe('COMPLETED');
+    expect(res.body.attempt.score).toBe(100);
+    expect(gradeShortAnswerMock.mock.calls.length).toBe(callsAfterFailure + 1); // exactly one re-grade
+    const completed = attemptsDb.find((a) => a.id === attemptId);
+    expect(Array.isArray(completed.answers)).toBe(true);
+    expect(completed.answers.find((g) => g.questionId === MCQ).correct).toBe(true);
+  });
+
+  it('retry ignores freshly supplied answer changes (grades come from the persisted submission)', async () => {
+    await shareAlice();
+    const attemptId = await startAttempt();
+
+    gradeShortAnswerMock.mockImplementationOnce(async () => { throw exhaustedReasoningError(); });
+    await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({ answers: [{ questionId: MCQ, given: 0 }, { questionId: SA, given: 'multiple threads access shared data and the outcome depends on timing.' }] })
+      .expect(200);
+
+    // Attempt to CHANGE the MCQ answer after seeing grades — persisted submission wins
+    const res = await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({ answers: [{ questionId: MCQ, given: 2 }] })
+      .expect(200);
+    expect(res.body.attempt.status).toBe('COMPLETED');
+    const mcq = res.body.attempt.answers.find((g) => g.questionId === MCQ);
+    expect(mcq.given).toBe(0);
+    expect(mcq.correct).toBe(false);
+  });
+
+  it('permanent provider (auth) errors fail promptly but keep the submitted answers recoverable', async () => {
+    await shareAlice();
+    const attemptId = await startAttempt();
+
+    gradeShortAnswerMock.mockImplementationOnce(async () => {
+      // Mirror the real adapter: AiProviderError with kind 'auth'
+      const { AiProviderError } = await import('../src/services/ai/provider.js');
+      throw new AiProviderError('Invalid API key or insufficient permissions — check the key in Settings', {
+        status: 502,
+        kind: 'auth',
+      });
+    });
+
+    const res = await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({ answers: [{ questionId: SA, given: 'Threads racing on shared data with timing-dependent outcomes.' }] })
+      .expect(502);
+
+    expect(res.body.error.message).toMatch(/Invalid API key/);
+    expect(res.body.error.message).not.toMatch(/sk-|Bearer|api_key=/i);
+    const row = attemptsDb.find((a) => a.id === attemptId);
+    expect(row.answers.submitted).toHaveLength(1);
+    expect(row.status).toBe('IN_PROGRESS');
+  });
+
+  it('an IN_PROGRESS attempt with persisted partial grades can be retrieved after a page refresh', async () => {
+    await shareAlice();
+    const attemptId = await startAttempt();
+
+    gradeShortAnswerMock.mockImplementationOnce(async () => { throw exhaustedReasoningError(); });
+    await request(app)
+      .post(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}/submit`)
+      .send({ answers: [{ questionId: MCQ, given: 2 }, { questionId: SA, given: 'multiple threads access shared data and the outcome depends on timing.' }] })
+      .expect(200);
+
+    const res = await request(app)
+      .get(`/api/shared/quiz/${sharesDb[0].token}/attempts/${attemptId}`)
+      .expect(200);
+    expect(res.body.attempt.status).toBe('IN_PROGRESS');
+    expect(res.body.attempt.gradingIncomplete).toBe(true);
+    expect(res.body.attempt.answers.find((g) => g.questionId === MCQ).correct).toBe(true);
+    expect(res.body.attempt.answers.find((g) => g.questionId === SA).gradePending).toBe(true);
   });
 });

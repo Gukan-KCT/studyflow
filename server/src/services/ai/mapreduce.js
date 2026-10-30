@@ -47,7 +47,7 @@ export function batchSignature(batchTexts, provider, model) {
  * Run one provider call, waiting out rate limits when the provider says to.
  * Non-rate-limit errors fail immediately with the stage attached.
  */
-export async function callWithPacing(fn, stage, { maxWaits = RATE_LIMIT_MAX_WAITS, sleep = sleepMs } = {}) {
+export async function callWithPacing(fn, stage, { maxWaits = RATE_LIMIT_MAX_WAITS, sleep = sleepMs, onWait } = {}) {
   let waits = 0;
   for (;;) {
     try {
@@ -56,6 +56,7 @@ export async function callWithPacing(fn, stage, { maxWaits = RATE_LIMIT_MAX_WAIT
       if (err?.kind === 'rate_limit' && waits < maxWaits) {
         waits += 1;
         const waitMs = Math.max(1_000, Math.min(err.retryAfterMs ?? 20_000, 60_000));
+        onWait?.({ waitMs, waits, maxWaits, stage });
         await sleep(waitMs);
         continue;
       }

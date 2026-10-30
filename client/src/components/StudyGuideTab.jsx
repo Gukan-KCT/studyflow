@@ -7,6 +7,7 @@ import {
   ChevronRight, Sparkles, Ban, Eye, EyeOff,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
+import { useJobStream } from '../lib/useJobStream.js';
 import { Button, Card, Badge, Spinner, ErrorState, ProgressBar } from './ui.jsx';
 import MarkdownLite from './MarkdownLite.jsx';
 import clsx from 'clsx';
@@ -37,16 +38,18 @@ function sectionState(section) {
 
 /* ── Contents sidebar ────────────────────────────────────────────────────── */
 
-function ContentsPanel({ sections, activeKey, onJump, jobActive, onClose }) {
+function ContentsPanel({ sections, activeKey, onJump, jobActive, activeSectionKey, onClose }) {
   const visible = sections.filter((s) => {
+    const isLive = s.key === activeSectionKey;
     const st = sectionState(s);
-    return st === 'completed' || st === 'not-applicable' || st === 'generating' || st === 'failed';
+    return isLive || st === 'completed' || st === 'not-applicable' || st === 'generating' || st === 'failed';
   });
   return (
     <nav aria-label="Study guide contents" className="space-y-1">
       {visible.length === 0 && <p className="px-3 py-2 text-sm text-slate-400">Sections will appear here as they are generated…</p>}
       {visible.map((s) => {
-        const st = sectionState(s);
+        const isLive = s.key === activeSectionKey && s.status !== 'COMPLETED';
+        const st = isLive ? 'generating' : sectionState(s);
         const Icon = SECTION_ICONS[s.key] ?? BookOpenCheck;
         return (
           <button
@@ -135,15 +138,29 @@ function SectionBlock({ section, children }) {
   );
 }
 
-function SectionBody({ section }) {
-  const st = sectionState(section);
+function SectionBody({ section, activeDraft }) {
+  const isGenerating = section.status === 'GENERATING' || Boolean(activeDraft);
+  const st = isGenerating ? 'generating' : sectionState(section);
   if (st === 'pending') {
     return <p className="rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-400">Pending — this section will be generated next.</p>;
   }
   if (st === 'generating') {
     return (
-      <div className="flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/50 px-4 py-3 text-sm text-indigo-800">
-        <Loader2 aria-hidden className="size-4 animate-spin" /> Writing this section…
+      <div className="space-y-3">
+        <div className="flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/50 px-4 py-2.5 text-xs text-indigo-800">
+          <Loader2 aria-hidden className="size-3.5 animate-spin text-indigo-600" />
+          <span className="font-medium">Writing this section…</span>
+          <span className="text-slate-400">· streams live</span>
+        </div>
+        {activeDraft ? (
+          <div className="rounded-lg border border-indigo-100 bg-white p-4 shadow-xs">
+            <MarkdownLite content={activeDraft} className="leading-relaxed text-slate-700" />
+            <div className="mt-2 flex items-center gap-1.5 text-xs text-indigo-600">
+              <span className="inline-block size-1.5 animate-pulse rounded-full bg-indigo-500" />
+              Streaming content…
+            </div>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -196,12 +213,22 @@ export default function StudyGuideTab({ document }) {
   const job = guideQuery.data?.job ?? null;
   const jobActive = job && (job.status === 'QUEUED' || job.status === 'RUNNING');
 
-  // Poll faster while a job is active; stop entirely at terminal states
+  const stream = useJobStream(jobActive ? job?.id : null, {
+    onSection: () => {
+      queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
+    },
+    onComplete: () => {
+      queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
+    },
+  });
+
+  // Fallback poll: gentle interval (15s if streaming active, 6s if not); stop entirely at terminal states
   useEffect(() => {
     if (!jobActive) return undefined;
-    const t = setInterval(() => queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] }), 2500);
+    const interval = stream.isStreaming ? 15_000 : 6_000;
+    const t = setInterval(() => queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] }), interval);
     return () => clearInterval(t);
-  }, [jobActive, document.id, queryClient]);
+  }, [jobActive, stream.isStreaming, document.id, queryClient]);
 
   const generate = useMutation({
     mutationFn: () => api.post(`/documents/${document.id}/study-guide`),
@@ -221,8 +248,8 @@ export default function StudyGuideTab({ document }) {
   const sections = guide?.sections ?? [];
   const questions = guide?.questions ?? [];
   const completedCount = sections.filter((s) => s.status === 'COMPLETED').length;
-  const generatingStage = job?.progress?.stage;
-  const percent = job?.progress?.percent;
+  const generatingStage = stream.progress?.stage || job?.progress?.stage;
+  const percent = stream.progress?.percent ?? job?.progress?.percent;
 
   const jump = (key) => {
     setActiveKey(key);
@@ -252,13 +279,10 @@ export default function StudyGuideTab({ document }) {
     return () => observer.disconnect();
   }, [sections]);
 
-  // ── State: guide being created for the first time ──
-  if (guideQuery.status === 'pending') return <Spinner label="Checking for a study guide…" />;
-  if (guideQuery.status === 'error') {
-    if (guideQuery.error instanceof ApiError && guideQuery.error.status === 404 && guideQuery.error.details?.code !== 'NO_GUIDE') {
-      // real error (not the no-guide sentinel)
-    }
-    const isNoGuide = guideQuery.error?.message?.includes('No study guide yet');
+  // ── State: guide being checked for the first time ──
+  if (guideQuery.status === 'pending' && !guide) return <Spinner label="Checking for a study guide…" />;
+  if (guideQuery.status === 'error' && !guide) {
+    const isNoGuide = guideQuery.error?.message?.includes('No study guide yet') || (guideQuery.error instanceof ApiError && guideQuery.error.status === 404);
     if (!isNoGuide) {
       return <ErrorState error={guideQuery.error} onRetry={guideQuery.refetch} />;
     }
@@ -300,6 +324,12 @@ export default function StudyGuideTab({ document }) {
       {actionError && (
         <div role="alert" className="mb-4 rounded-lg bg-rose-50 px-4 py-2.5 text-sm text-rose-700">{actionError}</div>
       )}
+      {guideQuery.isError && guide && !actionError && (
+        <div role="status" className="mb-4 flex items-center justify-between rounded-lg bg-amber-50 px-4 py-2 text-xs text-amber-800">
+          <span>Could not refresh guide status ({guideQuery.error?.message || 'rate limit or network blip'}). Displaying cached content.</span>
+          <Button variant="ghost" size="sm" className="h-6 text-xs" onClick={() => guideQuery.refetch()}>Retry</Button>
+        </div>
+      )}
 
       {/* No guide yet: generation entry point */}
       {noGuide && (
@@ -331,6 +361,7 @@ export default function StudyGuideTab({ document }) {
                 activeKey={activeKey}
                 onJump={jump}
                 jobActive={Boolean(jobActive)}
+                activeSectionKey={stream.activeSection}
                 onClose={() => setMobileContentsOpen(false)}
               />
             </div>
@@ -377,12 +408,18 @@ export default function StudyGuideTab({ document }) {
 
             {/* Sections in canonical order */}
             <div className="space-y-8">
-              {sections.map((s) => (
-                <SectionBlock key={s.key} section={s}>
-                  <SectionBody section={s} />
-                  {s.key === 'test-yourself' && sectionState(s) === 'completed' && <div className="mt-4"><TestYourself questions={questions} /></div>}
-                </SectionBlock>
-              ))}
+              {sections.map((s) => {
+                const isCurrentStreamSection = s.key === stream.activeSection && s.status !== 'COMPLETED';
+                return (
+                  <SectionBlock key={s.key} section={s}>
+                    <SectionBody
+                      section={s}
+                      activeDraft={isCurrentStreamSection ? stream.textDraft : null}
+                    />
+                    {s.key === 'test-yourself' && sectionState(s) === 'completed' && <div className="mt-4"><TestYourself questions={questions} /></div>}
+                  </SectionBlock>
+                );
+              })}
               {sections.length === 0 && (
                 <Card className="p-8 text-center text-sm text-slate-400">
                   {jobActive ? 'The first section is being written…' : 'No sections were generated.'}

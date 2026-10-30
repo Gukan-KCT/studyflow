@@ -9,6 +9,7 @@ const TYPE_CONFIG = {
   SUMMARY_DETAILED: { label: 'Detailed summary', tab: 'summary' },
   FLASHCARDS: { label: 'Flashcards', tab: 'flashcards' },
   QUIZ: { label: 'Quiz', tab: 'quiz' },
+  STUDY_GUIDE: { label: 'Study Guide', tab: 'guide' },
 };
 
 export default function GenerationIndicator() {

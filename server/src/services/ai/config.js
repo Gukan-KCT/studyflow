@@ -2,6 +2,9 @@ import { prisma } from '../../lib/prisma.js';
 import { config } from '../../config.js';
 import { decryptSecret } from '../crypto.js';
 import { badRequest } from '../../errors.js';
+import { effectiveProviderConcurrency, isLocalEndpoint, getEndpointKey } from './limiter.js';
+
+export { effectiveProviderConcurrency, isLocalEndpoint, getEndpointKey };
 
 export const AI_PROVIDERS = ['openai', 'anthropic', 'openai-compatible', 'gemini', 'groq'];
 
@@ -24,6 +27,35 @@ export function effectiveMapCharLimit({ provider, baseUrl } = {}) {
   const url = String(baseUrl ?? '');
   if (/darkbloom/i.test(url)) return DARKBLOOM_MAP_CHAR_LIMIT;
   return DEFAULT_MAP_CHAR_LIMIT;
+}
+
+/**
+ * Direct summary character threshold. Documents up to this size are summarized
+ * in a single, fast, direct streaming call. Documents exceeding this threshold
+ * safely fall back to the multi-pass Map-Reduce pipeline.
+ *
+ * - Gateways with known payload drop issues (Darkbloom) stay strictly at 14,000 chars.
+ * - Local model endpoints with verified large context (32k+) can safely accommodate
+ *   up to 50,000 characters (~12,500 input tokens + prompt + 4k output = ~17k tokens),
+ *   eliminating 7 to 16 chained round-trips.
+ * - Overridable via process.env.AI_DIRECT_CHAR_LIMIT.
+ */
+export const DEFAULT_DIRECT_CHAR_LIMIT = Number(process.env.AI_DIRECT_CHAR_LIMIT) || 14_000;
+export const LOCAL_DIRECT_CHAR_LIMIT = Number(process.env.AI_LOCAL_DIRECT_CHAR_LIMIT) || 50_000;
+
+export function effectiveDirectCharLimit({ provider, baseUrl, model, isLocal } = {}) {
+  const url = String(baseUrl ?? '');
+  if (/darkbloom/i.test(url)) return 14_000;
+
+  if (process.env.AI_DIRECT_CHAR_LIMIT) {
+    return Number(process.env.AI_DIRECT_CHAR_LIMIT);
+  }
+
+  if (isLocalEndpoint({ provider, baseUrl, isLocal })) {
+    return LOCAL_DIRECT_CHAR_LIMIT;
+  }
+
+  return DEFAULT_DIRECT_CHAR_LIMIT;
 }
 
 const DEFAULT_COMBINE_CHAR_LIMIT = Number(process.env.AI_COMBINE_CHAR_LIMIT) || 8_000;

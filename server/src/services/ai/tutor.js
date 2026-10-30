@@ -20,7 +20,7 @@ function pageTag(chunk, unit) {
  * retrieved chunks — refs the model invents that don't map to a real chunk are
  * dropped, so a citation never points at a page that wasn't in the context.
  */
-export async function tutorAnswer({ userId, documentId, question, history = [] }) {
+export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, signal }) {
   const { doc } = await loadDocumentSource({ userId, documentId });
 
   const retrieved = await retrieveChunks({ userId, documentId, question });
@@ -78,6 +78,8 @@ export async function tutorAnswer({ userId, documentId, question, history = [] }
     maxTokens: 1024,
     temperature: 0.3,
     reasoningEffort: 'low',
+    signal,
+    onDelta,
   });
 
   assertGrounded(text, 'tutor answer');

@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
-import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget } from './config.js';
+import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget, effectiveProviderConcurrency } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
+import { publishJobEvent } from '../jobStream.js';
 
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
 
@@ -171,24 +172,99 @@ export function buildCardBatches(chunks, maxChars = 12_000, targetCards = 12) {
 }
 
 /**
- * Plans batch tasks so that no individual provider call is asked to produce more
- * cards than can safely fit in one structured JSON response (MAX_CARDS_PER_CALL).
+ * Evenly sample chunks across a sequence to satisfy maxChars budget while
+ * preserving document structure and topic coverage from start to finish.
  */
-export function planCardTasks({ batches, targetCards }) {
-  const totalCalls = Math.max(batches.length, Math.ceil(targetCards / MAX_CARDS_PER_CALL));
+export function sampleContextChunks(chunks, maxChars = 12_000) {
+  if (!Array.isArray(chunks) || chunks.length <= 1) return chunks;
+  const totalChars = chunks.reduce((sum, c) => sum + (c.content?.length ?? 0), 0);
+  if (totalChars <= maxChars) return chunks;
+
+  const targetCount = Math.max(2, Math.floor(chunks.length / (totalChars / maxChars)));
+  const step = (chunks.length - 1) / Math.max(1, targetCount - 1);
+  const picked = [];
+  const pickedIndices = new Set();
+  let currentSize = 0;
+
+  for (let i = 0; i < targetCount; i++) {
+    const idx = Math.min(chunks.length - 1, Math.round(i * step));
+    if (pickedIndices.has(idx)) continue;
+    const chunk = chunks[idx];
+    const len = chunk.content?.length ?? 0;
+    if (currentSize + len <= maxChars || picked.length === 0) {
+      picked.push(chunk);
+      pickedIndices.add(idx);
+      currentSize += len;
+    }
+  }
+  return picked.length > 0 ? picked : [chunks[0]];
+}
+
+/**
+ * Plans card tasks so that:
+ * 1. The number of calls is governed by requested card count and MAX_CARDS_PER_CALL
+ *    (e.g., 12 cards = 2 calls with 6 cards each), rather than multiplying by chunk count.
+ * 2. Document chunks are partitioned across topic windows so calls cover the entire document.
+ * 3. Context per call is sampled to respect character budgets while maintaining topic spread.
+ */
+export function planCardTasks(optionsOrBatches, targetCardsArg, maxCardsPerCallArg, maxCharsArg) {
+  let batches, targetCards, maxCardsPerCall, maxChars;
+  if (Array.isArray(optionsOrBatches)) {
+    batches = optionsOrBatches;
+    targetCards = typeof targetCardsArg === 'number' ? targetCardsArg : 12;
+    maxCardsPerCall = typeof maxCardsPerCallArg === 'number' ? maxCardsPerCallArg : MAX_CARDS_PER_CALL;
+    maxChars = typeof maxCharsArg === 'number' ? maxCharsArg : 12_000;
+  } else {
+    ({ batches, targetCards = 12, maxCardsPerCall = MAX_CARDS_PER_CALL, maxChars = 12_000 } = optionsOrBatches || {});
+    if (typeof maxCardsPerCall !== 'number') maxCardsPerCall = MAX_CARDS_PER_CALL;
+    if (typeof maxChars !== 'number') maxChars = 12_000;
+  }
+
+  // Target 6 cards per call (or 3 for small decks <=6), ensuring each call
+  // produces multiple cards without exceeding maxCardsPerCall or multiplying
+  // by raw chunk count.
+  const targetPerCall = targetCards <= 6 ? 3 : 6;
+  const minCallsForCapacity = Math.max(1, Math.ceil(targetCards / maxCardsPerCall));
+  const maxCallsForTarget = Math.max(1, Math.floor(targetCards / 2));
+  const plannedCalls = Math.min(
+    maxCallsForTarget,
+    Math.max(minCallsForCapacity, Math.min(batches?.length || 1, Math.ceil(targetCards / targetPerCall)))
+  );
+  const totalCalls = Math.max(minCallsForCapacity, plannedCalls);
   const baseCount = Math.floor(targetCards / totalCalls);
   const remainder = targetCards % totalCalls;
 
   const tasks = [];
   for (let i = 0; i < totalCalls; i++) {
     const plannedCount = baseCount + (i < remainder ? 1 : 0);
-    const batchIdx = i % batches.length;
-    const batch = batches[batchIdx];
+
+    let batchChunks = [];
+    let batchIndices = [];
+    if (!batches || batches.length === 0) {
+      batchChunks = [];
+      batchIndices = [];
+    } else if (batches.length <= totalCalls) {
+      const bIdx = i % batches.length;
+      batchChunks = Array.isArray(batches[bIdx]) ? batches[bIdx] : [batches[bIdx]];
+      batchIndices = [bIdx];
+    } else {
+      const startIdx = Math.floor((i * batches.length) / totalCalls);
+      const endIdx = Math.floor(((i + 1) * batches.length) / totalCalls);
+      const actualEnd = Math.max(startIdx + 1, endIdx);
+      const sliced = batches.slice(startIdx, actualEnd);
+      batchChunks = sliced.flat();
+      batchIndices = Array.from({ length: actualEnd - startIdx }, (_, k) => startIdx + k);
+    }
+
+    const sampledBatch = sampleContextChunks(batchChunks, maxChars);
+
     tasks.push({
       taskIdx: i,
-      batchIdx,
-      batch,
+      batchIdx: i % Math.max(1, batches ? batches.length : 1),
+      batch: sampledBatch,
       plannedCount: Math.max(1, plannedCount),
+      cardCount: Math.max(1, plannedCount),
+      batchIndices,
     });
   }
   return tasks;
@@ -232,7 +308,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   // Provider-aware batch size: Darkbloom gets 4,000 characters to prevent request drop
   const mapBatchCharLimit = effectiveMapCharLimit(cfg);
   const contentBatches = buildCardBatches(chunks, mapBatchCharLimit, target);
-  const tasks = planCardTasks({ batches: contentBatches, targetCards: target });
+  const tasks = planCardTasks({ batches: contentBatches, targetCards: target, maxChars: mapBatchCharLimit });
 
   // Check for existing partial checkpoints if jobId is provided (resumption)
   let existingPartials = [];
@@ -249,10 +325,15 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
 
   let completed = 0;
   const activePartials = [...existingPartials];
+  const providerConcurrency = effectiveProviderConcurrency(cfg);
+  const concurrency = Math.min(2, providerConcurrency);
+
+  const executionStart = Date.now();
+  let totalQueueWaitMs = 0;
 
   const taskOutputs = await mapWithConcurrency(
     tasks,
-    2,
+    concurrency,
     async (task, _, workerSignal) => {
       const activeSignal = workerSignal || signal;
       if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
@@ -261,6 +342,14 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
       const cached = activePartials.find((p) => p.taskIdx === task.taskIdx);
       if (cached && Array.isArray(cached.cards) && cached.cards.length > 0) {
         completed += 1;
+        timing.batches.push({
+          taskIdx: task.taskIdx,
+          batchIdx: task.batchIdx,
+          durationMs: 0,
+          chars: 0,
+          count: cached.cards.length,
+          reused: true,
+        });
         onProgress?.({
           stage: `Generating flashcards (${completed} of ${tasks.length} sections — reused checkpoint)`,
           done: completed,
@@ -310,6 +399,10 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
           signal: activeSignal,
         });
 
+        if (completionRes?.queueWaitMs) {
+          totalQueueWaitMs += completionRes.queueWaitMs;
+        }
+
         assertGrounded(completionRes.text, 'flashcard generation');
 
         const validCards = parseOrRecoverCards(
@@ -350,6 +443,12 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
 
         activePartials.push({ taskIdx: task.taskIdx, cards: resultCards });
 
+        if (jobId) {
+          for (const card of resultCards) {
+            publishJobEvent(jobId, 'card_completed', { card, total: target });
+          }
+        }
+
         onProgress?.({
           stage: `Generating flashcards (${completed} of ${tasks.length} sections)`,
           done: completed,
@@ -388,8 +487,12 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
     },
     include: { cards: true },
   });
+  timing.wallClockExecutionMs = Date.now() - executionStart;
+  timing.queueWaitMs = totalQueueWaitMs;
+  timing.providerRequestsCount = tasks.length;
   timing.persistMs = Date.now() - persistStart;
   timing.totalDurationMs = Date.now() - jobStart;
+  timing.totalJobDurationMs = timing.totalDurationMs;
 
   return { ...deck, timing };
 }

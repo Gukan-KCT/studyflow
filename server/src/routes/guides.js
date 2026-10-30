@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
+import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound } from '../errors.js';
 import { enqueueJob, cancelJob } from '../services/jobQueue.js';
 import { PROMPT_VERSION } from '../services/studyGuide.js';
@@ -35,7 +36,7 @@ async function guidePayload(guideId, userId) {
  *  - a COMPLETED guide is returned as-is;
  *  - a FAILED/STALE guide resumes, reusing completed sections.
  */
-guidesRouter.post('/documents/:id/study-guide', async (req, res, next) => {
+guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next) => {
   try {
     const doc = await findOwnedDocument(req);
     if (doc.status === 'NEEDS_OCR') {

@@ -1,11 +1,18 @@
 import { prisma } from '../../lib/prisma.js';
 import { logger } from '../../logger.js';
-import { resolveAiConfig, effectiveMapCharLimit, effectiveCombineCharLimit } from './config.js';
+import {
+  resolveAiConfig,
+  effectiveMapCharLimit,
+  effectiveCombineCharLimit,
+  effectiveDirectCharLimit,
+  effectiveProviderConcurrency,
+} from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing, mapWithConcurrency } from './mapreduce.js';
 export { batchSignature, persistPartials, PROMPTS, COMBINE_CHAR_LIMIT };
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded, assertGroundedVocabulary } from '../documentSource.js';
+import { publishJobEvent, hydrateSummaryBatches } from '../jobStream.js';
 
 /**
  * AI study tasks. Long documents are never sent in one blind request: text is
@@ -55,7 +62,7 @@ function formatChunkForPrompt(chunk, unit) {
   return `${label}${chunk.content}`;
 }
 
-export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta, reasoningEffort, signal }) {
+export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage, meta, reasoningEffort, signal, jobId, onDelta, streamDraft = true }) {
   const joined = texts.join('\n\n---\n\n');
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
@@ -74,6 +81,9 @@ export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage
 
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw new Error('Generation cancelled by user');
+    if (attempt > 0 && jobId && streamDraft) {
+      publishJobEvent(jobId, 'clear_draft', { stage });
+    }
     let text;
     try {
       ({ text } = await callWithPacing(
@@ -90,6 +100,12 @@ export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage
             reasoningEffort,
             timeoutMs: 180_000, // slow gateways: typical 45-65s, observed outliers past 120s
             signal,
+            onDelta: (delta) => {
+              onDelta?.(delta);
+              if (jobId && streamDraft) {
+                publishJobEvent(jobId, 'text_delta', { text: delta, stage });
+              }
+            },
           }),
         stage
       ));
@@ -139,7 +155,7 @@ export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage
  */
 export async function reducePartials(
   partials,
-  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState, depth = 0, signal, timingCollector }
+  { instruction, cfg, maxTokens, stage, meta, batchCharLimit = COMBINE_CHAR_LIMIT, reasoningEffort, combineState, depth = 0, signal, timingCollector, jobId }
 ) {
   if (partials.length === 1) return partials[0];
 
@@ -184,10 +200,12 @@ export async function reducePartials(
     const batchEntries = batches.map((batchTexts, i) => ({ batchTexts, i }));
 
     // Independent combine groups at the same reduction level execute with bounded
-    // concurrency (2) to minimize wall time on slow providers while respecting rate limits.
+    // concurrency (1 for local models, 2 for cloud providers) to balance throughput and rate limits.
+    const providerConcurrency = typeof effectiveProviderConcurrency === 'function' ? effectiveProviderConcurrency(cfg) : 2;
+    const concurrency = Math.min(2, providerConcurrency);
     const combined = await mapWithConcurrency(
       batchEntries,
-      Math.min(2, batches.length),
+      Math.min(concurrency, batches.length),
       async ({ batchTexts, i }, _, workerSignal) => {
         const activeSignal = workerSignal || signal;
         if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
@@ -203,6 +221,16 @@ export async function reducePartials(
             reused: true,
             chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
           });
+          if (jobId) {
+            publishJobEvent(jobId, 'combine_completed', {
+              level,
+              groupIndex: i,
+              totalGroups: batches.length,
+              isFinalPass: batches.length === 1,
+              text,
+              reused: true,
+            });
+          }
           return text;
         }
 
@@ -216,19 +244,69 @@ export async function reducePartials(
             singleton: true,
             chars: text.length,
           });
+          if (jobId) {
+            publishJobEvent(jobId, 'combine_completed', {
+              level,
+              groupIndex: i,
+              totalGroups: batches.length,
+              isFinalPass: false,
+              text,
+              singleton: true,
+            });
+          }
           return text;
         }
 
         try {
+          const isFinalPass = depth === 0 && batches.length === 1;
+          if (jobId) {
+            publishJobEvent(jobId, 'combine_started', {
+              level,
+              groupIndex: i,
+              totalGroups: batches.length,
+              isFinalPass,
+            });
+            if (isFinalPass) {
+              publishJobEvent(jobId, 'clear_draft', { stage: 'final combine' });
+              publishJobEvent(jobId, 'job_progress', { stage: 'Writing your summary...', percent: 85 });
+            } else {
+              publishJobEvent(jobId, 'job_progress', {
+                stage: 'Organizing information and preparing final summary...',
+                percent: Math.min(84, 75 + level * 3),
+              });
+            }
+          }
           text = await summarizeTexts(batchTexts.map((t) => `Partial summary:\n${t}`), {
             instruction: reduceInstruction,
             cfg,
             maxTokens,
-            stage: `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
+            stage: isFinalPass ? 'Writing your summary...' : `${stage} (combine pass ${level + 1}, group ${i + 1} of ${batches.length})`,
             meta,
             reasoningEffort,
             signal: activeSignal,
+            jobId,
+            streamDraft: isFinalPass,
+            onDelta: (delta) => {
+              if (jobId && isFinalPass) {
+                publishJobEvent(jobId, 'combine_delta', {
+                  level,
+                  groupIndex: i,
+                  totalGroups: batches.length,
+                  isFinalPass: true,
+                  text: delta,
+                });
+              }
+            },
           });
+          if (jobId) {
+            publishJobEvent(jobId, 'combine_completed', {
+              level,
+              groupIndex: i,
+              totalGroups: batches.length,
+              isFinalPass,
+              text,
+            });
+          }
           levelTiming.groups.push({
             groupIndex: i,
             durationMs: Date.now() - groupStart,
@@ -428,7 +506,7 @@ async function persistPartials(documentId, userId, state, kind) {
   });
 }
 
-export async function generateSummary({ userId, documentId, kind, onProgress, signal, jobId }) {
+export async function generateSummary({ userId, documentId, kind, onProgress, signal, jobId, cfg: explicitCfg }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
   const jobStart = Date.now();
@@ -450,7 +528,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   const { doc, chunks } = await loadDocumentSource({ userId, documentId });
   onProgress?.({ stage: 'Analyzing document structure', percent: 5 });
 
-  const cfg = await resolveAiConfig(userId);
+  const cfg = explicitCfg || (await resolveAiConfig(userId));
   timing.prepMs = Date.now() - prepStart;
 
   const { instruction, maxTokens } = PROMPTS[kind];
@@ -471,18 +549,26 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
 
   let content;
   const totalChars = chunks.reduce((n, c) => n + c.content.length, 0);
-  if (totalChars <= DIRECT_CHAR_LIMIT) {
+  const directLimit = typeof effectiveDirectCharLimit === 'function' ? effectiveDirectCharLimit(cfg) : DIRECT_CHAR_LIMIT;
+  if (totalChars <= directLimit) {
     if (signal?.aborted) throw new Error('Generation cancelled by user');
-    onProgress?.({ stage: 'Summarizing document', percent: 30 });
+    onProgress?.({ stage: 'Writing your summary...', percent: 30 });
     const directStart = Date.now();
+    timing.providerRequestsCount = 1;
+    if (jobId) {
+      publishJobEvent(jobId, 'clear_draft', { stage: 'direct summary' });
+      publishJobEvent(jobId, 'job_progress', { stage: 'Writing your summary...', percent: 30 });
+    }
     content = await summarizeTexts(chunks.map((c) => formatChunkForPrompt(c, unit)), {
       instruction,
       cfg,
       maxTokens,
-      stage: 'summarizing the document',
+      stage: 'Writing your summary...',
       meta,
       reasoningEffort: 'low',
       signal,
+      jobId,
+      streamDraft: true,
     });
     timing.mapMs = Date.now() - directStart;
   } else {
@@ -533,18 +619,41 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
     const reused = batches.filter((_, i) => state.batches[i]?.text).length;
     if (reused > 0) {
       logger.info('map batches reused from checkpoints', { documentId, kind, reused, total: batches.length });
+      if (jobId) {
+        hydrateSummaryBatches(jobId, state.batches, batches.length);
+        batches.forEach((_, i) => {
+          if (state.batches[i]?.text) {
+            publishJobEvent(jobId, 'batch_completed', {
+              batchIndex: i,
+              total: batches.length,
+              text: state.batches[i].text,
+              reused: true,
+            });
+          }
+        });
+      }
     }
     onProgress?.({
-      stage: reused > 0 ? `Reusing ${reused} saved batches` : 'Starting batch summaries',
+      stage: 'Analyzing document and preparing final summary...',
       done: reused,
       total: batches.length,
       percent: Math.round((reused / batches.length) * 40) + 10,
     });
+    if (jobId) {
+      publishJobEvent(jobId, 'job_progress', {
+        stage: 'Analyzing document and preparing final summary...',
+        done: reused,
+        total: batches.length,
+        percent: Math.round((reused / batches.length) * 40) + 10,
+      });
+    }
 
     const mapStart = Date.now();
+    const providerConcurrency = typeof effectiveProviderConcurrency === 'function' ? effectiveProviderConcurrency(cfg) : 2;
+    const mapConcurrency = Math.min(2, providerConcurrency);
     await mapWithConcurrency(
       batches.map((batch, i) => ({ batch, i })),
-      2,
+      mapConcurrency,
       async ({ batch, i }, _, workerSignal) => {
         const activeSignal = workerSignal || signal;
         if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
@@ -552,17 +661,50 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
         const batchStart = Date.now();
         if (state.batches[i]?.text) {
           timing.mapBatches.push({ batchIndex: i, durationMs: 0, reused: true });
+          if (jobId) {
+            publishJobEvent(jobId, 'batch_completed', {
+              batchIndex: i,
+              total: batches.length,
+              text: state.batches[i].text,
+              reused: true,
+            });
+          }
           return; // reused from checkpoint
         }
         const batchTexts = batch.indices.map((idx) => texts[idx]);
+        const isThinkingModel =
+          cfg.model?.includes('ternary') ||
+          cfg.model?.includes('bonsai') ||
+          cfg.model?.includes('thinking');
+        const mapBatchMaxTokens = isThinkingModel ? 8192 : 4096;
+
+        if (jobId) {
+          publishJobEvent(jobId, 'batch_started', {
+            batchIndex: i,
+            total: batches.length,
+            chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
+          });
+        }
+
         const text = await summarizeTexts(batchTexts, {
           instruction: mapInstruction,
           cfg,
-          maxTokens: 4096,
+          maxTokens: mapBatchMaxTokens,
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
           meta,
           reasoningEffort: 'low',
           signal: activeSignal,
+          jobId,
+          streamDraft: false,
+          onDelta: (delta) => {
+            if (jobId) {
+              publishJobEvent(jobId, 'batch_delta', {
+                batchIndex: i,
+                total: batches.length,
+                text: delta,
+              });
+            }
+          },
         });
         state.batches[i] = {
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
@@ -575,13 +717,25 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           chars: batchTexts.reduce((acc, t) => acc + t.length, 0),
         });
         await queuedPersist(state);
+        if (jobId) {
+          publishJobEvent(jobId, 'batch_completed', { batchIndex: i, total: batches.length, text });
+        }
         const doneBatches = Object.keys(state.batches).length;
+        const percent = Math.min(75, 10 + Math.round((doneBatches / batches.length) * 65));
         onProgress?.({
-          stage: `Summarizing batch ${i + 1} of ${batches.length}`,
+          stage: 'Analyzing document and preparing final summary...',
           done: doneBatches,
           total: batches.length,
-          percent: Math.min(80, 10 + Math.round((doneBatches / batches.length) * 70)),
+          percent,
         });
+        if (jobId) {
+          publishJobEvent(jobId, 'job_progress', {
+            stage: 'Analyzing document and preparing final summary...',
+            done: doneBatches,
+            total: batches.length,
+            percent,
+          });
+        }
       },
       { signal }
     );
@@ -590,11 +744,19 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
 
     if (signal?.aborted) throw new Error('Generation cancelled by user');
     onProgress?.({
-      stage: 'Combining batch summaries',
+      stage: 'Organizing information and preparing final summary...',
       done: batches.length,
       total: batches.length,
-      percent: 85,
+      percent: 80,
     });
+    if (jobId) {
+      publishJobEvent(jobId, 'job_progress', {
+        stage: 'Organizing information and preparing final summary...',
+        done: batches.length,
+        total: batches.length,
+        percent: 80,
+      });
+    }
 
     // Combine passes checkpoint through the same partials row: each completed
     // group persists immediately, so stalled runs resume at the exact group.
@@ -636,6 +798,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       combineState,
       signal,
       timingCollector: timing,
+      jobId,
     });
     timing.combineMs = Date.now() - combineStart;
   }
@@ -658,6 +821,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   });
   timing.persistMs = Date.now() - persistStart;
   timing.totalDurationMs = Date.now() - jobStart;
+  timing.totalJobDurationMs = timing.totalDurationMs;
 
   return { ...summary, timing };
 }

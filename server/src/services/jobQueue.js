@@ -6,6 +6,7 @@ import { generateQuiz } from './ai/quiz.js';
 import { runStudyGuideGeneration } from './studyGuide.js';
 import { prepareDocumentMarkdown } from './markdownPrep.js';
 import { notFound, forbidden } from '../errors.js';
+import { publishJobEvent } from './jobStream.js';
 
 const MAX_CONCURRENT_JOBS = 2;
 let activeWorkers = 0;
@@ -23,6 +24,8 @@ const lastProgressStage = new Map();
  * If stage changes, write immediately so transitions are never dropped.
  */
 async function updateJobProgress(jobId, progress, force = false) {
+  publishJobEvent(jobId, 'job_progress', progress);
+
   const now = Date.now();
   const last = lastProgressUpdate.get(jobId) || 0;
   const lastStage = lastProgressStage.get(jobId);
@@ -121,8 +124,13 @@ async function executeJob(job, signal) {
       // Credentials resolve server-side from the owner's saved settings
       const { resolveAiConfig } = await import('./ai/config.js');
       const resolved = await resolveAiConfig(userId);
-      await runStudyGuideGeneration({ guide, cfg: resolved, onProgress, signal });
+      const guideResult = await runStudyGuideGeneration({ guide, cfg: resolved, onProgress, signal, jobId });
       result = { guideId: guide.id };
+      timing = {
+        ...guideResult?.timing,
+        queueWaitMs,
+        totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
+      };
     } else {
       throw new Error(`Unsupported job type: ${type}`);
     }
@@ -146,6 +154,7 @@ async function executeJob(job, signal) {
 
     if (completeClaim.count > 0) {
       logger.info('Background generation job completed successfully', { jobId, type });
+      publishJobEvent(jobId, 'job_completed', { result, timing });
     } else {
       logger.warn('Job was no longer in RUNNING state upon completion; stale worker fenced', { jobId, type });
     }
@@ -160,6 +169,8 @@ async function executeJob(job, signal) {
       status: finalStatus,
       error: cleanError,
     });
+
+    publishJobEvent(jobId, isCancelled ? 'job_cancelled' : 'job_failed', { error: cleanError });
 
     // Fenced terminal update: only update if still RUNNING.
     // If user cancelled, or job was restarted, don't overwrite with a stale failure.
@@ -360,6 +371,8 @@ export async function cancelJob(jobId, userId) {
       document: { select: { id: true, title: true } },
     },
   });
+
+  publishJobEvent(jobId, 'job_cancelled', { error: 'Cancelled by user' });
 
   return updated;
 }

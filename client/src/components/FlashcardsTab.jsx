@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
+import { useJobStream } from '../lib/useJobStream.js';
 import { Button, Card, Select, Textarea, Badge, Modal, ProgressBar, ErrorState, EmptyState, Spinner } from './ui.jsx';
 import clsx from 'clsx';
 
@@ -547,6 +548,66 @@ export function DeckPanel({ deck, defaultOpen = false }) {
   );
 }
 
+function ActiveFlashcardJobCard({ job, onCancel, cancelling, onComplete }) {
+  const stream = useJobStream(job.id, { onComplete });
+  const percent = stream.progress?.percent || job.progress?.percent || (job.status === 'QUEUED' ? 5 : 30);
+  const stage = stream.progress?.stage || job.progress?.stage || (job.status === 'QUEUED' ? 'Queued for processing…' : 'Generating cards…');
+
+  return (
+    <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
+            <Loader2 aria-hidden className="size-5 animate-spin" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">Generating flashcards with AI</h3>
+              <Badge tone="indigo">{job.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
+            </div>
+            <p className="text-xs text-slate-500">{stage}</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-rose-600 hover:bg-rose-50"
+            onClick={onCancel}
+            disabled={cancelling}
+          >
+            Cancel
+          </Button>
+        </div>
+      </div>
+      <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
+
+      {stream.items.length > 0 && (
+        <div className="mt-4 w-full rounded-xl border border-indigo-100 bg-white p-4 shadow-xs">
+          <div className="mb-2.5 flex items-center justify-between text-xs font-medium text-indigo-700 border-b border-indigo-50 pb-2">
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block size-2 rounded-full bg-emerald-500 animate-pulse" />
+              {stream.items.length} card{stream.items.length === 1 ? '' : 's'} generated & validated
+            </span>
+            <span className="text-[11px] text-slate-400">Saving into deck on completion</span>
+          </div>
+          <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+            {stream.items.map((card, idx) => (
+              <div key={idx} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
+                <div className="font-semibold text-slate-800">Q: {card.front}</div>
+                <div className="mt-1 text-slate-600">A: {card.back}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
+    </Card>
+  );
+}
+
 export default function FlashcardsTab({ document }) {
   const queryClient = useQueryClient();
   const [count, setCount] = useState('12');
@@ -602,36 +663,15 @@ export default function FlashcardsTab({ document }) {
       )}
 
       {activeJob ? (
-        <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
-                <Loader2 aria-hidden className="size-5 animate-spin" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900">Generating flashcards with AI</h3>
-                  <Badge tone="indigo">{activeJob.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
-                </div>
-                <p className="text-xs text-slate-500">{stage}</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-rose-600 hover:bg-rose-50"
-                onClick={() => cancelJob(activeJob.id)}
-                disabled={isCancelling}
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-          <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
-          <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
-        </Card>
+        <ActiveFlashcardJobCard
+          job={activeJob}
+          onCancel={() => cancelJob(activeJob.id)}
+          cancelling={isCancelling}
+          onComplete={() => {
+            queryClient.invalidateQueries({ queryKey: ['document-decks', document.id] });
+            queryClient.invalidateQueries({ queryKey: ['due-count'] });
+          }}
+        />
       ) : (
         <Card className="p-5">
           <div className="flex flex-wrap items-center gap-3">

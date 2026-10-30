@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
+import { useJobStream } from '../lib/useJobStream.js';
 import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, EmptyState, Spinner, Input } from './ui.jsx';
 import clsx from 'clsx';
 
@@ -377,10 +378,18 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
               </div>
             )}
 
-            {/* Localhost notice */}
-            <div className="rounded-lg bg-amber-50/70 p-3 text-xs text-amber-800 border border-amber-200/60 leading-relaxed">
-              <strong>Local testing notice:</strong> This link points to localhost. It works on this machine. To share with classmates on other devices, configure an externally accessible URL (such as an ngrok tunnel or your deployed domain via <code>APP_URL</code>).
-            </div>
+            {/* Reachability notice: reflects where the link actually points */}
+            {shareUrl && shareUrl.includes('localhost') ? (
+              <div className="rounded-lg bg-amber-50/70 p-3 text-xs text-amber-800 border border-amber-200/60 leading-relaxed">
+                <strong>Local testing notice:</strong> This link points to localhost — it only works on this machine.
+                To share with people on other devices, set <code>APP_URL</code> in your <code>.env</code> to an externally
+                reachable URL (deployed domain or an HTTPS tunnel) and restart the server, then regenerate the link.
+              </div>
+            ) : (
+              <div className="rounded-lg bg-emerald-50/70 p-3 text-xs text-emerald-800 border border-emerald-200/60 leading-relaxed">
+                This link points to a publicly reachable address — people on other devices can open it without an account.
+              </div>
+            )}
 
             {/* Actions */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
@@ -558,6 +567,77 @@ function QuizAttemptsModal({ quiz, open, onClose }) {
 
 /* ── Tab ─────────────────────────────────────────────────────────────────── */
 
+function ActiveQuizJobCard({ job, onCancel, cancelling, onComplete }) {
+  const stream = useJobStream(job.id, { onComplete });
+  const percent = stream.progress?.percent || job.progress?.percent || (job.status === 'QUEUED' ? 5 : 30);
+  const stage = stream.progress?.stage || job.progress?.stage || (job.status === 'QUEUED' ? 'Queued for processing…' : 'Generating quiz questions…');
+
+  return (
+    <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
+            <Loader2 aria-hidden className="size-5 animate-spin" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-900">Generating quiz with AI</h3>
+              <Badge tone="indigo">{job.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
+            </div>
+            <p className="text-xs text-slate-500">{stage}</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-rose-600 hover:bg-rose-50"
+            onClick={onCancel}
+            disabled={cancelling}
+          >
+            Cancel
+          </Button>
+        </div>
+      </div>
+      <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
+
+      {stream.items.length > 0 && (
+        <div className="mt-4 w-full rounded-xl border border-indigo-100 bg-white p-4 shadow-xs">
+          <div className="mb-2.5 flex items-center justify-between text-xs font-medium text-indigo-700 border-b border-indigo-50 pb-2">
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block size-2 rounded-full bg-emerald-500 animate-pulse" />
+              {stream.items.length} question{stream.items.length === 1 ? '' : 's'} generated & validated
+            </span>
+            <span className="text-[11px] text-slate-400">Saving quiz on completion</span>
+          </div>
+          <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+            {stream.items.map((q, idx) => (
+              <div key={idx} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
+                <div className="font-semibold text-slate-800">
+                  {idx + 1}. {q.prompt}
+                </div>
+                {q.type === 'MCQ' && q.options && (
+                  <div className="mt-1 text-slate-500 pl-3 space-y-0.5">
+                    {q.options.map((opt, i) => (
+                      <div key={i}>• {opt}</div>
+                    ))}
+                  </div>
+                )}
+                {q.type === 'SHORT_ANSWER' && (
+                  <div className="mt-1 text-slate-400 italic">Short answer question</div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
+    </Card>
+  );
+}
+
 export default function QuizzesTab({ document }) {
   const queryClient = useQueryClient();
   const [count, setCount] = useState('8');
@@ -637,36 +717,14 @@ export default function QuizzesTab({ document }) {
       )}
 
       {!runningQuiz && activeJob && (
-        <Card className="border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="grid size-10 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
-                <Loader2 aria-hidden className="size-5 animate-spin" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900">Generating quiz with AI</h3>
-                  <Badge tone="indigo">{activeJob.status === 'QUEUED' ? 'Queued' : 'Running'}</Badge>
-                </div>
-                <p className="text-xs text-slate-500">{stage}</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-indigo-700">{percent}%</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-rose-600 hover:bg-rose-50"
-                onClick={() => cancelJob(activeJob.id)}
-                disabled={isCancelling}
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-          <ProgressBar value={percent} max={100} className="mt-3.5" tone="indigo" />
-          <p className="mt-2 text-xs text-slate-400">Continues in the background if you switch tabs or leave.</p>
-        </Card>
+        <ActiveQuizJobCard
+          job={activeJob}
+          onCancel={() => cancelJob(activeJob.id)}
+          cancelling={isCancelling}
+          onComplete={() => {
+            queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
+          }}
+        />
       )}
 
       {!runningQuiz && !activeJob && (

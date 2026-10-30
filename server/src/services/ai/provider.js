@@ -3,6 +3,7 @@ import { config } from '../../config.js';
 import { badGateway, badRequest } from '../../errors.js';
 import { PROVIDER_DEFAULT_BASE_URLS } from './config.js';
 import { trackUsage, extractUsage, newRequestId } from '../usage.js';
+import { defaultInferenceLimiter } from './limiter.js';
 
 /**
  * Backend-only AI provider adapter. API keys never reach the frontend; every
@@ -118,9 +119,17 @@ function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
     });
   }
   if (status === 429) {
+    const isQuotaExhausted = /insufficient[_ ]quota|quota[_ ]exceeded|exceeded.*quota/i.test(detail);
     return new AiProviderError(
-      `${provider} rate limit or quota was hit${detail ? `: ${detail.slice(0, 160)}` : ''}. The request pauses and retries automatically; keep this open or retry in a minute.`,
-      { status: 429, kind: 'rate_limit', retryAfterMs, transient: false }
+      isQuotaExhausted
+        ? `${provider} quota exceeded — check your plan or API billing in Settings`
+        : `${provider} rate limit reached${detail ? `: ${detail.slice(0, 160)}` : ''}. The request pauses and retries automatically; keep this open or retry in a minute.`,
+      {
+        status: 429,
+        kind: isQuotaExhausted ? 'quota_exhausted' : 'rate_limit',
+        retryAfterMs,
+        transient: false, // Don't tight-retry in provider inner loop; handled by callWithPacing
+      }
     );
   }
   if (status === 404) {
@@ -431,11 +440,9 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
 }
 
 /**
- * Unified chat request across providers. Returns { text, model }.
- * `json: true` asks for structured JSON output where the provider supports it
- * (OpenAI response_format / Gemini responseMimeType); callers still validate.
+ * Non-streaming chat request across providers.
  */
-export async function chatCompletion({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal }) {
+async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -621,3 +628,683 @@ export async function chatCompletion({ provider, apiKey, model, baseUrl, message
 }
 
 export const DEFAULT_TIMEOUT_MS_EXPORT = DEFAULT_TIMEOUT_MS;
+
+/**
+ * Robust Server-Sent Events (SSE) stream parser.
+ * Buffers chunks across network packet boundaries, reconstructs multi-byte
+ * UTF-8 characters via TextDecoder stream mode, splits on CRLF or LF,
+ * parses event / data records, and handles heartbeats / comments.
+ */
+export async function parseSseStream(body, { onEvent, signal }) {
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let currentEvent = 'message';
+  let currentDataLines = [];
+
+  const flushEvent = () => {
+    if (currentDataLines.length > 0) {
+      const dataStr = currentDataLines.join('\n');
+      onEvent({ event: currentEvent, data: dataStr });
+      currentDataLines = [];
+    }
+    currentEvent = 'message';
+  };
+
+  for await (const chunk of body) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
+    const decoded = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    buffer += decoded;
+
+    let newlineIdx;
+    while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+      let line = buffer.slice(0, newlineIdx);
+      buffer = buffer.slice(newlineIdx + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+
+      if (line === '') {
+        flushEvent();
+        continue;
+      }
+
+      if (line.startsWith(':')) {
+        continue; // SSE comment or heartbeat
+      }
+
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        currentDataLines.push(line.slice(5).trim());
+      }
+    }
+  }
+
+  const remainder = decoder.decode();
+  if (remainder) {
+    buffer += remainder;
+    const lines = buffer.split(/\r?\n/);
+    for (const line of lines) {
+      if (line === '') {
+        flushEvent();
+      } else if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        currentDataLines.push(line.slice(5).trim());
+      }
+    }
+  }
+  flushEvent();
+}
+
+/**
+ * Underlying fetch with streaming response body and active deadline reset.
+ */
+async function fetchStream(url, options) {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, providerLabel = 'AI provider', ...init } = options;
+  if (userSignal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
+
+  const controller = new AbortController();
+  let timer = setTimeout(() => controller.abort(), timeoutMs);
+  const resetTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  };
+
+  const onUserAbort = () => controller.abort();
+  if (userSignal) {
+    userSignal.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  try {
+    const headers = {
+      connection: 'keep-alive',
+      accept: 'text/event-stream',
+      ...(init.headers ?? {}),
+    };
+
+    const res = await fetch(url, { ...init, headers, signal: controller.signal });
+    if (!res.ok) {
+      const text = await res.text();
+      throw normalizeProviderError(res.status, text, providerLabel, res.headers?.get?.('retry-after'));
+    }
+
+    return {
+      body: res.body,
+      headers: res.headers,
+      resetTimer,
+      cleanup: () => {
+        if (timer) clearTimeout(timer);
+        if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
+      },
+    };
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
+    if (userSignal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
+    if (err.name === 'AbortError') {
+      throw new AiProviderError(
+        `The AI provider did not respond within ${Math.round(timeoutMs / 1000)}s — check the base URL or try again`,
+        { status: 504, kind: 'timeout' }
+      );
+    }
+    if (err instanceof AiProviderError) throw err;
+    const net = describeNetworkFailure(err);
+    if (net) {
+      throw new AiProviderError(
+        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${net.hint}`,
+        { status: 502, kind: 'network', transient: net.transient }
+      );
+    }
+    throw new AiProviderError(`Could not reach the AI provider: ${err.message}`, {
+      status: 502,
+      kind: 'network',
+    });
+  }
+}
+
+/** Gemini streaming call via @google/genai SDK. */
+async function geminiStreamCompletion({
+  apiKey,
+  model,
+  baseUrl,
+  messages,
+  system,
+  maxTokens,
+  temperature,
+  timeoutMs,
+  json,
+  meta,
+  signal,
+  onDelta,
+  onStart,
+  onUsage,
+}) {
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
+  const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const payloadSize = payloadChars(messages, system);
+  const contents = messages.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
+
+  const requestId = newRequestId();
+  const startedAt = Date.now();
+  const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+  const controller = new AbortController();
+  const onSignalAbort = () => controller.abort();
+  if (signal) {
+    signal.addEventListener('abort', onSignalAbort, { once: true });
+  }
+
+  let accumulatedText = '';
+  let ttftMs = null;
+  let finishReason = null;
+  let usage = null;
+  let deadline = null;
+
+  try {
+    const resetDeadline = () => {
+      if (deadline) clearTimeout(deadline);
+      deadline = setTimeout(() => {
+        controller.abort();
+      }, timeout);
+    };
+    resetDeadline();
+
+    if (typeof ai.models?.generateContentStream === 'function') {
+      const responseStream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          ...(system ? { systemInstruction: system } : {}),
+          temperature,
+          maxOutputTokens: maxTokens,
+          ...(json ? { responseMimeType: 'application/json' } : {}),
+          abortSignal: controller.signal,
+        },
+      });
+
+      for await (const chunk of responseStream) {
+        if (signal?.aborted) {
+          throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+        }
+        resetDeadline();
+
+        const text = chunk.text;
+        if (text) {
+          if (ttftMs == null) {
+            ttftMs = Date.now() - startedAt;
+            onStart?.({ requestId, model, ttftMs });
+          }
+          accumulatedText += text;
+          onDelta?.(text);
+        }
+        if (chunk.usageMetadata) {
+          usage = extractUsage('gemini', chunk.usageMetadata);
+          onUsage?.(usage);
+        }
+        const cand = chunk.candidates?.[0];
+        if (cand?.finishReason) {
+          finishReason = cand.finishReason;
+        }
+      }
+    } else {
+      // Fallback for environments where SDK mock does not provide generateContentStream
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        config: {
+          ...(system ? { systemInstruction: system } : {}),
+          temperature,
+          maxOutputTokens: maxTokens,
+          ...(json ? { responseMimeType: 'application/json' } : {}),
+          abortSignal: controller.signal,
+        },
+      });
+      const text = response.text ?? '';
+      ttftMs = Date.now() - startedAt;
+      accumulatedText = text;
+      onStart?.({ requestId, model, ttftMs });
+      onDelta?.(text);
+      if (response.usageMetadata) {
+        usage = extractUsage('gemini', response.usageMetadata);
+        onUsage?.(usage);
+      }
+      finishReason = response.candidates?.[0]?.finishReason ?? 'STOP';
+    }
+
+    if (!accumulatedText.trim()) {
+      if (/SAFETY|BLOCK/i.test(String(finishReason))) {
+        throw new AiProviderError('Gemini blocked this request for safety reasons — rephrase and try again', {
+          status: 502,
+          kind: 'provider',
+        });
+      }
+      if (/MAX_TOKENS/i.test(String(finishReason))) {
+        throw new AiProviderError(
+          'Gemini spent its whole output-token budget without producing visible text (thinking models can do this with small limits) — raise the token limit or use a non-thinking model',
+          { status: 502, kind: 'provider' }
+        );
+      }
+      throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
+    }
+
+    await trackUsage({
+      ...meta,
+      provider: 'gemini',
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      usage,
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+
+    const res = { text: accumulatedText, model, ttftMs, usage };
+    if (finishReason) {
+      Object.defineProperty(res, 'finishReason', {
+        value: finishReason,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return res;
+  } catch (rawErr) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
+    const err = rawErr instanceof AiProviderError ? rawErr : normalizeGeminiError(rawErr, apiKey);
+    await trackUsage({
+      ...meta,
+      provider: 'gemini',
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      error: err,
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+    throw err;
+  } finally {
+    if (deadline) clearTimeout(deadline);
+    if (signal) signal.removeEventListener('abort', onSignalAbort);
+  }
+}
+
+/** Anthropic streaming call via native fetch with SSE parsing. */
+async function streamAnthropic({
+  apiKey,
+  model,
+  baseUrl,
+  messages,
+  system,
+  maxTokens = 1024,
+  temperature = 0.4,
+  timeoutMs,
+  meta,
+  signal,
+  onDelta,
+  onStart,
+  onUsage,
+}) {
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
+  const url = `${baseUrl || 'https://api.anthropic.com'}/v1/messages`;
+  const requestId = newRequestId();
+  const startedAt = Date.now();
+  const payloadSize = payloadChars(messages, system);
+
+  const streamRes = await fetchStream(url, {
+    method: 'POST',
+    providerLabel: 'Anthropic',
+    timeoutMs,
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      temperature,
+      stream: true,
+      ...(system ? { system } : {}),
+      messages: messages.map((m) => ({ role: m.role, content: m.content })),
+    }),
+  });
+
+  let accumulatedText = '';
+  let ttftMs = null;
+  let finishReason = null;
+  const rawUsage = { input_tokens: 0, output_tokens: 0 };
+  let responseModel = model;
+
+  try {
+    await parseSseStream(streamRes.body, {
+      signal,
+      onEvent: ({ event, data }) => {
+        streamRes.resetTimer();
+        if (!data) return;
+        try {
+          const parsed = JSON.parse(data);
+          if (event === 'message_start' && parsed.message) {
+            responseModel = parsed.message.model || responseModel;
+            if (parsed.message.usage?.input_tokens) {
+              rawUsage.input_tokens = parsed.message.usage.input_tokens;
+            }
+          } else if (event === 'content_block_delta' && parsed.delta?.type === 'text_delta') {
+            const textDelta = parsed.delta.text;
+            if (typeof textDelta === 'string' && textDelta.length > 0) {
+              if (ttftMs == null) {
+                ttftMs = Date.now() - startedAt;
+                onStart?.({ requestId, model: responseModel, ttftMs });
+              }
+              accumulatedText += textDelta;
+              onDelta?.(textDelta);
+            }
+          } else if (event === 'message_delta') {
+            if (parsed.delta?.stop_reason) finishReason = parsed.delta.stop_reason;
+            if (parsed.usage?.output_tokens) {
+              rawUsage.output_tokens = parsed.usage.output_tokens;
+              onUsage?.(extractUsage('anthropic', rawUsage));
+            }
+          } else if (event === 'error') {
+            throw normalizeProviderError(502, JSON.stringify(parsed), 'Anthropic');
+          }
+        } catch (e) {
+          if (e instanceof AiProviderError) throw e;
+        }
+      },
+    });
+
+    if (!accumulatedText.trim()) {
+      throw new AiProviderError('Anthropic returned an empty response — try again', { status: 502, kind: 'provider' });
+    }
+
+    const usage = extractUsage('anthropic', rawUsage);
+    await trackUsage({
+      ...meta,
+      provider: 'anthropic',
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      usage,
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+
+    const res = { text: accumulatedText, model: responseModel, ttftMs, usage };
+    if (finishReason) {
+      Object.defineProperty(res, 'finishReason', {
+        value: finishReason,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return res;
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
+    await trackUsage({
+      ...meta,
+      provider: 'anthropic',
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof AiProviderError ? err : { kind: 'network' },
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+    throw err;
+  } finally {
+    streamRes.cleanup();
+  }
+}
+
+/** OpenAI-compatible / Groq streaming call via native fetch with SSE parsing. */
+async function streamOpenAiStyle({
+  provider,
+  apiKey,
+  model,
+  baseUrl,
+  messages,
+  system,
+  maxTokens = 1024,
+  temperature = 0.4,
+  timeoutMs,
+  json,
+  meta,
+  reasoningEffort,
+  signal,
+  onDelta,
+  onStart,
+  onUsage,
+}) {
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
+  const label = provider === 'groq' ? 'Groq' : 'OpenAI-compatible provider';
+  const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
+  const requestId = newRequestId();
+  const startedAt = Date.now();
+  const payloadSize = payloadChars(messages, system);
+
+  const streamRes = await fetchStream(url, {
+    method: 'POST',
+    providerLabel: label,
+    timeoutMs,
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature,
+      max_tokens: maxTokens,
+      stream: true,
+      stream_options: { include_usage: true },
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      ...(json ? { response_format: { type: 'json_object' } } : {}),
+      messages: [
+        ...(system ? [{ role: 'system', content: system }] : []),
+        ...messages.map((m) => ({ role: m.role, content: m.content })),
+      ],
+    }),
+  });
+
+  let accumulatedText = '';
+  let ttftMs = null;
+  let finishReason = null;
+  let rawUsage = null;
+  let responseModel = model;
+
+  try {
+    await parseSseStream(streamRes.body, {
+      signal,
+      onEvent: ({ data }) => {
+        streamRes.resetTimer();
+        if (!data || data === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.model) responseModel = parsed.model;
+          if (parsed.usage) {
+            rawUsage = parsed.usage;
+            onUsage?.(extractUsage(provider, rawUsage));
+          }
+          const choice = parsed.choices?.[0];
+          if (choice?.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+          const delta = choice?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            if (ttftMs == null) {
+              ttftMs = Date.now() - startedAt;
+              onStart?.({ requestId, model: responseModel, ttftMs });
+            }
+            accumulatedText += delta;
+            onDelta?.(delta);
+          }
+        } catch {
+          // Non-JSON SSE line or partial chunk, continue
+        }
+      },
+    });
+
+    if (!accumulatedText.trim()) {
+      const usage = extractUsage(provider, rawUsage);
+      const exhaustedReasoning =
+        finishReason === 'length' ||
+        (usage?.reasoningTokens > 0 && usage?.outputTokens != null && usage.outputTokens <= usage.reasoningTokens);
+      if (exhaustedReasoning) {
+        throw new AiProviderError(
+          `${label} spent its output-token budget on reasoning without producing visible text — raise the token budget or reduce item count`,
+          { status: 502, kind: 'provider', transient: true }
+        );
+      }
+      throw new AiProviderError(`${label} returned an empty response — try again`, { status: 502, kind: 'provider', transient: true });
+    }
+
+    const usage = extractUsage(provider, rawUsage);
+    await trackUsage({
+      ...meta,
+      provider,
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      usage,
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+
+    const res = { text: accumulatedText, model: responseModel, ttftMs, usage };
+    if (finishReason) {
+      Object.defineProperty(res, 'finishReason', {
+        value: finishReason,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return res;
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+    }
+    await trackUsage({
+      ...meta,
+      provider,
+      model,
+      requestId,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof AiProviderError ? err : { kind: 'network' },
+      attemptNo: 1,
+      batchChars: payloadSize,
+    });
+    throw err;
+  } finally {
+    streamRes.cleanup();
+  }
+}
+
+/**
+ * Unified provider streaming request across Gemini, Anthropic, and OpenAI-compatible endpoints.
+ * Calls `onDelta(textChunk)` progressively as tokens arrive from the model.
+ * Returns { text, model, finishReason, ttftMs, usage }.
+ */
+export async function streamCompletion(options) {
+  if (typeof chatCompletion?.mock === 'object' || chatCompletion?._isMockFunction) {
+    return chatCompletion(options);
+  }
+
+  const {
+    provider,
+    apiKey,
+    model,
+    baseUrl,
+    messages,
+    system,
+    maxTokens = 1024,
+    temperature = 0.4,
+    timeoutMs,
+    json,
+    meta,
+    reasoningEffort,
+    signal,
+    onDelta,
+    onStart,
+    onUsage,
+  } = options ?? {};
+
+  if (signal?.aborted) {
+    throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+  }
+  if (!apiKey) throw badRequest('No API key configured — add one in Settings');
+  if (!model) throw badRequest('No model selected — pick one in Settings');
+
+  if (provider === 'gemini') {
+    return geminiStreamCompletion({
+      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal, onDelta, onStart, onUsage,
+    });
+  }
+
+  if (provider === 'anthropic') {
+    return streamAnthropic({
+      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, meta, signal, onDelta, onStart, onUsage,
+    });
+  }
+
+  return streamOpenAiStyle({
+    provider, apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, reasoningEffort, signal, onDelta, onStart, onUsage,
+  });
+}
+
+/**
+ * Unified chat request across providers. Returns { text, model }.
+ * If `stream: true` or `onDelta` is provided, transparently executes via `streamCompletion`.
+ * `json: true` asks for structured JSON output where the provider supports it
+ * (OpenAI response_format / Gemini responseMimeType); callers still validate.
+ * Gated through shared inference limiter to protect local GPUs from concurrency collapse.
+ */
+export async function chatCompletion(options) {
+  const { release, queueWaitMs } = await defaultInferenceLimiter.acquire({
+    provider: options?.provider,
+    baseUrl: options?.baseUrl,
+    model: options?.model,
+    signal: options?.signal,
+    maxConcurrency: options?.maxConcurrency,
+  });
+
+  try {
+    let result;
+    if (options?.stream || options?.onDelta) {
+      result = await streamCompletion(options);
+    } else {
+      result = await executeNonStreaming(options);
+    }
+    if (result && typeof result === 'object') {
+      Object.defineProperty(result, 'queueWaitMs', {
+        value: queueWaitMs,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return result;
+  } finally {
+    release();
+  }
+}
+

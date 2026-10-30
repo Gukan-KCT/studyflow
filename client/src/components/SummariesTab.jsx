@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { AlignLeft, FileStack, RefreshCw, Loader2, Sparkles } from 'lucide-react';
+import { AlignLeft, FileStack, RefreshCw, Loader2, Sparkles, ChevronDown } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
+import { useJobStream } from '../lib/useJobStream.js';
 import { Button, Card, ErrorState, Badge, ProgressBar } from './ui.jsx';
 import MarkdownLite from './MarkdownLite.jsx';
 
@@ -43,42 +44,143 @@ function SummaryCard({ summary, onRegenerate, regenerating }) {
   );
 }
 
-function ActiveJobCard({ meta, job, onCancel, cancelling }) {
-  const progress = job.progress ?? {};
-  const percent = progress.percent ?? (job.status === 'QUEUED' ? 5 : 40);
-  const stage = progress.stage || (job.status === 'QUEUED' ? 'Queued for processing…' : 'Generating summary…');
+function ActiveSummaryStreamingCard({ meta, job, onCancel, cancelling, onComplete }) {
+  const stream = useJobStream(job.id, { onComplete });
+  const containerRef = useRef(null);
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  const percent = stream.progress?.percent || job.progress?.percent || (job.status === 'QUEUED' ? 5 : 20);
+
+  const stage = (stream.progress?.stage || job.progress?.stage || '').trim();
+  const text = (stream.streamedText || stream.continuousText || '').trim();
+  const isWritingFinal = Boolean(text || stage.toLowerCase().includes('writing'));
+
+  let statusMessage = 'Analyzing document and preparing final summary…';
+  let badgeTone = 'indigo';
+  let badgeText = 'Analyzing';
+
+  if (job.status === 'QUEUED') {
+    statusMessage = 'Queued for processing…';
+    badgeTone = 'slate';
+    badgeText = 'Queued';
+  } else if (isWritingFinal) {
+    statusMessage = 'Writing your summary…';
+    badgeTone = 'indigo';
+    badgeText = 'Writing';
+  } else if (stage.toLowerCase().includes('organizing') || stage.toLowerCase().includes('combin')) {
+    statusMessage = 'Organizing information and preparing final summary…';
+    badgeTone = 'purple';
+    badgeText = 'Organizing';
+  } else {
+    statusMessage = stage || 'Analyzing document and preparing final summary…';
+    badgeTone = 'amber';
+    badgeText = 'Analyzing';
+  }
+
+  // ChatGPT-like auto-scroll tracking
+  const handleScroll = useCallback(() => {
+    if (!containerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
+    const nearBottom = scrollHeight - scrollTop - clientHeight < 64;
+    setIsNearBottom(nearBottom);
+    setShowJumpToBottom(!nearBottom && text.length > 200);
+  }, [text.length]);
+
+  useEffect(() => {
+    if (isNearBottom && containerRef.current) {
+      containerRef.current.scrollTop = containerRef.current.scrollHeight;
+    }
+  }, [text, isNearBottom]);
+
+  const scrollToBottom = () => {
+    if (containerRef.current) {
+      containerRef.current.scrollTo({
+        top: containerRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+      setIsNearBottom(true);
+      setShowJumpToBottom(false);
+    }
+  };
 
   return (
-    <Card className="flex flex-col items-start border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
-      <div className="mb-3 flex w-full items-center justify-between">
+    <Card className="flex flex-col p-5 shadow-xs border-indigo-200/80 bg-white">
+      {/* Header */}
+      <div className="mb-2 flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <div className="grid size-9 place-items-center rounded-lg bg-indigo-100 text-indigo-600">
-            <Loader2 aria-hidden className="size-4.5 animate-spin" />
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">{meta.title}</h3>
-            <span className="text-xs font-medium text-indigo-600">
-              {job.status === 'QUEUED' ? 'Queued' : 'Generating in background'}
-            </span>
-          </div>
+          {meta && <meta.icon aria-hidden className="size-4.5 text-indigo-500" />}
+          <h3 className="text-sm font-semibold text-slate-900">{meta.title}</h3>
+          <Badge tone={badgeTone}>
+            <span className="mr-1.5 inline-block size-1.5 rounded-full bg-current animate-pulse" />
+            {badgeText}
+          </Badge>
         </div>
-        <Badge tone="indigo">{percent}%</Badge>
-      </div>
-
-      <p className="text-sm text-slate-600">{stage}</p>
-      <ProgressBar value={percent} max={100} className="mt-3" tone="indigo" />
-
-      <div className="mt-4 flex w-full items-center justify-between gap-2">
-        <span className="text-xs text-slate-400">Continues even if you switch tabs or leave</span>
         <Button
-          size="sm"
           variant="ghost"
-          className="text-rose-600 hover:bg-rose-50"
+          size="xs"
           onClick={onCancel}
           disabled={cancelling}
+          className="text-xs text-slate-400 hover:bg-rose-50 hover:text-rose-600"
         >
-          Cancel
+          {cancelling ? 'Cancelling…' : 'Cancel'}
         </Button>
+      </div>
+
+      {/* Subtle Progress Bar & Status Line */}
+      <div className="mb-3">
+        <div className="mb-1 flex items-center justify-between text-xs text-slate-500">
+          <span>{statusMessage}</span>
+          <span className="text-[11px] font-medium text-slate-400">{percent}%</span>
+        </div>
+        <div className="h-1 w-full overflow-hidden rounded-full bg-slate-100">
+          <div
+            className="h-full bg-indigo-500 transition-all duration-300"
+            style={{ width: `${percent}%` }}
+          />
+        </div>
+      </div>
+
+      {/* Single Continuous Reading Area */}
+      <div className="relative">
+        <div
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="min-h-[220px] max-h-[500px] overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50/40 p-4 font-sans text-sm leading-relaxed text-slate-800"
+        >
+          {text ? (
+            <div className="prose prose-sm max-w-none text-slate-800">
+              <MarkdownLite content={text} />
+              {/* Subtle blinking cursor at the end of generated text */}
+              <span
+                aria-hidden
+                className="inline-block size-2 ml-1 rounded-full bg-indigo-500 animate-pulse align-middle"
+              />
+            </div>
+          ) : (
+            <div className="flex h-40 flex-col items-center justify-center gap-2 text-slate-400">
+              <Loader2 aria-hidden className="size-5 animate-spin text-indigo-400" />
+              <p className="text-xs text-slate-500">Analyzing document and generating summary…</p>
+            </div>
+          )}
+        </div>
+
+        {/* Floating "Jump to latest" control when user scrolled up */}
+        {showJumpToBottom && (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="absolute bottom-3 right-3 flex items-center gap-1.5 rounded-full bg-slate-900/85 px-3 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-xs transition-transform hover:scale-105 hover:bg-slate-900 cursor-pointer"
+          >
+            <span>Jump to latest</span>
+            <ChevronDown aria-hidden className="size-3.5" />
+          </button>
+        )}
+      </div>
+
+      <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400">
+        <span>Continues in background even if you leave this tab</span>
+        <span>Saved automatically on completion</span>
       </div>
     </Card>
   );
@@ -187,12 +289,13 @@ export default function SummariesTab({ document }) {
           const activeJob = meta.kind === 'COMPACT' ? activeCompact : activeDetailed;
           if (activeJob) {
             return (
-              <ActiveJobCard
+              <ActiveSummaryStreamingCard
                 key={meta.kind}
                 meta={meta}
                 job={activeJob}
                 onCancel={() => cancelJob(activeJob.id)}
                 cancelling={isCancelling}
+                onComplete={() => queryClient.invalidateQueries({ queryKey: ['summaries', document.id] })}
               />
             );
           }

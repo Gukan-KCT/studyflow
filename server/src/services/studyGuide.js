@@ -1,9 +1,11 @@
 import { prisma } from '../lib/prisma.js';
 import { logger } from '../logger.js';
 import { chatCompletion } from './ai/provider.js';
+import { callWithPacing } from './ai/mapreduce.js';
 import { assertGrounded, assertGroundedVocabulary } from './documentSource.js';
 import { newOperationId } from './usage.js';
 import { effectiveSectionMaxTokens } from './ai/config.js';
+import { publishJobEvent } from './jobStream.js';
 
 /**
  * Progressive study-guide generation. The outline is derived deterministically
@@ -27,23 +29,26 @@ const REQUIRED_SECTIONS = [
   { key: 'traps', title: 'Traps', optional: true },
 ];
 
-const SECTION_PROMPTS = {
+export const SECTION_PROMPTS = {
   'big-idea':
     'Write "The Big Idea" section: a concise overview of the central topic of the document ' +
-    'and why it matters. 2-4 short readable paragraphs. Use **bold** for the key term(s). ' +
-    'Only use the provided document content.',
+    'and why it matters. Write 2-3 focused readable paragraphs (approx 200-350 words total). ' +
+    'Use **bold** for key terms. Only use the provided document content.',
   'must-remember':
-    'Write a "Must Remember" section: the 8-10 highest-value definitions, facts, principles, ' +
+    'Write a "Must Remember" section: the 6-8 highest-value definitions, facts, principles, ' +
     'formulas and relationships from the document. Use a numbered list where sequence matters. ' +
-    '**Bold** important terms. Keep each item to 1-2 sentences — concise over exhaustive.',
+    '**Bold** important terms. Keep each item to 1-2 concise sentences (approx 250-400 words total). ' +
+    'Focus on core essentials over exhaustive detail.',
   compare:
     'Write a "Compare & Contrast" section: meaningful comparisons between concepts that the document ' +
-    'actually supports. Use a Markdown table when genuine comparable concepts exist (| column | column | rows), ' +
-    'otherwise use short paragraphs. Do NOT invent comparisons that are not in the content. ' +
+    'actually supports. If genuine comparable concepts exist, prefer a concise Markdown table (4-6 rows: ' +
+    '| Concept A | Concept B | Key Difference |). Otherwise, write 1-2 focused paragraphs (approx 150-300 words). ' +
+    'Do NOT invent comparisons that are not in the content. ' +
     'If the content supports no useful comparison, reply with exactly: NOT_APPLICABLE',
   traps:
-    'Write a "Traps" section: common misconceptions, easily confused concepts, exceptions and typical mistakes ' +
-    'supported by the document content. For each trap, clearly distinguish a source-supported fact from a study tip. ' +
+    'Write a "Traps" section: 3-5 common misconceptions, easily confused concepts, exceptions and typical mistakes ' +
+    'supported by the document content. Keep each item to 1-2 sentences (approx 150-250 words total). ' +
+    'Clearly distinguish a source-supported fact from a study tip. ' +
     'If the content supports no traps, reply with exactly: NOT_APPLICABLE',
 };
 
@@ -71,8 +76,85 @@ function deriveOutline(chunks) {
   }));
 }
 
+function selectBoundedChunks(preferred, allChunks, maxChars = 10_000) {
+  const chosen = [];
+  let currentSize = 0;
+  for (const c of preferred) {
+    const len = c.charCount || c.content?.length || 0;
+    if (currentSize + len <= maxChars || chosen.length === 0) {
+      chosen.push(c);
+      currentSize += len;
+    }
+  }
+  return chosen.length > 0 ? chosen : [allChunks[0]];
+}
+
+function selectMustRememberChunks(chunks) {
+  const scored = chunks.map((c) => {
+    let score = 0;
+    const txt = c.content.toLowerCase();
+    if (txt.includes('definition') || txt.includes('formula') || txt.includes('theorem')) score += 3;
+    if (txt.includes('**')) score += 2; // bold terms
+    if (/^\s*[-*]\s+/m.test(c.content)) score += 2; // bullet points
+    if (/^\s*\d+\.\s+/m.test(c.content)) score += 2; // numbered list
+    return { c, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  const picked = scored.slice(0, Math.min(8, chunks.length)).map((x) => x.c).sort((a, b) => (a.idx ?? 0) - (b.idx ?? 0));
+  return picked.length > 0 ? picked : chunks.slice(0, 6);
+}
+
+/**
+ * Builds a source-grounded topic/section content map.
+ * Analyzes document structure once, mapping relevant source passages to each section
+ * and providing a concise orientation outline so no section re-evaluates the whole document.
+ */
+export function buildDocumentContentMap(chunks, outline = []) {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    return { headingsSummary: '', sectionChunks: {} };
+  }
+
+  // 1. Compact headings summary (~200-400 chars) for high-level orientation
+  const headings = chunks
+    .map((c) => {
+      const p = c.pageStart != null ? `p.${c.pageStart}` : '';
+      const h = c.heading?.trim() || '';
+      return h ? `${p ? `[${p}] ` : ''}${h}` : null;
+    })
+    .filter(Boolean);
+  const headingsSummary = headings.slice(0, 15).join('; ') || '(continuous study document)';
+
+  // 2. Section chunks
+  const sectionChunks = {};
+
+  // 'big-idea': Opening overview chunks, closing summary chunks, and introductory headings
+  const introChunks = chunks.slice(0, Math.max(2, Math.ceil(chunks.length * 0.15)));
+  const outroChunks = chunks.slice(Math.max(0, chunks.length - Math.max(1, Math.ceil(chunks.length * 0.1))));
+  const bigIdeaCandidates = [...introChunks, ...outroChunks];
+  const uniqueBigIdea = Array.from(new Set(bigIdeaCandidates)).sort((a, b) => (a.idx ?? 0) - (b.idx ?? 0));
+  sectionChunks['big-idea'] = selectBoundedChunks(uniqueBigIdea, chunks, 10_000);
+
+  // 'must-remember': Densely informative chunks with terms, definitions, formulas, principles
+  const mustRememberCandidates = selectMustRememberChunks(chunks);
+  sectionChunks['must-remember'] = selectBoundedChunks(mustRememberCandidates, chunks, 12_000);
+
+  // 'compare': Chunks containing comparison indicators, differences, contrasts
+  const compareCandidates = selectContextChunks(chunks, 'compare', Math.min(6, chunks.length));
+  sectionChunks['compare'] = selectBoundedChunks(compareCandidates, chunks, 10_000);
+
+  // 'traps': Chunks containing errors, pitfalls, misconceptions, limitations, warnings
+  const trapsCandidates = selectContextChunks(chunks, 'traps', Math.min(6, chunks.length));
+  sectionChunks['traps'] = selectBoundedChunks(trapsCandidates, chunks, 10_000);
+
+  // 'test-yourself': Broadly distributed chunks across all document sections
+  const questionsCandidates = selectContextChunks(chunks, 'questions', Math.min(6, chunks.length));
+  sectionChunks['test-yourself'] = selectBoundedChunks(questionsCandidates, chunks, 10_000);
+
+  return { headingsSummary, sectionChunks };
+}
+
 /** Pick the chunks most relevant for a section: spread coverage across the document. */
-function selectContextChunks(chunks, sectionKey, maxChunks = 4) {
+export function selectContextChunks(chunks, sectionKey, maxChunks = 4) {
   if (chunks.length <= maxChunks) return chunks;
   const keywordMap = {
     compare: ['compare', 'contrast', 'versus', 'difference', 'differ', 'whereas', 'unlike', 'instead'],
@@ -91,30 +173,25 @@ function selectContextChunks(chunks, sectionKey, maxChunks = 4) {
   return Array.from({ length: maxChunks }, (_, i) => chunks[Math.floor(i * step)]);
 }
 
-async function generateSectionContent({ cfg, sectionKey, sectionTitle, chunks, unit, signal }) {
-  // Recovery ladder for reasoning-token exhaustion (verified on Darkbloom: the
-  // model can burn the entire max_tokens allowance on reasoning, returning
-  // empty text with finish_reason 'length'):
-  //   attempt 1 — provider-aware base budget
-  //   attempt 2 — doubled budget + explicit item cap in the prompt
-  //   attempt 3 — half the context scope (smaller input, tighter focus)
-  // Each attempt is a DIFFERENT request; the identical oversized request is
-  // never retried. Bounded at 3 attempts, then the section fails with a
-  // sanitized message while previously completed sections remain intact.
+async function generateSectionContent({ cfg, sectionKey, sectionTitle, chunks, sectionChunks, headingsSummary, unit, signal, jobId }) {
+  const targetChunks = sectionChunks || chunks;
   const baseBudget = effectiveSectionMaxTokens(cfg);
   const attempts = [
-    { maxTokens: baseBudget, contextChunks: chunks, itemCap: null },
-    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: chunks, itemCap: 6 },
-    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: halveChunks(chunks), itemCap: 4 },
+    { maxTokens: baseBudget, contextChunks: targetChunks, itemCap: null },
+    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: targetChunks, itemCap: 6 },
+    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: halveChunks(targetChunks), itemCap: 4 },
   ];
 
   let lastErr = null;
   for (let attempt = 0; attempt < attempts.length; attempt++) {
     const { maxTokens, contextChunks, itemCap } = attempts[attempt];
     if (signal?.aborted) throw new Error('Generation cancelled by user');
+    if (attempt > 0 && jobId) {
+      publishJobEvent(jobId, 'clear_draft', { key: sectionKey });
+    }
     try {
       const result = await generateSectionAttempt({
-        cfg, sectionKey, sectionTitle, contextChunks, unit, maxTokens, itemCap, signal,
+        cfg, sectionKey, sectionTitle, contextChunks, headingsSummary, unit, maxTokens, itemCap, signal, jobId,
       });
       return result;
     } catch (err) {
@@ -138,7 +215,7 @@ function halveChunks(chunks) {
   return [chunks.slice(0, mid), chunks.slice(mid)].sort((a, b) => b.length - a.length)[0];
 }
 
-async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextChunks, unit, maxTokens, itemCap, signal }) {
+async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextChunks, headingsSummary, unit, maxTokens, itemCap, signal, jobId }) {
   const labeled = contextChunks
     .map((c) =>
       c.pageStart != null
@@ -152,30 +229,52 @@ async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextCh
     prompt += ` Include at most ${itemCap} items — choose the highest-value ones.`;
   }
 
-  const { text } = await chatCompletion({
-    ...cfg,
-    system:
-      'You are an expert study-guide author. Use ONLY the provided document content — ' +
-      'never invent facts, definitions or citations. Write clean Markdown.',
-    messages: [
-      {
-        role: 'user',
-        content: `${prompt}\n\nDocument section headings (for orientation): ${
-          contextChunks.map((c) => c.heading).filter(Boolean).join('; ') || '(none — continuous document)'
-        }\n\n<document>\n${labeled}\n</document>`,
-      },
-    ],
-    maxTokens,
-    temperature: 0.3,
-    meta: { userId: cfg.userId, feature: 'study-guide', operationId: newOperationId() },
-    reasoningEffort: 'low',
-    signal,
-    timeoutMs: 180_000,
-  });
+  const orientation =
+    headingsSummary ||
+    contextChunks.map((c) => c.heading).filter(Boolean).join('; ') ||
+    '(continuous study document)';
 
+  const res = await callWithPacing(
+    () =>
+      chatCompletion({
+        ...cfg,
+        system:
+          'You are an expert study-guide author. Use ONLY the provided document content — ' +
+          'never invent facts, definitions or citations. Write clean Markdown.',
+        messages: [
+          {
+            role: 'user',
+            content: `${prompt}\n\nDocument section headings (for orientation): ${orientation}\n\n<document>\n${labeled}\n</document>`,
+          },
+        ],
+        maxTokens,
+        temperature: 0.3,
+        meta: { userId: cfg.userId, feature: 'study-guide', operationId: newOperationId() },
+        reasoningEffort: 'low',
+        signal,
+        timeoutMs: 180_000,
+        onDelta: (delta) => {
+          if (jobId) {
+            publishJobEvent(jobId, 'text_delta', { text: delta, key: sectionKey, stage: 'section' });
+          }
+        },
+      }),
+    `Writing section: ${sectionTitle}`,
+    {
+      onWait: ({ waitMs, waits, maxWaits }) => {
+        if (jobId) {
+          publishJobEvent(jobId, 'job_progress', {
+            stage: `Rate limited by AI provider — waiting ${Math.round(waitMs / 1000)}s before retry ${waits}/${maxWaits}...`,
+          });
+        }
+      },
+    }
+  );
+
+  const text = res?.text ?? '';
   const trimmed = text.trim();
   if (trimmed.toUpperCase() === 'NOT_APPLICABLE' && (sectionKey === 'compare' || sectionKey === 'traps')) {
-    return { content: null, notApplicable: true };
+    return { content: null, notApplicable: true, queueWaitMs: res?.queueWaitMs || 0 };
   }
   assertGrounded(trimmed, `study-guide section "${sectionTitle}"`);
   assertGroundedVocabulary(trimmed, contextChunks.map((c) => c.content), {
@@ -189,7 +288,7 @@ async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextCh
   }
   // A generated section must not duplicate its own container heading
   const stripped = stripDuplicateHeading(trimmed, sectionTitle);
-  return { content: stripped, notApplicable: false };
+  return { content: stripped, notApplicable: false, queueWaitMs: res?.queueWaitMs || 0 };
 }
 
 /** Remove a leading H1/H2 that merely repeats the section's container title. */
@@ -206,27 +305,39 @@ export function stripDuplicateHeading(markdown, sectionTitle) {
   return String(markdown ?? '').trim();
 }
 
-async function generateQuestions({ cfg, chunks, signal, count = 5 }) {
-  const spread = selectContextChunks(chunks, 'questions', Math.min(5, chunks.length));
+async function generateQuestions({ cfg, chunks, headingsSummary, signal, count = 5 }) {
+  const spread = selectContextChunks(chunks, 'questions', Math.min(6, chunks.length));
   const labeled = spread.map((c) => c.content).join('\n\n---\n\n');
-  const { text } = await chatCompletion({
-    ...cfg,
-    system:
-      'You are an expert study-guide author. Use ONLY the provided document content — never invent facts. ' +
-      'Always reply with a single valid JSON object.',
-    messages: [
-      { role: 'user', content: `${QUESTIONS_INSTRUCTION}\nCreate exactly ${count} questions.\n\n<document>\n${labeled}\n</document>` },
-    ],
-    maxTokens: 3000,
-    temperature: 0.4,
-    json: true,
-    meta: { userId: cfg.userId, feature: 'study-guide', operationId: newOperationId() },
-    reasoningEffort: 'low',
-    signal,
-    timeoutMs: 180_000,
-  });
+  const orientation =
+    headingsSummary ||
+    spread.map((c) => c.heading).filter(Boolean).join('; ') ||
+    '(continuous study document)';
 
-  const parsed = parseModelJson(text);
+  const res = await callWithPacing(
+    () =>
+      chatCompletion({
+        ...cfg,
+        system:
+          'You are an expert study-guide author. Use ONLY the provided document content — never invent facts. ' +
+          'Always reply with a single valid JSON object.',
+        messages: [
+          {
+            role: 'user',
+            content: `${QUESTIONS_INSTRUCTION}\nDocument outline (for orientation): ${orientation}\nCreate exactly ${count} questions.\n\n<document>\n${labeled}\n</document>`,
+          },
+        ],
+        maxTokens: 2500,
+        temperature: 0.4,
+        json: true,
+        meta: { userId: cfg.userId, feature: 'study-guide', operationId: newOperationId() },
+        reasoningEffort: 'low',
+        signal,
+        timeoutMs: 180_000,
+      }),
+    'Creating practice questions'
+  );
+
+  const parsed = parseModelJson(res?.text ?? '');
   const questions = (parsed.questions ?? [])
     .filter((q) => q && typeof q.question === 'string' && typeof q.answer === 'string')
     .map((q) => ({ question: String(q.question).trim().slice(0, 1000), answer: String(q.answer).trim().slice(0, 2000) }))
@@ -243,7 +354,7 @@ async function generateQuestions({ cfg, chunks, signal, count = 5 }) {
     spread.map((c) => c.content),
     { minHits: 2, context: 'study-guide questions' }
   );
-  return questions;
+  return { questions, queueWaitMs: res?.queueWaitMs || 0 };
 }
 
 function sectionPlan(chunks) {
@@ -254,7 +365,9 @@ function sectionPlan(chunks) {
  * Run the full (or resumed) guide generation for an existing guide row.
  * Throws sanitized errors; persists each validated section immediately.
  */
-export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }) {
+export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal, jobId }) {
+  const guideStart = Date.now();
+  const prepStart = Date.now();
   const documentId = guide.documentId;
   const userId = guide.userId;
 
@@ -288,6 +401,17 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
     data: { status: 'GENERATING', outline, errorMessage: null },
   });
 
+  const contentMap = buildDocumentContentMap(chunks, outline);
+  const timing = {
+    jobId: jobId ?? null,
+    prepMs: Date.now() - prepStart,
+    sections: [],
+    queueWaitMs: 0,
+    providerRequestsCount: 0,
+    totalDurationMs: 0,
+    totalJobDurationMs: 0,
+  };
+
   const plan = sectionPlan(chunks);
   const totalSteps = plan.length;
   let doneSteps = 0;
@@ -308,6 +432,7 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
     });
     if (existing?.status === 'COMPLETED') {
       doneSteps += 1;
+      timing.sections.push({ key: section.key, title: section.title, durationMs: 0, reused: true });
       onProgress?.({
         stage: `Section complete: ${section.title}`,
         completedSections: doneSteps,
@@ -318,6 +443,9 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
       continue;
     }
 
+    const sectionStart = Date.now();
+    const sectionChunks = contentMap.sectionChunks[section.key] || selectContextChunks(chunks, section.key, 4);
+
     onProgress?.({
       stage: `Writing section: ${section.title}`,
       completedSections: doneSteps,
@@ -325,6 +453,9 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
       currentSection: section.title,
       percent: Math.round((doneSteps / totalSteps) * 100),
     });
+    if (jobId) {
+      publishJobEvent(jobId, 'section_started', { key: section.key, title: section.title, idx: doneSteps });
+    }
     await prisma.studyGuideSection.upsert({
       where: { guideId_key: { guideId: guide.id, key: section.key } },
       create: { guideId: guide.id, key: section.key, title: section.title, idx: doneSteps, required: section.required, status: 'GENERATING' },
@@ -333,7 +464,23 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
 
     try {
       if (section.key === 'test-yourself') {
-        const questions = await generateQuestions({ cfg: cfgWithUser, chunks, signal, count: 5 });
+        const questionsRes = await generateQuestions({
+          cfg: cfgWithUser,
+          chunks: sectionChunks,
+          headingsSummary: contentMap.headingsSummary,
+          signal,
+          count: 5,
+        });
+        const questions = Array.isArray(questionsRes) ? questionsRes : questionsRes.questions;
+        timing.queueWaitMs += (questionsRes?.queueWaitMs || 0);
+        timing.providerRequestsCount += 1;
+        timing.sections.push({
+          key: section.key,
+          title: section.title,
+          durationMs: Date.now() - sectionStart,
+          reused: false,
+        });
+
         await prisma.$transaction([
           prisma.studyGuideQuestion.deleteMany({ where: { guideId: guide.id } }),
           prisma.studyGuideQuestion.createMany({
@@ -344,16 +491,45 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
           where: { guideId_key: { guideId: guide.id, key: section.key } },
           data: { status: 'COMPLETED', errorMessage: null },
         });
+        if (jobId) {
+          publishJobEvent(jobId, 'section_completed', { key: section.key, title: section.title, content: null, idx: doneSteps });
+        }
       } else {
-        const { content, notApplicable } = await generateSectionContent({
-          cfg: cfgWithUser, sectionKey: section.key, sectionTitle: section.title, chunks, unit, signal,
+        const res = await generateSectionContent({
+          cfg: cfgWithUser,
+          sectionKey: section.key,
+          sectionTitle: section.title,
+          chunks: sectionChunks,
+          sectionChunks,
+          headingsSummary: contentMap.headingsSummary,
+          unit,
+          signal,
+          jobId,
         });
+        const { content, notApplicable } = res;
+        timing.queueWaitMs += (res?.queueWaitMs || 0);
+        timing.providerRequestsCount += 1;
+        timing.sections.push({
+          key: section.key,
+          title: section.title,
+          durationMs: Date.now() - sectionStart,
+          reused: false,
+        });
+
         await prisma.studyGuideSection.update({
           where: { guideId_key: { guideId: guide.id, key: section.key } },
           data: notApplicable
             ? { status: 'COMPLETED', content: null, errorMessage: null }
             : { status: 'COMPLETED', content, errorMessage: null },
         });
+        if (jobId) {
+          publishJobEvent(jobId, 'section_completed', {
+            key: section.key,
+            title: section.title,
+            content: notApplicable ? null : content,
+            idx: doneSteps,
+          });
+        }
       }
       doneSteps += 1;
       onProgress?.({
@@ -400,10 +576,13 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal }
       .catch(() => {});
     throw err;
   }
+  timing.totalDurationMs = Date.now() - guideStart;
+  timing.totalJobDurationMs = timing.totalDurationMs;
   await prisma.studyGuide.update({ where: { id: guide.id }, data: { status: 'COMPLETED', errorMessage: null } });
   onProgress?.({ stage: 'Complete', percent: 100, completedSections: totalSteps, totalSections: totalSteps });
-  return prisma.studyGuide.findUnique({
+  const completedGuide = await prisma.studyGuide.findUnique({
     where: { id: guide.id },
     include: { sections: { orderBy: { idx: 'asc' } }, questions: { orderBy: { idx: 'asc' } } },
   });
+  return { ...completedGuide, timing };
 }

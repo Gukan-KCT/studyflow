@@ -67,12 +67,17 @@ chatRouter.delete('/chat/sessions/:id', async (req, res, next) => {
  * messages. Response: { session, userMessage, assistantMessage }.
  */
 chatRouter.post('/chat/messages', aiLimiter, async (req, res, next) => {
+  const wantsStream = req.body?.stream === true || req.headers.accept === 'text/event-stream';
+  let userMessage = null;
+  let headersSent = false;
+
   try {
     const data = z
       .object({
         documentId: z.string().uuid(),
         sessionId: z.string().uuid().optional(),
         question: z.string().trim().min(2, 'Ask a question first').max(2000),
+        stream: z.boolean().optional(),
       })
       .parse(req.body);
 
@@ -103,9 +108,21 @@ chatRouter.post('/chat/messages', aiLimiter, async (req, res, next) => {
       take: 8,
     });
 
-    const userMessage = await prisma.chatMessage.create({
+    userMessage = await prisma.chatMessage.create({
       data: { sessionId: session.id, userId: req.user.id, role: 'USER', content: data.question },
     });
+
+    if (wantsStream) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      headersSent = true;
+      res.write(`event: session_info\ndata: ${JSON.stringify({ sessionId: session.id, userMessage })}\n\n`);
+    }
 
     let result;
     try {
@@ -114,10 +131,19 @@ chatRouter.post('/chat/messages', aiLimiter, async (req, res, next) => {
         documentId: data.documentId,
         question: data.question,
         history: priorMessages,
+        onDelta: wantsStream
+          ? (delta) => {
+              try {
+                res.write(`event: text_delta\ndata: ${JSON.stringify({ delta })}\n\n`);
+              } catch {}
+            }
+          : undefined,
       });
     } catch (err) {
       // Roll the user message back out rather than leaving a dangling question
-      await prisma.chatMessage.delete({ where: { id: userMessage.id } }).catch(() => {});
+      if (userMessage) {
+        await prisma.chatMessage.delete({ where: { id: userMessage.id } }).catch(() => {});
+      }
       if (err instanceof Error) {
         if (err.message.startsWith('This document')) throw unprocessable(err.message);
         if (err.message.includes('not configured yet')) throw unprocessable(err.message);
@@ -137,8 +163,20 @@ chatRouter.post('/chat/messages', aiLimiter, async (req, res, next) => {
 
     await prisma.chatSession.update({ where: { id: session.id }, data: { updatedAt: new Date() } });
 
-    res.json({ sessionId: session.id, userMessage, assistantMessage });
+    if (wantsStream) {
+      res.write(
+        `event: message_completed\ndata: ${JSON.stringify({ sessionId: session.id, userMessage, assistantMessage })}\n\n`
+      );
+      res.end();
+    } else {
+      res.json({ sessionId: session.id, userMessage, assistantMessage });
+    }
   } catch (err) {
-    next(err);
+    if (headersSent) {
+      res.write(`event: error\ndata: ${JSON.stringify({ message: err.message || 'The tutor could not answer' })}\n\n`);
+      res.end();
+    } else {
+      next(err);
+    }
   }
 });

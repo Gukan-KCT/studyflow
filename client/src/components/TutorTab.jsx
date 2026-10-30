@@ -54,7 +54,18 @@ export default function TutorTab({ document, onJumpToPage }) {
   const [input, setInput] = useState('');
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [streamingState, setStreamingState] = useState(null);
   const scrollRef = useRef(null);
+  const streamAbortRef = useRef(null);
+  const streamingTextRef = useRef('');
+  const rafRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
 
   const sessionQuery = useQuery({
     queryKey: ['chat-session', sessionId],
@@ -67,18 +78,6 @@ export default function TutorTab({ document, onJumpToPage }) {
     queryFn: () => api.get(`/chat/sessions?documentId=${document.id}`),
   });
 
-  const send = useMutation({
-    mutationFn: (payload) => api.post('/chat/messages', payload, { timeoutMs: 300_000 }),
-    onSuccess: (data) => {
-      setError('');
-      setInput('');
-      setSessionId(data.sessionId);
-      queryClient.invalidateQueries({ queryKey: ['chat-session', data.sessionId] });
-      queryClient.invalidateQueries({ queryKey: ['chat-sessions', document.id] });
-    },
-    onError: (err) => setError(err instanceof ApiError ? err.message : 'The tutor could not answer — try again'),
-  });
-
   const del = useMutation({
     mutationFn: (id) => api.delete(`/chat/sessions/${id}`),
     onSuccess: () => {
@@ -89,15 +88,156 @@ export default function TutorTab({ document, onJumpToPage }) {
   });
 
   const messages = sessionQuery.data?.session?.messages ?? [];
+  const isSending = Boolean(streamingState);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages.length, send.isPending]);
+  }, [messages.length, streamingState?.assistantText, streamingState?.status]);
+
+  const sendMessage = async (question) => {
+    setError('');
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    streamingTextRef.current = '';
+
+    setStreamingState({
+      userQuestion: question,
+      assistantText: '',
+      status: 'thinking',
+    });
+
+    let currentSessionId = sessionId;
+
+    try {
+      const res = await fetch('/api/chat/messages', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          documentId: document.id,
+          sessionId: sessionId ?? undefined,
+          question,
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let errMessage = `Request failed (${res.status})`;
+        try {
+          const errData = await res.json();
+          errMessage = errData?.error?.message ?? errMessage;
+        } catch {}
+        throw new Error(errMessage);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let currentEvent = 'message';
+
+      const scheduleFlush = () => {
+        if (!rafRef.current) {
+          rafRef.current = requestAnimationFrame(() => {
+            rafRef.current = null;
+            setStreamingState((prev) =>
+              prev ? { ...prev, assistantText: streamingTextRef.current, status: 'streaming' } : null
+            );
+          });
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          if (line.startsWith('event: ')) {
+            currentEvent = line.slice(7).trim();
+          } else if (line.startsWith('data: ')) {
+            const raw = line.slice(6);
+            try {
+              const data = JSON.parse(raw);
+              if (currentEvent === 'session_info') {
+                if (data.sessionId) {
+                  currentSessionId = data.sessionId;
+                  setSessionId(data.sessionId);
+                }
+              } else if (currentEvent === 'text_delta') {
+                if (data.delta) {
+                  streamingTextRef.current += data.delta;
+                  scheduleFlush();
+                }
+              } else if (currentEvent === 'message_completed') {
+                if (rafRef.current) {
+                  cancelAnimationFrame(rafRef.current);
+                  rafRef.current = null;
+                }
+                const finalSessionId = data.sessionId || currentSessionId;
+                if (finalSessionId) {
+                  setSessionId(finalSessionId);
+                  queryClient.setQueryData(['chat-session', finalSessionId], (old) => {
+                    const existing = old?.session?.messages ?? [];
+                    const next = [
+                      ...existing.filter(
+                        (m) => m.id !== data.userMessage?.id && m.id !== data.assistantMessage?.id
+                      ),
+                    ];
+                    if (data.userMessage) next.push(data.userMessage);
+                    if (data.assistantMessage) next.push(data.assistantMessage);
+                    return {
+                      ...old,
+                      session: {
+                        ...(old?.session ?? {}),
+                        id: finalSessionId,
+                        messages: next,
+                      },
+                    };
+                  });
+                  queryClient.invalidateQueries({ queryKey: ['chat-session', finalSessionId] });
+                  queryClient.invalidateQueries({ queryKey: ['chat-sessions', document.id] });
+                }
+                setStreamingState(null);
+                return;
+              } else if (currentEvent === 'error') {
+                throw new Error(data.message || 'The tutor could not answer');
+              }
+            } catch (jsonErr) {
+              if (currentEvent === 'error') throw jsonErr;
+            }
+            currentEvent = 'message';
+          }
+        }
+      }
+      setStreamingState(null);
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      setError(err.message || 'The tutor could not answer — try again');
+      setStreamingState(null);
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    }
+  };
 
   const submit = (e) => {
     e.preventDefault();
-    if (input.trim().length < 2) return;
-    send.mutate({ documentId: document.id, sessionId: sessionId ?? undefined, question: input.trim() });
+    if (input.trim().length < 2 || isSending) return;
+    const q = input.trim();
+    setInput('');
+    sendMessage(q);
   };
 
   return (
@@ -141,7 +281,7 @@ export default function TutorTab({ document, onJumpToPage }) {
 
       {/* Messages */}
       <div ref={scrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-slate-50/60 px-4 py-4">
-        {messages.length === 0 && !send.isPending && (
+        {messages.length === 0 && !isSending && (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <div className="rounded-full bg-indigo-50 p-3 text-indigo-400">
               <MessageSquareText aria-hidden className="size-6" />
@@ -160,13 +300,33 @@ export default function TutorTab({ document, onJumpToPage }) {
             onJump={onJumpToPage}
           />
         ))}
-        {send.isPending && (
-          <div className="flex justify-start">
-            <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 text-sm text-slate-500 shadow-sm">
-              <Loader2 aria-hidden className="size-4 animate-spin text-indigo-500" />
-              Searching the document and thinking…
+        {streamingState && (
+          <>
+            <MessageBubble
+              message={{ id: 'stream-user-msg', role: 'USER', content: streamingState.userQuestion }}
+              isUser={true}
+              onJump={onJumpToPage}
+            />
+            <div className="flex justify-start">
+              <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 shadow-sm">
+                {streamingState.status === 'thinking' && !streamingState.assistantText && (
+                  <div className="flex items-center gap-2 text-slate-500">
+                    <Loader2 aria-hidden className="size-4 animate-spin text-indigo-500" />
+                    Searching the document and thinking…
+                  </div>
+                )}
+                {streamingState.assistantText && (
+                  <>
+                    <MarkdownLite content={streamingState.assistantText} className="leading-relaxed [&_p]:my-1" />
+                    <div className="mt-2 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs font-medium text-indigo-600">
+                      <span className="inline-block size-1.5 animate-pulse rounded-full bg-indigo-500" />
+                      Streaming response…
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
-          </div>
+          </>
         )}
       </div>
 
@@ -193,8 +353,18 @@ export default function TutorTab({ document, onJumpToPage }) {
             maxLength={2000}
             rows={2}
           />
-          <Button type="submit" size="icon" aria-label="Send message" loading={send.isPending} disabled={input.trim().length < 2}>
-            {!send.isPending && <SendHorizonal aria-hidden className="size-4" />}
+          <Button
+            type={isSending ? 'button' : 'submit'}
+            size="icon"
+            aria-label={isSending ? 'Stop generation' : 'Send message'}
+            disabled={!isSending && input.trim().length < 2}
+            onClick={isSending ? () => streamAbortRef.current?.abort() : undefined}
+          >
+            {isSending ? (
+              <span className="size-3 rounded-sm bg-rose-500" title="Stop generating" />
+            ) : (
+              <SendHorizonal aria-hidden className="size-4" />
+            )}
           </Button>
         </div>
       </form>

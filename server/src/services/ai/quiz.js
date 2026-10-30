@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
-import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget } from './config.js';
+import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget, effectiveProviderConcurrency } from './config.js';
 import { chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
+import { publishJobEvent } from '../jobStream.js';
 
 export const MAX_QUIZ_PER_CALL = 6;
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
@@ -210,24 +211,99 @@ export function buildQuizBatches(chunks, maxChars = 12_000, targetQuestions = 8)
 export const buildBatches = buildQuizBatches;
 
 /**
- * Plans batch tasks so that no individual provider call is asked to produce more
- * questions than can safely fit in one structured JSON response (MAX_QUIZ_PER_CALL).
+ * Evenly sample chunks across a sequence to satisfy maxChars budget while
+ * preserving document structure and topic coverage from start to finish.
  */
-export function planQuizTasks({ batches, targetQuestions }) {
-  const totalCalls = Math.max(batches.length, Math.ceil(targetQuestions / MAX_QUIZ_PER_CALL));
+export function sampleContextChunks(chunks, maxChars = 12_000) {
+  if (!Array.isArray(chunks) || chunks.length <= 1) return chunks;
+  const totalChars = chunks.reduce((sum, c) => sum + (c.content?.length ?? 0), 0);
+  if (totalChars <= maxChars) return chunks;
+
+  const targetCount = Math.max(2, Math.floor(chunks.length / (totalChars / maxChars)));
+  const step = (chunks.length - 1) / Math.max(1, targetCount - 1);
+  const picked = [];
+  const pickedIndices = new Set();
+  let currentSize = 0;
+
+  for (let i = 0; i < targetCount; i++) {
+    const idx = Math.min(chunks.length - 1, Math.round(i * step));
+    if (pickedIndices.has(idx)) continue;
+    const chunk = chunks[idx];
+    const len = chunk.content?.length ?? 0;
+    if (currentSize + len <= maxChars || picked.length === 0) {
+      picked.push(chunk);
+      pickedIndices.add(idx);
+      currentSize += len;
+    }
+  }
+  return picked.length > 0 ? picked : [chunks[0]];
+}
+
+/**
+ * Plans quiz tasks so that:
+ * 1. The number of calls is governed by requested question count and MAX_QUIZ_PER_CALL
+ *    (e.g., 8 questions = 2 calls with 4 questions each), rather than multiplying by chunk count.
+ * 2. Document chunks are partitioned across topic windows so calls cover the entire document.
+ * 3. Context per call is sampled to respect character budgets while maintaining topic spread.
+ */
+export function planQuizTasks(optionsOrBatches, targetQuestionsArg, maxQuestionsPerCallArg, maxCharsArg) {
+  let batches, targetQuestions, maxQuestionsPerCall, maxChars;
+  if (Array.isArray(optionsOrBatches)) {
+    batches = optionsOrBatches;
+    targetQuestions = typeof targetQuestionsArg === 'number' ? targetQuestionsArg : 8;
+    maxQuestionsPerCall = typeof maxQuestionsPerCallArg === 'number' ? maxQuestionsPerCallArg : MAX_QUIZ_PER_CALL;
+    maxChars = typeof maxCharsArg === 'number' ? maxCharsArg : 12_000;
+  } else {
+    ({ batches, targetQuestions = 8, maxQuestionsPerCall = MAX_QUIZ_PER_CALL, maxChars = 12_000 } = optionsOrBatches || {});
+    if (typeof maxQuestionsPerCall !== 'number') maxQuestionsPerCall = MAX_QUIZ_PER_CALL;
+    if (typeof maxChars !== 'number') maxChars = 12_000;
+  }
+
+  // Target 4 questions per call (or 2 for small quizzes <=4), ensuring each call
+  // produces multiple questions without exceeding maxQuestionsPerCall or multiplying
+  // by raw chunk count.
+  const targetPerCall = targetQuestions <= 4 ? 2 : 4;
+  const minCallsForCapacity = Math.max(1, Math.ceil(targetQuestions / maxQuestionsPerCall));
+  const maxCallsForTarget = Math.max(1, Math.floor(targetQuestions / 2));
+  const plannedCalls = Math.min(
+    maxCallsForTarget,
+    Math.max(minCallsForCapacity, Math.min(batches?.length || 1, Math.ceil(targetQuestions / targetPerCall)))
+  );
+  const totalCalls = Math.max(minCallsForCapacity, plannedCalls);
   const baseCount = Math.floor(targetQuestions / totalCalls);
   const remainder = targetQuestions % totalCalls;
 
   const tasks = [];
   for (let i = 0; i < totalCalls; i++) {
     const plannedCount = baseCount + (i < remainder ? 1 : 0);
-    const batchIdx = i % batches.length;
-    const batch = batches[batchIdx];
+
+    let batchChunks = [];
+    let batchIndices = [];
+    if (!batches || batches.length === 0) {
+      batchChunks = [];
+      batchIndices = [];
+    } else if (batches.length <= totalCalls) {
+      const bIdx = i % batches.length;
+      batchChunks = Array.isArray(batches[bIdx]) ? batches[bIdx] : [batches[bIdx]];
+      batchIndices = [bIdx];
+    } else {
+      const startIdx = Math.floor((i * batches.length) / totalCalls);
+      const endIdx = Math.floor(((i + 1) * batches.length) / totalCalls);
+      const actualEnd = Math.max(startIdx + 1, endIdx);
+      const sliced = batches.slice(startIdx, actualEnd);
+      batchChunks = sliced.flat();
+      batchIndices = Array.from({ length: actualEnd - startIdx }, (_, k) => startIdx + k);
+    }
+
+    const sampledBatch = sampleContextChunks(batchChunks, maxChars);
+
     tasks.push({
       taskIdx: i,
-      batchIdx,
-      batch,
+      batchIdx: i % Math.max(1, batches ? batches.length : 1),
+      batch: sampledBatch,
       plannedCount: Math.max(1, plannedCount),
+      questionCount: Math.max(1, plannedCount),
+      batchIndices,
     });
   }
   return tasks;
@@ -270,7 +346,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
   const maxBatchChars = effectiveMapCharLimit(cfg);
   const contentBatches = buildQuizBatches(chunks, maxBatchChars, target);
-  const tasks = planQuizTasks({ batches: contentBatches, targetQuestions: target });
+  const tasks = planQuizTasks({ batches: contentBatches, targetQuestions: target, maxChars: maxBatchChars });
 
   // Check for existing checkpoints if jobId is provided (resumption)
   let existingPartials = [];
@@ -287,10 +363,15 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
   let completed = 0;
   const activePartials = [...existingPartials];
+  const providerConcurrency = effectiveProviderConcurrency(cfg);
+  const concurrency = Math.min(2, providerConcurrency);
+
+  const executionStart = Date.now();
+  let totalQueueWaitMs = 0;
 
   const taskOutputs = await mapWithConcurrency(
     tasks,
-    2,
+    concurrency,
     async (task, _, workerSignal) => {
       const activeSignal = workerSignal || signal;
       if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
@@ -299,6 +380,14 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
       const cached = activePartials.find((p) => p.taskIdx === task.taskIdx);
       if (cached && Array.isArray(cached.questions) && cached.questions.length > 0) {
         completed += 1;
+        timing.batches.push({
+          taskIdx: task.taskIdx,
+          batchIdx: task.batchIdx,
+          durationMs: 0,
+          chars: 0,
+          count: cached.questions.length,
+          reused: true,
+        });
         onProgress?.({
           stage: `Generating quiz questions (${completed} of ${tasks.length} sections — reused checkpoint)`,
           done: completed,
@@ -348,6 +437,10 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
           signal: activeSignal,
         });
 
+        if (completionRes?.queueWaitMs) {
+          totalQueueWaitMs += completionRes.queueWaitMs;
+        }
+
         assertGrounded(completionRes.text, 'quiz generation');
 
         const validQuestions = parseOrRecoverQuiz(
@@ -387,6 +480,20 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
         });
 
         activePartials.push({ taskIdx: task.taskIdx, questions: resultQuestions });
+
+        if (jobId) {
+          for (const q of resultQuestions) {
+            publishJobEvent(jobId, 'question_completed', {
+              question: {
+                type: q.type,
+                prompt: q.prompt,
+                options: q.type === 'MCQ' ? q.options : undefined,
+                explanation: q.explanation || undefined,
+              },
+              total: target,
+            });
+          }
+        }
 
         onProgress?.({
           stage: `Generating quiz questions (${completed} of ${tasks.length} sections)`,
@@ -436,8 +543,12 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
     },
     include: { questions: { orderBy: { idx: 'asc' } } },
   });
+  timing.wallClockExecutionMs = Date.now() - executionStart;
+  timing.queueWaitMs = totalQueueWaitMs;
+  timing.providerRequestsCount = tasks.length;
   timing.persistMs = Date.now() - persistStart;
   timing.totalDurationMs = Date.now() - jobStart;
+  timing.totalJobDurationMs = timing.totalDurationMs;
 
   return { ...quiz, timing };
 }

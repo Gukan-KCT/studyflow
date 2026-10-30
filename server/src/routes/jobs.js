@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { getJob, listJobs, cancelJob } from '../services/jobQueue.js';
+import { registerJobSubscriber, hydrateJobSnapshot } from '../services/jobStream.js';
 
 export const jobsRouter = Router();
 jobsRouter.use(attachUser, requireAuth);
@@ -37,6 +38,16 @@ jobsRouter.get('/jobs/:id', async (req, res, next) => {
   try {
     const job = await getJob(req.params.id, req.user.id);
     res.json({ job });
+  } catch (err) {
+    next(err);
+  }
+});
+
+jobsRouter.get('/jobs/:id/stream', async (req, res, next) => {
+  try {
+    const job = await getJob(req.params.id, req.user.id);
+    hydrateJobSnapshot(job);
+    registerJobSubscriber(job.id, res, req);
   } catch (err) {
     next(err);
   }

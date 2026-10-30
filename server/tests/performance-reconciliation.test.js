@@ -64,6 +64,8 @@ vi.mock('../src/services/ai/config.js', () => ({
   })),
   effectiveMapCharLimit: vi.fn(() => 4000),
   effectiveCombineCharLimit: vi.fn(() => 6000),
+  effectiveDirectCharLimit: vi.fn(() => 14000),
+  effectiveProviderConcurrency: vi.fn(() => 2),
 }));
 
 vi.mock('../src/services/ai/provider.js', () => {

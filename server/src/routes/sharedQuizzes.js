@@ -4,9 +4,14 @@ import { prisma } from '../lib/prisma.js';
 import { sharedQuizLimiter, sharedSubmitLimiter } from '../middleware/rateLimit.js';
 import { notFound, badRequest } from '../errors.js';
 import { publicQuestion, gradeMcq, normalizeGiven } from './quizzes.js';
+import { logger } from '../logger.js';
 import { gradeShortAnswer, isExactAnswerMatch } from '../services/ai/quiz.js';
 
 export const sharedQuizzesRouter = Router();
+
+// Telemetry rows carry no request ids on the error path — log a correlation
+// marker server-side so failures can be matched to usage rows without
+// exposing any sensitive content.
 
 async function getActiveShare(token) {
   if (!token || typeof token !== 'string' || token.length < 8 || token.length > 120) {
@@ -122,12 +127,16 @@ sharedQuizzesRouter.post('/shared/quiz/:token/start', sharedQuizLimiter, async (
 });
 
 const submitSchema = z.object({
-  answers: z.array(
-    z.object({
-      questionId: z.string().uuid(),
-      given: z.any().optional(),
-    })
-  ),
+  // Optional: when omitted, a retry resumes grading from the answers already
+  // persisted on the attempt (recovery after a transient grading failure).
+  answers: z
+    .array(
+      z.object({
+        questionId: z.string().uuid(),
+        given: z.any().optional(),
+      })
+    )
+    .optional(),
 });
 
 /**
@@ -167,20 +176,53 @@ sharedQuizzesRouter.post(
         }
       }
 
-      const parsed = submitSchema.safeParse(req.body);
+      const parsed = submitSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         throw badRequest('Invalid submission payload', parsed.error.issues);
       }
 
+      // Recovery: a prior submission may have persisted the participant's raw
+      // answers before a grading failure. Prefer freshly supplied answers,
+      // fall back to the persisted ones so the participant never re-types.
+      const persisted = attempt.answers;
+      const persistedSubmitted =
+        persisted && !Array.isArray(persisted) && Array.isArray(persisted.submitted)
+          ? persisted.submitted
+          : null;
+      const freshAnswers = parsed.data.answers ?? [];
+      if (freshAnswers.length === 0 && !persistedSubmitted) {
+        throw badRequest('No answers to submit');
+      }
+      // Persisted submission wins on retry: a participant must not be able to
+      // change answers after seeing grades from a partially graded round.
+      const submittedRaw = persistedSubmitted
+        ? persistedSubmitted
+        : freshAnswers.map((a) => ({ questionId: a.questionId, given: a.given ?? null }));
+
       const submittedMap = new Map();
-      for (const a of parsed.data.answers) {
+      for (const a of submittedRaw) {
         submittedMap.set(a.questionId, a.given);
       }
 
       const questions = share.quiz.questions;
+
+      // Durability first: persist what the participant answered BEFORE any
+      // grading, so a provider outage can never lose their work.
+      await prisma.sharedQuizAttempt.update({
+        where: { id: attempt.id },
+        data: { answers: { submitted: submittedRaw }, status: 'IN_PROGRESS' },
+      });
+
+      // Previously graded results (from an interrupted grading round) are
+      // reused — successful AI grades are never paid for twice.
+      const previousGraded =
+        persisted && !Array.isArray(persisted) && Array.isArray(persisted.graded) ? persisted.graded : [];
+      const previousByQuestionId = new Map(previousGraded.map((g) => [g.questionId, g]));
       let points = 0;
       const maxPoints = questions.length;
-      const graded = [];
+      let graded = [];
+      let pendingCount = 0;
+      let permanentError = null;
       const aiTasks = [];
 
       for (const q of questions) {
@@ -244,18 +286,52 @@ sharedQuizzesRouter.post(
               feedback: '',
             };
             graded.push(item);
+
+            // Reuse a completed grade from an interrupted earlier round
+            const previous = previousByQuestionId.get(q.id);
+            if (previous && !previous.gradePending && typeof previous.points === 'number') {
+              item.points = previous.points;
+              item.correct = previous.correct;
+              item.feedback = previous.feedback;
+              points += previous.points;
+              continue;
+            }
+
             aiTasks.push(
               gradeShortAnswer({
                 userId: share.userId,
                 prompt: q.prompt,
                 referenceAnswer: q.referenceAnswer,
                 given,
-              }).then(({ score, feedback }) => {
-                item.points = score;
-                item.correct = score >= 1;
-                item.feedback = feedback;
-                points += score;
               })
+                .then(({ score, feedback }) => {
+                  item.points = score;
+                  item.correct = score >= 1;
+                  item.feedback = feedback;
+                  points += score;
+                })
+                .catch((err) => {
+                  // Permanent errors (invalid key, cancelled) cannot heal on
+                  // retry — recorded and rethrown after settlement so sibling
+                  // gradings finish first.
+                  if (err?.kind === 'auth' || err?.kind === 'cancelled') {
+                    permanentError = permanentError ?? err;
+                    return;
+                  }
+                  // Transient failures are isolated: mark the answer pending
+                  // so the attempt stays recoverable and the participant sees
+                  // an honest message.
+                  pendingCount += 1;
+                  item.gradePending = true;
+                  item.feedback =
+                    'Grading is temporarily unavailable — your answer is saved. Submit again in a moment to finish grading.';
+                  logger.warn('shared-quiz AI grading failed', {
+                    attemptId: attempt.id,
+                    questionId: q.id,
+                    kind: err?.kind ?? 'provider',
+                    status: err?.status ?? null,
+                  });
+                })
             );
           } else {
             // Owner disabled AI grading for this link: deterministic handling
@@ -277,7 +353,35 @@ sharedQuizzesRouter.post(
       }
 
       if (aiTasks.length > 0) {
-        await Promise.all(aiTasks);
+        // Let sibling gradings finish even if one fails — their results are
+        // kept and reused on the next submit.
+        await Promise.allSettled(aiTasks);
+      }
+
+      if (permanentError) {
+        // Persist the submitted answers, then fail promptly with the
+        // sanitized provider error (e.g. invalid key).
+        await prisma.sharedQuizAttempt.update({
+          where: { id: attempt.id },
+          data: { answers: { submitted: submittedRaw, graded }, status: 'IN_PROGRESS' },
+        });
+        throw permanentError;
+      }
+
+      if (pendingCount > 0) {
+        // Partial grading: persist everything valid; the attempt stays
+        // recoverable — a resubmit finishes only the pending answers.
+        const updated = await prisma.sharedQuizAttempt.update({
+          where: { id: attempt.id },
+          data: { answers: { submitted: submittedRaw, graded }, status: 'IN_PROGRESS' },
+        });
+        return res.status(200).json({
+          attempt: updated,
+          gradingIncomplete: true,
+          message:
+            'Your answers are saved, but grading could not finish (the AI grader is temporarily unavailable). ' +
+            'Submit again in a moment to finish grading — already-graded answers will not be re-graded.',
+        });
       }
 
       const score = maxPoints > 0 ? Math.round((points / maxPoints) * 1000) / 10 : 0;
@@ -321,15 +425,25 @@ sharedQuizzesRouter.get(
       }
 
       if (attempt.status !== 'COMPLETED') {
-        return res.json({
-          attempt: {
-            id: attempt.id,
-            participantName: attempt.participantName,
-            status: attempt.status,
-            totalQuestions: attempt.totalQuestions,
-            startedAt: attempt.startedAt,
-          },
-        });
+        // IN_PROGRESS after a partially failed grading round: return the
+        // participant's persisted state so a refreshed page can show partial
+        // results and offer "finish grading". Pre-submission attempts (no
+        // graded answers yet) stay minimal.
+        const graded = attempt.answers && !Array.isArray(attempt.answers) && Array.isArray(attempt.answers.graded)
+          ? attempt.answers.graded
+          : null;
+        const payload = {
+          id: attempt.id,
+          participantName: attempt.participantName,
+          status: attempt.status,
+          totalQuestions: attempt.totalQuestions,
+          startedAt: attempt.startedAt,
+        };
+        if (graded) {
+          payload.answers = graded;
+          payload.gradingIncomplete = graded.some((g) => g.gradePending);
+        }
+        return res.json({ attempt: payload });
       }
 
       res.json({ attempt });

@@ -153,7 +153,18 @@ export default function SharedQuizPage() {
 
       setAttempt(res.attempt);
       setReviewOpen(false);
+      // Partial grading: answers saved, some grades pending due to a provider
+      // hiccup. The participant can resubmit to finish grading — the server
+      // reuses already-graded answers.
+      if (res.gradingIncomplete) {
+        setSubmitError(
+          res.message ||
+            'Your answers are saved, but grading could not finish (the AI grader is temporarily unavailable). Submit again in a moment to finish grading — already-graded answers will not be re-graded.'
+        );
+      }
     } catch (err) {
+      // Server keeps the submitted answers on the attempt — a retry submit
+      // (even with an empty body) resumes grading from what was persisted.
       setSubmitError(err instanceof ApiError ? err.message : 'Submission failed. Please try again.');
     } finally {
       setSubmitting(false);

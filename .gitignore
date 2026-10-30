@@ -14,3 +14,5 @@ Thumbs.db
 .tunnel/
 .*-log.txt
 *-log.txt
+.ext-token.txt
+.patch-*.py
