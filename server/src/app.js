@@ -19,6 +19,8 @@ import { progressRouter } from './routes/progress.js';
 import { usageRouter } from './routes/usage.js';
 import { jobsRouter } from './routes/jobs.js';
 import { guidesRouter } from './routes/guides.js';
+import { samplePapersRouter } from './routes/samplePapers.js';
+import { modelPapersRouter } from './routes/modelPapers.js';
 
 export function createApp() {
   const app = express();
@@ -69,6 +71,8 @@ export function createApp() {
   app.use('/api', usageRouter);
   app.use('/api', jobsRouter);
   app.use('/api', guidesRouter);
+  app.use('/api', samplePapersRouter);
+  app.use('/api', modelPapersRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

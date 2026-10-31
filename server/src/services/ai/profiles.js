@@ -2,7 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { logger } from '../../logger.js';
 import { encryptSecret, decryptSecret, secretHint } from '../crypto.js';
 import { badRequest, notFound, forbidden } from '../../errors.js';
-import { AI_PROVIDERS, isReasoningModel } from './config.js';
+import { AI_PROVIDERS, isReasoningModel, PROVIDER_DEFAULT_BASE_URLS } from './config.js';
 import { isLocalEndpoint } from './limiter.js';
 import { chatCompletion, AiProviderError } from './provider.js';
 import { newOperationId } from '../usage.js';
@@ -21,6 +21,8 @@ export const PROFILE_STATUSES = [
   'NOT_TESTED',
   'TESTING',
   'CONNECTED',
+  'GENERATION_READY',
+  'GENERATION_TEST_FAILED',
   'DISCONNECTED',
   'AUTH_FAILED',
   'MODEL_UNAVAILABLE',
@@ -387,7 +389,7 @@ export async function deleteProfile(userId, profileId) {
  * Test a model connection with a lightweight probe.
  * Returns { ok, status, latencyMs, error }.
  */
-export async function testModelConnection({ provider, model, baseUrl, apiKey, connectionType, userId }) {
+export async function testModelConnection({ provider, model, baseUrl, apiKey, connectionType, userId, isReasoning = false, reasoningEffort = null }) {
   const startedAt = Date.now();
   const isLocal = connectionType === 'local' || isLocalEndpoint({ provider, baseUrl });
 
@@ -397,57 +399,168 @@ export async function testModelConnection({ provider, model, baseUrl, apiKey, co
       status: 'CONFIG_INVALID',
       latencyMs: 0,
       error: 'An API key is required for cloud providers. Please provide an API key.',
+      details: { stage: 'config' },
     };
   }
 
+  const details = {
+    stage: 'connectivity',
+    modelListed: null,
+    reasoningEffortSupported: null,
+    generationAttempted: false,
+    ttftMs: null,
+  };
+
+  // ── Stage 1: connectivity + authentication + model listing ─────────────
+  // GET /models is a cheap, bounded request that verifies reachability and
+  // credentials without spending ANY reasoning or generation budget.
+  let stage1ModelIds = null;
+  let stage1Status = null; // HTTP status of the /models probe, when received
   try {
-    const { text } = await chatCompletion({
-      provider,
-      model,
-      baseUrl: baseUrl || undefined,
-      apiKey: apiKey || 'dummy-local-key',
-      isLocal,
-      messages: [{ role: 'user', content: 'Reply with exactly the word: OK' }],
-      maxTokens: 64,
-      temperature: 0,
-      timeoutMs: 25_000,
-      reasoningEffort: 'low',
-      meta: { userId, feature: 'connection-test', operationId: newOperationId() },
+    const base = String(baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || '').replace(/\/+$/, '');
+    const res = await fetch(`${base}/models`, {
+      headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+      signal: AbortSignal.timeout(10_000),
     });
-
-    const latencyMs = Date.now() - startedAt;
-    return {
-      ok: true,
-      status: 'CONNECTED',
-      latencyMs,
-      reply: text.trim().slice(0, 40),
-      error: null,
-    };
-  } catch (err) {
-    const latencyMs = Date.now() - startedAt;
-    let status = 'DISCONNECTED';
-
-    if (err.status === 401 || err.kind === 'auth') {
-      status = 'AUTH_FAILED';
-    } else if (err.status === 404 || err.kind === 'model' || /model.*not.*found/i.test(err.message)) {
-      status = 'MODEL_UNAVAILABLE';
-    } else if (err.kind === 'timeout' || /timeout|etimedout/i.test(err.message)) {
-      status = 'DISCONNECTED';
-    } else if (err.kind === 'network' || /connection refused|econnrefused/i.test(err.message)) {
-      status = 'DISCONNECTED';
+    stage1Status = res.status;
+    if (res.status === 401 || res.status === 403) {
+      // Preserve the endpoint's own reason (sanitized — bodies never contain keys)
+      let reason = '';
+      try {
+        const body = await res.json();
+        reason = String(body?.error?.message ?? body?.message ?? '').slice(0, 200);
+      } catch { /* body not JSON */ }
+      return {
+        ok: false,
+        status: 'AUTH_FAILED',
+        latencyMs: Date.now() - startedAt,
+        error:
+          'The endpoint rejected the credentials (authentication failed).' +
+          (reason ? ` Endpoint said: ${reason}` : ''),
+        details,
+      };
     }
-
+    if (res.ok) {
+      try {
+        const body = await res.json();
+        const ids = Array.isArray(body?.data)
+          ? body.data.map((m) => m.id).filter(Boolean)
+          : Array.isArray(body)
+            ? body.map((m) => m.id ?? m).filter(Boolean)
+            : [];
+        stage1ModelIds = ids;
+        if (ids.length > 0) details.modelListed = ids.includes(model);
+      } catch { /* non-JSON body — still reachable */ }
+    }
+    // Other statuses (404/405/…) mean the runtime does not implement /models —
+    // reachability is still proven by having received a response; continue.
+  } catch (err) {
+    // Transport failure: endpoint cannot be reached.
     return {
       ok: false,
-      status,
-      latencyMs,
-      error: err.message || 'Connection test failed',
+      status: 'DISCONNECTED',
+      latencyMs: Date.now() - startedAt,
+      error: `Could not reach the endpoint: ${err?.message ?? 'network error'}`,
+      details,
     };
   }
+
+  // ── Stage 2: generation verification with a reasoning-aware budget ──────
+  details.stage = 'generation';
+  details.generationAttempted = true;
+
+  // Reasoning models spend reasoning + visible text from one allowance: a
+  // small test budget starves them. Scale the test budget to the model type.
+  const baseBudget = isReasoning || isLocal ? 4096 : 512;
+  let maxTokens = Math.min(baseBudget, 8192);
+  let effort = reasoningEffort ?? (isReasoning ? 'low' : null);
+
+  const classifyGenerationError = (err) => {
+    if (err.status === 401 || err.kind === 'auth') return 'AUTH_FAILED';
+    if (err.status === 404 || err.kind === 'model' || /model.*not.*found/i.test(err.message ?? '')) return 'MODEL_UNAVAILABLE';
+    if (err.kind === 'timeout' || /timeout|etimedout/i.test(err.message ?? '')) return 'DISCONNECTED';
+    if (err.kind === 'network' || /connection refused|econnrefused/i.test(err.message ?? '')) return 'DISCONNECTED';
+    if (err.status === 400 || err.kind === 'config') return 'CONFIG_INVALID';
+    return 'GENERATION_TEST_FAILED';
+  };
+
+  const finish = (status, error, reply) => ({
+    ok: status === 'GENERATION_READY' || status === 'CONNECTED',
+    status,
+    latencyMs: Date.now() - startedAt,
+    error,
+    reply: reply ?? null,
+    details,
+  });
+
+  let attemptErr = null;
+  let replyText = null;
+  for (let genAttempt = 1; genAttempt <= 2; genAttempt++) {
+    try {
+      const result = await chatCompletion({
+        provider,
+        model,
+        baseUrl: baseUrl || undefined,
+        apiKey: apiKey || 'dummy-local-key',
+        isLocal,
+        messages: [{ role: 'user', content: 'Reply with exactly the word: OK' }],
+        maxTokens,
+        temperature: 0,
+        // Local runtimes decode slowly and reasoning models think before
+        // speaking — a short test timeout misreads slowness as failure.
+        timeoutMs: isLocal ? 90_000 : 30_000,
+        reasoningEffort: effort,
+        meta: { userId, feature: 'connection-test', operationId: newOperationId() },
+      });
+      replyText = (result.text ?? '').trim();
+      if (result.ttftMs != null) details.ttftMs = result.ttftMs;
+      break;
+    } catch (err) {
+      attemptErr = err;
+      // Some runtimes reject reasoning_effort with a 400 naming the parameter:
+      // retry once WITHOUT it so the connection itself can still be verified.
+      if (
+        genAttempt === 1 &&
+        err.status === 400 &&
+        effort != null &&
+        /reasoning|effort|unknown (field|parameter)|unrecognized/i.test(err.message ?? '')
+      ) {
+        details.reasoningEffortSupported = false;
+        effort = null;
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (replyText != null && replyText.length > 0) {
+    details.reasoningEffortSupported = details.reasoningEffortSupported ?? (effort != null);
+    return finish('GENERATION_READY', null, replyText);
+  }
+
+  // No usable visible text was produced. Preserve the actual diagnostic.
+  const diagnostic = attemptErr
+    ? attemptErr.message || 'Generation request failed'
+    : 'The model produced no visible output (reasoning consumed the response budget).';
+
+  // Permanent conditions keep their specific statuses even without visible text
+  if (attemptErr && (attemptErr.kind === 'auth' || attemptErr.status === 401 || attemptErr.status === 403)) {
+    return finish(
+      'AUTH_FAILED',
+      'The endpoint rejected the credentials (authentication failed).' +
+        (diagnostic ? ` Endpoint said: ${diagnostic.slice(0, 200)}` : '')
+    );
+  }
+  if (attemptErr && (attemptErr.status === 404 || attemptErr.kind === 'model')) {
+    return finish('MODEL_UNAVAILABLE', `The configured model is not available on this endpoint: ${diagnostic.slice(0, 200)}`);
+  }
+
+  return finish('GENERATION_TEST_FAILED', diagnostic);
 }
 
 /**
- * Test a saved profile by ID.
+ * Test a saved profile by ID: runs the two-stage connection test
+ * (connectivity probe + generation verification) and persists the result.
  */
 export async function testProfile(userId, profileId) {
   const profile = await getProfile(userId, profileId);
@@ -457,7 +570,6 @@ export async function testProfile(userId, profileId) {
     apiKey = decryptSecret(profile.apiKeyEncrypted);
   }
 
-  // Set testing status
   await prisma.aiModelProfile.update({
     where: { id: profileId },
     data: { status: 'TESTING' },
@@ -469,6 +581,8 @@ export async function testProfile(userId, profileId) {
     baseUrl: profile.baseUrl,
     apiKey,
     connectionType: profile.connectionType,
+    isReasoning: profile.isReasoning,
+    reasoningEffort: profile.reasoningEffort,
     userId,
   });
 
@@ -488,15 +602,11 @@ export async function testProfile(userId, profileId) {
   };
 }
 
-/**
- * Activate a saved model profile as the global active AI model.
- * If not yet connected, executes connection test first to verify reachable configuration.
- */
 export async function activateProfile(userId, profileId, { force = false } = {}) {
   const profile = await getProfile(userId, profileId);
 
   // If the profile is not yet tested or currently failed, verify connection first
-  if (profile.status !== 'CONNECTED' && !force) {
+  if (!['CONNECTED', 'GENERATION_READY'].includes(profile.status) && !force) {
     const testRes = await testProfile(userId, profileId);
     if (!testRes.ok) {
       throw badRequest(

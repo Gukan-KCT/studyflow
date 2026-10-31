@@ -2,19 +2,21 @@ import { createHash } from 'node:crypto';
 import mammoth from 'mammoth';
 import { unzipSync, strFromU8 } from 'fflate';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { parsePptxStructure, isPlaceholderGibberish } from './extract/pptx.js';
 
 /**
  * Local document-to-Markdown preparation. No AI calls — pure extraction and
  * structural cleanup. Produces:
- *   - markdown with ATX headings, paragraphs, lists, tables (DOCX)
+ *   - markdown with ATX headings, paragraphs, lists, tables (DOCX & PPTX)
  *   - `<!-- page:N -->` markers embedded at page/slide boundaries
+ *   - `<!-- image: ... -->` structural comment markers for diagrams & content media
  *   - a page-offset map for citation lookups
- *   - diagnostics (sizes, headings, removed noise)
+ *   - diagnostics (sizes, headings, removed noise, media inventory)
  *
  * Bump CONVERTER_VERSION when conversion logic changes so cached results
  * regenerate; unchanged files with matching version are never reconverted.
  */
-export const CONVERTER_VERSION = 'md-v1';
+export const CONVERTER_VERSION = 'md-v2';
 
 export function contentHash(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -117,6 +119,17 @@ function htmlToMarkdown(html) {
     const level = '#'.repeat(Number(tag[1]));
     return `\n${level} ${inner.replace(/<[^>]+>/g, '').trim()}\n\n`;
   });
+  // Code blocks: <pre><code>...</code></pre>
+  md = md.replace(/<pre[^>]*><code[^>]*>([\s\S]*?)<\/code><\/pre>/gi, (_, code) => {
+    return `\n\`\`\`\n${code.replace(/<[^>]+>/g, '').trim()}\n\`\`\`\n\n`;
+  });
+  // Inline code: <code>...</code>
+  md = md.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, '`$1`');
+  // Images: <img ... />
+  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*alt="([^"]*)"[^>]*\/?>/gi, '<!-- image: $1 ($2) -->\n\n');
+  md = md.replace(/<img[^>]*alt="([^"]*)"[^>]*src="([^"]*)"[^>]*\/?>/gi, '<!-- image: $2 ($1) -->\n\n');
+  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*\/?>/gi, '<!-- image: $1 -->\n\n');
+
   md = md.replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**');
   md = md.replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, '*$2*');
   md = md.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => `- ${inner.replace(/<[^>]+>/g, '').trim()}\n`);
@@ -139,53 +152,140 @@ function htmlToMarkdown(html) {
 }
 
 async function convertDocx(buffer) {
+  let imageCount = 0;
   const { value } = await mammoth.convertToHtml(
     { buffer },
-    { styleMap: ['p[style-name=\'Title\'] => h1:fresh', 'p[style-name=\'Heading 1\'] => h1:fresh', 'p[style-name=\'Heading 2\'] => h2:fresh', 'p[style-name=\'Heading 3\'] => h3:fresh', 'p[style-name=\'Heading 4\'] => h4:fresh'] }
+    {
+      styleMap: [
+        "p[style-name='Title'] => h1:fresh",
+        "p[style-name='Heading 1'] => h1:fresh",
+        "p[style-name='Heading 2'] => h2:fresh",
+        "p[style-name='Heading 3'] => h3:fresh",
+        "p[style-name='Heading 4'] => h4:fresh",
+        "p[style-name='Subtitle'] => p.subtitle:fresh",
+        "p[style-name='Code'] => pre > code:fresh",
+        "p[style-name='Source Code'] => pre > code:fresh",
+        "r[style-name='Code Char'] => code",
+      ],
+      convertImage: mammoth.images.imgElement((element) => {
+        imageCount++;
+        return element.read('base64').then(() => ({
+          src: `docx_media_image_${imageCount}.${element.contentType.split('/')[1] || 'png'}`,
+          alt: `Figure ${imageCount}`,
+        }));
+      }),
+    }
   );
   const markdown = htmlToMarkdown(value);
   const headings = (markdown.match(/^#{1,6} /gm) ?? []).length;
-  return { markdown, pages: [], diagnostics: { headings, noiseRemoved: 0 } };
+  return { markdown, pages: [], diagnostics: { headings, noiseRemoved: 0, imageCount } };
 }
 
 /* ────────────────────────────── PPTX ────────────────────────────── */
 
-function decodeXmlEntities(input) {
-  return input
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-}
-
 function convertPptx(buffer) {
-  const files = unzipSync(new Uint8Array(buffer));
-  const slideNames = Object.keys(files).filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n));
-  slideNames.sort((a, b) => Number(a.match(/slide(\d+)\.xml$/)[1]) - Number(b.match(/slide(\d+)\.xml$/)[1]));
-  if (!slideNames.length) throw new Error('No slides found in the PowerPoint file');
+  const structure = parsePptxStructure(buffer);
+  if (!structure.slides.length) {
+    throw new Error('No slides found in the PowerPoint file');
+  }
 
   const out = [];
   const pages = [];
   let headings = 0;
-  slideNames.forEach((name, i) => {
-    pages.push({ page: i + 1, offset: out.length });
-    out.push(`<!-- page:${i + 1} -->\n`);
-    const xml = strFromU8(files[name]);
-    const paragraphs = [...xml.matchAll(/<a:p>([\s\S]*?)<\/a:p>/g)]
-      .map((m) => [...m[1].matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((t) => decodeXmlEntities(t[1])).join(''))
-      .map((t) => t.trim())
-      .filter(Boolean);
-    if (paragraphs.length) {
-      headings++;
-      out.push(`\n## Slide ${i + 1}: ${paragraphs[0]}\n\n`);
-      for (const p of paragraphs.slice(1)) {
-        out.push(/^(?:[•▪◦‣·]|[-*]|\d{1,2}[.)])\s/.test(p) ? p.replace(/^[•▪◦‣·]\s*/, '- ').replace(/^[-*]\s+/, '- ') + '\n' : p + '\n');
+
+  for (const s of structure.slides) {
+    pages.push({ page: s.page, offset: out.length });
+    out.push(`<!-- page:${s.page} -->\n`);
+
+    headings++;
+    let slideTitle = s.title;
+    let remainingParas = s.paragraphs || [];
+
+    // If no title was detected from placeholder or coordinates, use the first paragraph as title candidate
+    if (!slideTitle && remainingParas.length > 0) {
+      const candidate = remainingParas[0].text;
+      if (candidate && !isPlaceholderGibberish(candidate)) {
+        slideTitle = candidate.length > 80 ? candidate.slice(0, 80).replace(/\s+\S*$/, '') : candidate;
+        remainingParas = remainingParas.slice(1);
       }
     }
+
+    if (slideTitle && !isPlaceholderGibberish(slideTitle)) {
+      out.push(`\n## Slide ${s.page}: ${slideTitle}\n\n`);
+    } else {
+      out.push(`\n## Slide ${s.page}\n\n`);
+    }
+
+    // Body paragraphs
+    if (remainingParas.length > 0) {
+      for (const p of remainingParas) {
+        if (!p.text || isPlaceholderGibberish(p.text)) continue;
+        if (p.isBullet || /^(?:[•▪◦‣·]|[-*]|\d{1,2}[.)])\s/.test(p.text)) {
+          out.push(p.text.replace(/^[•▪◦‣·]\s*/, '- ').replace(/^[-*]\s+/, '- ') + '\n');
+        } else {
+          out.push(p.text + '\n\n');
+        }
+      }
+    }
+
+    // Native PowerPoint Tables
+    if (s.tables && s.tables.length > 0) {
+      for (const tbl of s.tables) {
+        if (!tbl.length) continue;
+        const line = (cells) => `| ${cells.map((c) => String(c ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim()).join(' | ')} |\n`;
+        let tableMd = line(tbl[0]);
+        if (tbl.length > 1) {
+          tableMd += `| ${tbl[0].map(() => '---').join(' | ')} |\n`;
+          for (const row of tbl.slice(1)) {
+            tableMd += line(row);
+          }
+        }
+        out.push(`\n${tableMd}\n`);
+      }
+    }
+
+    // SmartArt Diagrams
+    if (s.diagrams && s.diagrams.length > 0) {
+      for (const d of s.diagrams) {
+        if (!d.hierarchy || !d.hierarchy.length) continue;
+        out.push('\n');
+        for (const item of d.hierarchy) {
+          const indent = '  '.repeat(item.depth || 0);
+          out.push(`${indent}- ${item.text}\n`);
+        }
+        out.push('\n');
+      }
+    }
+
+    // Content Images: emit structural comment markers for diagrams and illustrations
+    if (s.images && s.images.length > 0) {
+      const contentImgs = s.images.filter((img) => img.isContent);
+      for (const img of contentImgs) {
+        const details = [];
+        if (img.widthPt != null && img.heightPt != null) {
+          details.push(`width: ${img.widthPt}pt, height: ${img.heightPt}pt`);
+        }
+        if (img.name) {
+          details.push(`name: "${img.name.replace(/"/g, "'")}"`);
+        }
+        const detailStr = details.length ? ` (${details.join(', ')})` : '';
+        out.push(`<!-- image: ${img.filename}${detailStr} -->\n\n`);
+      }
+    }
+
     out.push('\n');
-  });
+  }
+
   const markdown = out.join('').replace(/\n{3,}/g, '\n\n').trim();
-  return { markdown, pages, diagnostics: { headings, noiseRemoved: 0 } };
+  return {
+    markdown,
+    pages,
+    diagnostics: {
+      headings,
+      noiseRemoved: 0,
+      mediaInventory: structure.mediaInventory,
+    },
+  };
 }
 
 /* ────────────────────────────── TXT / MD ────────────────────────── */
@@ -261,8 +361,14 @@ export function chunkMarkdown(markdown, pages, { maxChars = 4000 } = {}) {
     const pageAtEntry = lastKnownPage; // page in effect BEFORE this chunk
     const markers = [...content.matchAll(/<!-- page:(\d+) -->/g)].map((m) => Number(m[1]));
     if (markers.length) lastKnownPage = markers[markers.length - 1];
-    if (content.trim().length < 20) return;
-    const key = content.slice(0, 200).toLowerCase();
+    // Do not drop short slides (< 20 chars) if they contain an image marker or slide heading
+    const hasImageMarker = content.includes('<!-- image:');
+    const isSlideHeading = /^## Slide \d+/m.test(content);
+    if (content.trim().length < 20 && !hasImageMarker && !isSlideHeading) return;
+
+    // Structure-aware deduplication:
+    // Avoid dropping slides that share a common template header by checking the full normalized content
+    const key = content.replace(/\s+/g, ' ').trim().toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
     // pageStart: this chunk's own leading marker if it opens with one;

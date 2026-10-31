@@ -1,12 +1,10 @@
 # StudyFlow — Current Project Status & Performance Matrix
 
-**Audit & Status Timestamp:** October 27, 2026  
+**Audit & Status Timestamp:** October 30, 2026  
 **Repository Path:** `c:\Users\gukan\.zcode\workspace\default`  
 **Active Branch:** `main`  
-**HEAD Commit:** `f6ddf95` (*Reconcile performance audits and implement high-impact generation fixes*)  
-**Git Working Tree:** Changes in documentation files only (`PROJECT_CONTEXT.md`, `CURRENT_STATUS.md`); no uncommitted application code changes.  
-**Test Suite Status:** 23 test files, 226 passed (226 total) in 6.40s (`npm test -w server`). Client build passes (1,685 modules transformed in 8.62s).  
-**Active Backend Runtime:** Express running on port 4000 (`/api/health` reports `{"ok":true,"service":"studyflow-api","db":"up"}`), PostgreSQL running on port 5432, 0 active generation jobs in database.
+**Test Suite Status:** 37 test files, 357 passed in server (`npm test -w server`). 7 test files, 41 passed in client (`npm test -w client`). Client production build passes cleanly (`vite build` in ~9.2s).  
+**Active Backend Runtime:** Express running on port 4000 (`/api/health` reports `{"ok":true,"service":"studyflow-api","db":"up"}`), PostgreSQL running on port 5432.
 
 ---
 
@@ -17,8 +15,8 @@
 | **User Authentication & Sessions** | **Implemented** | JWT httpOnly cookies, password hashing with bcrypt, session persistence in `server/src/routes/auth.js`. |
 | **Hierarchical Subject Tree** | **Implemented** | Recursive folder nesting with cycle detection up to 10 levels in `server/src/routes/subjects.js`. |
 | **Document Upload & Storage** | **Implemented** | Memory storage with magic-byte content sniffing (`detectKind`), local/S3 driver abstraction in `server/src/services/storage.js`. |
-| **Document Plain-Text Extraction** | **Implemented** | Extractors for PDF, DOCX, PPTX, TXT/MD in `server/src/services/extract/`. Scanned PDFs marked `NEEDS_OCR` honestly. |
-| **Markdown Document Preparation** | **Implemented** | Structure conversion, ATX headings, tables in DOCX, noise removal in PDF, embedded `<!-- page:N -->` markers, idempotent cache (`md-v1`), structure chunking with page carry-forward in `server/src/services/markdownPrep.js`. |
+| **Document Plain-Text & Structural Extraction** | **Implemented & Overhauled (Phase 2)** | OpenXML PPTX extractor using `fast-xml-parser` with canonical relationship ordering (`presentation.xml.rels`), geometry-aware slide title detection, placeholder gibberish suppression (`isPlaceholderGibberish`), native `<a:tbl>` table extraction, SmartArt diagram hierarchy extraction (`ppt/diagrams/data*.xml`), embedded media inventory with content vs decorative classification, DOCX styles & code block mapping, and image-heavy PPTX `needsOcr` detection in `server/src/services/extract/`. |
+| **Markdown Document Preparation** | **Implemented (md-v2)** | Structure conversion, ATX headings, tables in DOCX & PPTX, SmartArt hierarchical lists, `<!-- image: ... -->` structural comment markers, noise removal in PDF, embedded `<!-- page:N -->` markers, idempotent cache (`md-v2`), structure chunking with short-slide retention and structure-aware deduplication in `server/src/services/markdown.js` and `server/src/services/markdownPrep.js`. |
 | **Full-Text Search (FTS)** | **Implemented** | PostgreSQL `tsvector` + GIN index, `retrieveChunks` with ranking in `server/src/services/retrieval.js`. |
 | **Multi-Provider AI Settings** | **Implemented** | AES-256-GCM encryption at rest, multi-provider credentials preserved independently in `Settings.aiProviderConfigs`, connection tester in `server/src/services/settings.js`. |
 | **Asynchronous Job Queue** | **Implemented & Hardened** | `GenerationJob` lifecycle in PostgreSQL, client polling via `useJobs.js`, `AbortController` cancellation, worker fencing (`updateMany` on `RUNNING`), timing telemetry. |
@@ -31,6 +29,7 @@
 | **Document-Aware AI Tutor** | **Implemented** | FTS context retrieval, inline citations (`[S1]`), hallucinated reference dropping in `server/src/services/ai/tutor.js`. |
 | **AI Usage Telemetry & Analytics** | **Implemented** | Provider-reported token logging (input, output, reasoning), cost estimation, SQL aggregation, CSV export in `server/src/services/usage.js`. |
 | **Study Progress & Streaks** | **Implemented** | 14-day daily review activity buckets, consecutive review streak calculation, quiz score averages in `server/src/routes/progress.js`. |
+| **AI Model Question Paper Generator** | **Implemented** | Dual-source architecture: reference sample papers (Source B) analyzed for examination blueprint and mathematical marks rules (`ALL_COMPULSORY`, `INTERNAL_CHOICE` either/or, `N_OF_M`), study material markdown chunks (Source A) used to generate original grounded questions with section batching, deduplication, answer keys, marking schemes, interactive practice mode, text/markdown export, and formal print/PDF layout in `server/src/services/ai/patternAnalyzer.js`, `server/src/services/ai/modelPaper.js`, and `client/src/components/ModelPapersTab.jsx`. |
 | **OCR for Scanned PDFs** | **Unimplemented** | Intentionally not supported. Handled honestly via `NEEDS_OCR` status. |
 
 ---

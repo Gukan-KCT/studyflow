@@ -134,6 +134,25 @@ vi.mock('../src/lib/prisma.js', () => ({
   },
 }));
 
+// Stub the /models connectivity probe used by the two-stage connection test.
+// Permissive by default: reachable endpoint, model listed, auth accepted.
+vi.stubGlobal('fetch', vi.fn(async (url) => {
+  const u = String(url);
+  if (u.includes('/models')) {
+    if (u.includes('unreachable-host')) {
+      const err = new Error('fetch failed');
+      err.cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+      throw err;
+    }
+    if (u.includes('bad-auth-host')) {
+      return { ok: false, status: 401, json: async () => ({}) };
+    }
+    const listedModel = u.includes('missing-model') ? [] : [{ id: 'gemini-3.8-flash' }];
+    return { ok: true, status: 200, json: async () => ({ data: listedModel.map((id) => ({ id })) }) };
+  }
+  return { ok: true, status: 200, json: async () => ({}) };
+}));
+
 // Mock chatCompletion for lightweight connection testing
 vi.mock('../src/services/ai/provider.js', async (importOriginal) => {
   const actual = await importOriginal();
@@ -322,9 +341,9 @@ describe('AI Model Profiles & Global Active Selection Suite', () => {
 
       const testRes = await testProfile(USER_1, profile.id);
       expect(testRes.ok).toBe(true);
-      expect(testRes.status).toBe('CONNECTED');
+      expect(testRes.status).toBe('GENERATION_READY');
       expect(testRes.latencyMs).toBeGreaterThanOrEqual(0);
-      expect(testRes.profile.status).toBe('CONNECTED');
+      expect(testRes.profile.status).toBe('GENERATION_READY');
       expect(testRes.profile.lastTestError).toBeNull();
     });
 

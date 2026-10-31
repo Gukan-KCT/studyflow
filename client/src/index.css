@@ -21,3 +21,27 @@ body {
 :focus-visible {
   @apply outline-2 outline-offset-2 outline-indigo-500;
 }
+
+@media print {
+  body {
+    background: white !important;
+    color: black !important;
+  }
+  header, nav, aside, footer, .no-print, button, .tabs-container {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-paper {
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+  .page-break-avoid {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

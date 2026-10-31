@@ -14,6 +14,7 @@ import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
 import StudyGuideTab from '../components/StudyGuideTab.jsx';
 import TutorTab from '../components/TutorTab.jsx';
+import ModelPapersTab from '../components/ModelPapersTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
 } from '../components/ui.jsx';
@@ -26,6 +27,11 @@ const TAB_ALIASES = {
   summaries: 'summary',
   documents: 'content',
   document: 'content',
+  'model-paper': 'model-papers',
+  modelpapers: 'model-papers',
+  papers: 'model-papers',
+  paper: 'model-papers',
+  model_papers: 'model-papers',
 };
 
 function normalizeTab(raw) {
@@ -222,6 +228,7 @@ export default function DocumentPage() {
           { value: 'summary', label: 'Summaries', disabled: !isReady },
           { value: 'flashcards', label: 'Flashcards', disabled: !isReady },
           { value: 'quiz', label: 'Quizzes', disabled: !isReady },
+          { value: 'model-papers', label: 'Model Papers', disabled: !isReady },
           { value: 'tutor', label: 'AI Tutor', disabled: !isReady },
         ]}
       />
@@ -257,6 +264,7 @@ export default function DocumentPage() {
         {tab === 'summary' && isReady && <SummariesTab document={doc} />}
         {tab === 'flashcards' && isReady && <FlashcardsTab document={doc} />}
         {tab === 'quiz' && isReady && <QuizzesTab document={doc} />}
+        {tab === 'model-papers' && isReady && <ModelPapersTab document={doc} />}
         {tab === 'tutor' && isReady && (
           <TutorTab
             document={doc}

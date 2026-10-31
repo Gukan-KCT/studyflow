@@ -61,8 +61,12 @@ export async function extractDocument(buffer, ext) {
   } else if (kind === 'docx') {
     result = { kind, ...(await extractDocx(buffer)) };
   } else if (kind === 'pptx') {
-    const { pages, pageCount } = await extractPptx(buffer);
-    result = { kind, pages, pageCount, text: pages.map((p) => p.text).join('\n\n') };
+    const { pages, pageCount, metadata } = await extractPptx(buffer);
+    const text = pages.map((p) => p.text).join('\n\n');
+    const printable = text.replace(/\s/g, '');
+    const hasContentImages = (metadata?.mediaInventory?.contentImages ?? 0) > 0;
+    const needsOcr = (printable.length < 50 && hasContentImages) || printable.length === 0;
+    result = { kind, pages, pageCount, text, needsOcr, metadata };
   } else {
     result = { kind, ...(await extractTxt(buffer)) };
   }

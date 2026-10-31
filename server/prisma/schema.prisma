@@ -70,6 +70,10 @@ model User {
   quizShares   QuizShare[]
   studyGuides  StudyGuide[]
   aiModelProfiles AiModelProfile[]
+  samplePapers SampleQuestionPaper[]
+  blueprints   ExamBlueprint[]
+  modelPapers  ModelQuestionPaper[]
+  paperAttempts ModelPaperAttempt[]
 }
 
 // Persistent progressive study guide for a document. Sections are persisted
@@ -241,7 +245,7 @@ model AiModelProfile {
   isReasoning     Boolean   @default(false)
   isActive        Boolean   @default(false)
 
-  // Connection testing status: NOT_TESTED | TESTING | CONNECTED | DISCONNECTED | AUTH_FAILED | MODEL_UNAVAILABLE | CONFIG_INVALID
+  // Connection testing status: NOT_TESTED | TESTING | CONNECTED | GENERATION_READY | GENERATION_TEST_FAILED | DISCONNECTED | AUTH_FAILED | MODEL_UNAVAILABLE | CONFIG_INVALID
   status          String    @default("NOT_TESTED")
   lastTestedAt    DateTime?
   lastTestError   String?
@@ -309,6 +313,9 @@ model Document {
   markdown   DocumentMarkdown?
   studyGuide StudyGuide?
   generationJobs GenerationJob[]
+  samplePapers SampleQuestionPaper[]
+  blueprints   ExamBlueprint[]
+  modelPapers  ModelQuestionPaper[]
 
   @@index([userId, status, createdAt])
   @@index([userId, subjectId])
@@ -524,6 +531,7 @@ enum JobType {
   FLASHCARDS
   QUIZ
   STUDY_GUIDE
+  MODEL_PAPER
 }
 
 enum JobStatus {
@@ -605,4 +613,177 @@ model SharedQuizAttempt {
   @@index([shareId, finishedAt])
   @@index([quizId, finishedAt])
 }
+
+// Uploaded previous/sample question papers associated with a Document/Module.
+// Sample papers define the examination pattern (sections, questions, marks, choices, instructions).
+// Text extracted from sample papers is isolated from the study document's own knowledge chunks.
+model SampleQuestionPaper {
+  id               String   @id @default(uuid()) @db.Uuid
+  documentId       String   @db.Uuid
+  document         Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId           String   @db.Uuid
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  title            String
+  originalFilename String
+  storageKey       String   // server-generated key under storage root
+  mimeType         String
+  fileExt          String
+  sizeBytes        Int
+
+  status           String   @default("PENDING") // PENDING | READY | NEEDS_OCR | FAILED
+  errorMessage     String?
+  pageCount        Int?
+  charCount        Int?
+  extractedText    String?  @db.Text
+
+  analysisStatus   String   @default("NOT_ANALYZED") // NOT_ANALYZED | ANALYZING | ANALYZED | FAILED
+  analysisError    String?
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([documentId, userId])
+  @@index([userId, status])
+}
+
+// Structured examination blueprint derived from sample papers.
+// Represents the validated examination structure, sections, question counts, marks,
+// and optional-choice rules.
+model ExamBlueprint {
+  id                 String   @id @default(uuid()) @db.Uuid
+  documentId         String   @db.Uuid
+  document           Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId             String   @db.Uuid
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  title              String
+  version            Int      @default(1)
+  samplePaperIds     String[] @default([])
+
+  totalMarks         Int
+  durationMinutes    Int
+  instructions       String[] @default([])
+  sections           Json     // [{ sectionId, title, instructions, questionCount, attemptCount, marksPerQuestion, totalMarks, choiceRule, questionTypes, internalChoices }]
+  difficultyProfile  Json?    // { easyPercent, mediumPercent, hardPercent, cognitiveBreakdown }
+  topicDistribution  Json?    // [{ topic, weight, coveredInDocument }]
+
+  isApproved         Boolean  @default(false)
+  isCustomized       Boolean  @default(false)
+  validationStatus   String   @default("VALID") // VALID | WARNING | INVALID
+  validationErrors   String[] @default([])
+
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  modelPapers        ModelQuestionPaper[]
+
+  @@index([documentId, userId])
+  @@index([userId, isApproved])
+}
+
+// Generated model question paper based on an approved blueprint and grounded study material.
+model ModelQuestionPaper {
+  id                String         @id @default(uuid()) @db.Uuid
+  documentId        String         @db.Uuid
+  document          Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId            String         @db.Uuid
+  user              User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  blueprintId       String?        @db.Uuid
+  blueprint         ExamBlueprint? @relation(fields: [blueprintId], references: [id], onDelete: SetNull)
+
+  paperNumber       Int            @default(1)
+  title             String
+  durationMinutes   Int
+  totalMarks        Int
+  instructions      String[]       @default([])
+  blueprintSnapshot Json
+  sourceHash        String
+
+  status            String         @default("PENDING") // PENDING | GENERATING | COMPLETED | FAILED | CANCELLED
+  errorMessage      String?
+  generationJobId   String?        @db.Uuid
+  hasAnswerKey      Boolean        @default(true)
+
+  sections          ModelPaperSection[]
+  questions         ModelPaperQuestion[]
+  attempts          ModelPaperAttempt[]
+
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@index([documentId, userId, createdAt])
+  @@index([userId, status])
+}
+
+// Section breakdown of a model question paper.
+model ModelPaperSection {
+  id           String             @id @default(uuid()) @db.Uuid
+  paperId      String             @db.Uuid
+  paper        ModelQuestionPaper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  sectionKey   String
+  sectionTitle String
+  instructions String             @db.Text
+  idx          Int
+  totalMarks   Int
+  attemptCount Int
+  status       String             @default("PENDING") // PENDING | GENERATING | COMPLETED | FAILED
+
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  @@unique([paperId, sectionKey])
+  @@index([paperId, idx])
+}
+
+// Generated question within a model question paper.
+// Answer key and marking scheme are stored here but stripped from pre-submission student views.
+model ModelPaperQuestion {
+  id               String             @id @default(uuid()) @db.Uuid
+  paperId          String             @db.Uuid
+  paper            ModelQuestionPaper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  idx              Int
+  sectionKey       String             @default("default")
+  questionNumber   String             // e.g. "1", "2(a)", "11"
+  prompt           String             @db.Text
+  marks            Int
+  type             String             @default("SHORT_ANSWER") // MCQ | SHORT_ANSWER | ESSAY | NUMERICAL | COMPARISON | DEFINITION
+  options          Json?              // string[] for MCQ
+  correctIndex     Int?               // index for MCQ
+  isInternalChoice Boolean            @default(false)
+  choiceGroupId    String?            // links alternatives like 11(a) OR 11(b)
+  choiceLabel      String?            // e.g. "OR", "(a)", "(b)"
+  subQuestions     Json?              // [{ part: "a", prompt: "...", marks: 5 }]
+
+  answer           String?            @db.Text
+  markingScheme    String?            @db.Text
+  topicTags        String[]           @default([])
+
+  createdAt        DateTime           @default(now())
+
+  @@index([paperId, idx])
+  @@index([paperId, sectionKey])
+}
+
+// Optional practice mode attempt for a model question paper.
+model ModelPaperAttempt {
+  id          String             @id @default(uuid()) @db.Uuid
+  paperId     String             @db.Uuid
+  paper       ModelQuestionPaper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  userId      String             @db.Uuid
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  status      AttemptStatus      @default(IN_PROGRESS)
+  answers     Json?              // [{ questionId, answerText }]
+  score       Float?
+  startedAt   DateTime           @default(now())
+  finishedAt  DateTime?
+
+  @@index([paperId, userId])
+  @@index([userId, finishedAt])
+}
+
 

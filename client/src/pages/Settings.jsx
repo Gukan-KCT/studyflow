@@ -93,6 +93,18 @@ const STATUS_CONFIG = {
     icon: AlertCircle,
     badgeClass: 'bg-amber-50 text-amber-700 border border-amber-200',
   },
+  GENERATION_READY: {
+    label: 'Generation ready',
+    tone: 'green',
+    icon: CheckCircle2,
+    badgeClass: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+  },
+  GENERATION_TEST_FAILED: {
+    label: 'Generation test failed',
+    tone: 'amber',
+    icon: AlertCircle,
+    badgeClass: 'bg-amber-50 text-amber-700 border border-amber-200',
+  },
   DISCONNECTED: {
     label: 'Disconnected',
     tone: 'red',
@@ -373,7 +385,7 @@ export default function Settings() {
                 </div>
               )}
 
-              {activeProfile?.lastTestError && activeProfile.status !== 'CONNECTED' && (
+              {activeProfile?.lastTestError && !['CONNECTED', 'GENERATION_READY'].includes(activeProfile.status) && (
                 <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
                   <AlertCircle className="size-4 shrink-0 mt-0.5" />
                   <div>
@@ -463,7 +475,7 @@ export default function Settings() {
                             )}
                           </div>
 
-                          {p.lastTestError && p.status !== 'CONNECTED' && (
+                          {p.lastTestError && !['CONNECTED', 'GENERATION_READY'].includes(p.status) && (
                             <p className="mt-1 text-xs text-rose-600 bg-rose-50/60 rounded px-2 py-1 border border-rose-100">
                               {p.lastTestError}
                             </p>

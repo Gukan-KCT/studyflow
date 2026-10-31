@@ -18,9 +18,15 @@
     "migrate:deploy": "prisma migrate deploy --schema=server/prisma/schema.prisma",
     "db:studio": "prisma studio --schema=server/prisma/schema.prisma",
     "build": "npm run build -w client",
-    "test": "npm test -w server"
+    "test": "npm run test:all",
+    "test:all": "npm test -w server && npm test -w client",
+    "test:unit": "npm run test:unit -w server && npm run test:unit -w client",
+    "test:integration": "npm run test:integration -w server",
+    "test:e2e": "playwright test",
+    "test:coverage": "npm run test:coverage -w server && npm run test:coverage -w client"
   },
   "devDependencies": {
+    "@playwright/test": "^1.64.1",
     "concurrently": "^9.1.2",
     "embedded-postgres": "^17.9.0-beta.17"
   }

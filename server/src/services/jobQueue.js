@@ -4,6 +4,7 @@ import { generateSummary } from './ai/tasks.js';
 import { generateFlashcards } from './ai/flashcards.js';
 import { generateQuiz } from './ai/quiz.js';
 import { runStudyGuideGeneration } from './studyGuide.js';
+import { generateModelPaper } from './ai/modelPaper.js';
 import { prepareDocumentMarkdown } from './markdownPrep.js';
 import { notFound, forbidden } from '../errors.js';
 import { publishJobEvent } from './jobStream.js';
@@ -127,6 +128,24 @@ async function executeJob(job, signal) {
       result = { guideId: guide.id };
       timing = {
         ...guideResult?.timing,
+        queueWaitMs,
+        totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
+      };
+    } else if (type === 'MODEL_PAPER') {
+      await prepareDocumentMarkdown(documentId);
+      const paperResult = await generateModelPaper({
+        userId,
+        documentId,
+        blueprintId: params?.blueprintId,
+        paperNumber: params?.paperNumber || 1,
+        options: params?.options || {},
+        onProgress,
+        signal,
+        jobId,
+      });
+      result = { paperId: paperResult.id, questionCount: paperResult.questions?.length ?? 0 };
+      timing = {
+        ...paperResult?.timing,
         queueWaitMs,
         totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
       };
