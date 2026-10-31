@@ -16,10 +16,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: studyflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       NODE_ENV: test
       JWT_SECRET: ci-test-secret-long-enough-32-chars-at-least
       APP_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      DATABASE_URL: postgresql://test_user:test_password@localhost:5432/studyflow_test
+      TEST_DATABASE_URL: postgresql://test_user:test_password@localhost:5432/studyflow_test
 
     steps:
       - name: Checkout repository
@@ -28,7 +45,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install dependencies
@@ -37,13 +54,16 @@ jobs:
       - name: Generate Prisma Client
         run: npm run generate -w server
 
-      - name: Run Backend Unit Tests
+      - name: Run Prisma Migrations on Isolated Test Database
+        run: npx prisma migrate deploy --schema=server/prisma/schema.prisma
+
+      - name: Run Backend Unit Tests (In-Memory Mocks)
         run: npm run test:unit -w server
 
       - name: Run Frontend Unit & Component Tests
         run: npm run test:unit -w client
 
-      - name: Run Backend Integration Tests
+      - name: Run Backend Integration Tests (Real PostgreSQL 17)
         run: npm run test:integration -w server
 
       - name: Build Frontend Application
@@ -52,7 +72,7 @@ jobs:
       - name: Install Playwright Browsers
         run: npx playwright install --with-deps chromium
 
-      - name: Run Playwright E2E Smoke Tests
+      - name: Run Playwright E2E Tests
         run: npm run test:e2e
 
       - name: Upload Playwright Artifacts on Failure

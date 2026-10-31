@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import mammoth from 'mammoth';
 import { unzipSync, strFromU8 } from 'fflate';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { parsePptxStructure, isPlaceholderGibberish } from './extract/pptx.js';
+import { parsePptxStructure, isPlaceholderGibberish, decodeXmlEntities } from './extract/pptx.js';
 
 /**
  * Local document-to-Markdown preparation. No AI calls — pure extraction and
@@ -147,7 +147,8 @@ function htmlToMarkdown(html) {
     return `\n${out}\n`;
   });
   md = md.replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, '$1\n\n');
-  md = md.replace(/<[^>]+>/g, '');
+  md = md.replace(/<(?!!--)[^>]+>/g, '');
+  md = decodeXmlEntities(md);
   return md.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -221,7 +222,13 @@ function convertPptx(buffer) {
       for (const p of remainingParas) {
         if (!p.text || isPlaceholderGibberish(p.text)) continue;
         if (p.isBullet || /^(?:[•▪◦‣·]|[-*]|\d{1,2}[.)])\s/.test(p.text)) {
-          out.push(p.text.replace(/^[•▪◦‣·]\s*/, '- ').replace(/^[-*]\s+/, '- ') + '\n');
+          if (/^(?:[•▪◦‣·]|[-*])\s*/.test(p.text)) {
+            out.push(p.text.replace(/^[•▪◦‣·]\s*/, '- ').replace(/^[-*]\s*/, '- ') + '\n');
+          } else if (/^\d{1,2}[.)]\s/.test(p.text)) {
+            out.push(p.text + '\n');
+          } else {
+            out.push('- ' + p.text + '\n');
+          }
         } else {
           out.push(p.text + '\n\n');
         }
@@ -312,6 +319,9 @@ function convertTxt(buffer) {
 /* ─────────────────────── dispatch + structure chunks ─────────────────────── */
 
 export async function convertToMarkdown(buffer, fileExt) {
+  if (!buffer || buffer.length === 0) {
+    return { markdown: '', pages: [], diagnostics: { headings: 0, noiseRemoved: 0 } };
+  }
   if (fileExt === 'pdf') return convertPdf(buffer);
   if (fileExt === 'docx') return convertDocx(buffer);
   if (fileExt === 'pptx') return convertPptx(buffer);
@@ -342,9 +352,17 @@ export function chunkMarkdown(markdown, pages, { maxChars = 4000 } = {}) {
   let current = { heading: null, start: 0, lines: [] };
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^(#{1,6}) (.+)$/);
-    if (m && lines[i] !== undefined && i > 0) {
-      if (current.lines.some((l) => l.trim())) sections.push(current);
-      current = { heading: m[2].trim(), start: i, lines: [] };
+    if (m) {
+      const hasSubstantiveText = current.lines.some(
+        (l) => l.trim() && !/^\s*<!--\s*page:\d+\s*-->\s*$/.test(l)
+      );
+      if (hasSubstantiveText) {
+        sections.push(current);
+        current = { heading: m[2].trim(), start: i, lines: [] };
+      } else {
+        // Carry forward leading comments (e.g. <!-- page:1 -->) into this new section
+        current = { heading: m[2].trim(), start: i, lines: current.lines };
+      }
     } else {
       current.lines.push(lines[i]);
     }

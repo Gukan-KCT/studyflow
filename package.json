@@ -23,6 +23,7 @@
     "test:unit": "npm run test:unit -w server && npm run test:unit -w client",
     "test:integration": "npm run test:integration -w server",
     "test:e2e": "playwright test",
+    "test:ci": "npm run test:unit && npm run test:integration && npm run build && npm run test:e2e",
     "test:coverage": "npm run test:coverage -w server && npm run test:coverage -w client"
   },
   "devDependencies": {
