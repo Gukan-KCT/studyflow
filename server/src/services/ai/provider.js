@@ -299,11 +299,410 @@ function normalizeGeminiError(err, apiKey) {
   });
 }
 
-/** Combined message payload size in characters (no content stored). */
-function payloadChars(messages, system) {
+export const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
+
+export const MAX_IMAGE_PAYLOAD_BYTES = 10 * 1024 * 1024; // 10MB ceiling
+
+function parseImagePart(part, msgIdx, partIdx) {
+  let mimeType = 'image/png';
+  let data = '';
+  let byteLength = 0;
+
+  if (part.type === 'image') {
+    mimeType = part.mimeType || part.media_type || 'image/png';
+    if (Buffer.isBuffer(part.image)) {
+      if (part.image.length === 0) {
+        throw badRequest(`Message ${msgIdx} image part ${partIdx} contains an empty buffer`);
+      }
+      byteLength = part.image.length;
+      data = part.image.toString('base64');
+    } else if (typeof part.data === 'string') {
+      const cleanData = part.data.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      if (!cleanData) {
+        throw badRequest(`Message ${msgIdx} image part ${partIdx} contains empty base64 data`);
+      }
+      data = cleanData;
+      byteLength = Math.floor((cleanData.length * 3) / 4);
+    } else if (Buffer.isBuffer(part.data)) {
+      if (part.data.length === 0) {
+        throw badRequest(`Message ${msgIdx} image part ${partIdx} contains an empty buffer`);
+      }
+      byteLength = part.data.length;
+      data = part.data.toString('base64');
+    } else {
+      throw badRequest(`Message ${msgIdx} image part ${partIdx} missing valid image buffer or base64 data`);
+    }
+  } else if (part.type === 'image_url') {
+    const url = part.image_url?.url || part.url;
+    if (typeof url !== 'string' || !url.trim()) {
+      throw badRequest(`Message ${msgIdx} image_url part ${partIdx} missing url`);
+    }
+    const match = url.match(/^data:([^;]+);base64,(.+)$/);
+    if (match) {
+      mimeType = match[1];
+      data = match[2].trim();
+      byteLength = Math.floor((data.length * 3) / 4);
+    } else {
+      throw badRequest(`Message ${msgIdx} image_url part ${partIdx} only data URIs are currently supported`);
+    }
+  } else if (part.inlineData) {
+    mimeType = part.inlineData.mimeType || 'image/png';
+    data = (part.inlineData.data || '').trim();
+    if (!data) {
+      throw badRequest(`Message ${msgIdx} inlineData part ${partIdx} contains empty data`);
+    }
+    byteLength = Math.floor((data.length * 3) / 4);
+  }
+
+  const normMime = mimeType.toLowerCase();
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(normMime)) {
+    throw badRequest(`Invalid or unsupported image MIME type: "${mimeType}"`);
+  }
+  const finalMime = normMime === 'image/jpg' ? 'image/jpeg' : normMime;
+
+  if (byteLength > MAX_IMAGE_PAYLOAD_BYTES) {
+    throw badRequest(`Image payload exceeds maximum allowed size of 10MB (${Math.round(byteLength / 1024 / 1024)}MB)`);
+  }
+
+  return {
+    type: 'image',
+    mimeType: finalMime,
+    data,
+    byteLength,
+  };
+}
+
+function parseRawImageItem(img, msgIdx, imgIdx) {
+  let mimeType = 'image/png';
+  let data = '';
+  let byteLength = 0;
+
+  if (Buffer.isBuffer(img)) {
+    if (img.length === 0) {
+      throw badRequest(`Message ${msgIdx} image ${imgIdx} buffer is empty`);
+    }
+    byteLength = img.length;
+    data = img.toString('base64');
+  } else if (typeof img === 'string') {
+    const match = img.match(/^data:([^;]+);base64,(.+)$/);
+    if (match) {
+      mimeType = match[1];
+      data = match[2].trim();
+      byteLength = Math.floor((data.length * 3) / 4);
+    } else {
+      data = img.trim();
+      byteLength = Math.floor((data.length * 3) / 4);
+    }
+  } else if (img && typeof img === 'object') {
+    return parseImagePart({ type: 'image', ...img }, msgIdx, imgIdx);
+  } else {
+    throw badRequest(`Message ${msgIdx} image ${imgIdx} is invalid`);
+  }
+
+  const normMime = mimeType.toLowerCase();
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(normMime)) {
+    throw badRequest(`Invalid or unsupported image MIME type: "${mimeType}"`);
+  }
+  const finalMime = normMime === 'image/jpg' ? 'image/jpeg' : normMime;
+
+  if (byteLength > MAX_IMAGE_PAYLOAD_BYTES) {
+    throw badRequest(`Image payload exceeds maximum allowed size of 10MB`);
+  }
+
+  return {
+    type: 'image',
+    mimeType: finalMime,
+    data,
+    byteLength,
+  };
+}
+
+/**
+ * Normalizes messages into structured format supporting text and image parts.
+ * String content messages remain text-only and backwards-compatible.
+ */
+export function normalizeMultimodalMessages(messages) {
+  if (!Array.isArray(messages)) {
+    throw badRequest('Messages must be an array');
+  }
+
+  let totalImageBytes = 0;
+
+  return messages.map((m, msgIdx) => {
+    if (!m || typeof m !== 'object') {
+      throw badRequest(`Message at index ${msgIdx} is not a valid object`);
+    }
+
+    const role = m.role ?? 'user';
+    const hasImagesArray = Array.isArray(m.images) && m.images.length > 0;
+    const isContentArray = Array.isArray(m.content);
+
+    // Pure legacy/text message
+    if (!isContentArray && !hasImagesArray) {
+      if (typeof m.content !== 'string') {
+        throw badRequest(`Message at index ${msgIdx} content must be a string or array of parts`);
+      }
+      return {
+        role,
+        content: m.content,
+        isMultimodal: false,
+        parts: [{ type: 'text', text: m.content }],
+      };
+    }
+
+    // Multimodal message construction
+    const parts = [];
+
+    // Parse content if string or array
+    if (typeof m.content === 'string' && m.content.length > 0) {
+      parts.push({ type: 'text', text: m.content });
+    } else if (isContentArray) {
+      for (const [partIdx, part] of m.content.entries()) {
+        if (!part) {
+          throw badRequest(`Message ${msgIdx} content part ${partIdx} cannot be null or undefined`);
+        }
+        if (typeof part === 'string') {
+          parts.push({ type: 'text', text: part });
+        } else if (typeof part === 'object') {
+          if (part.type === 'text') {
+            if (typeof part.text !== 'string') {
+              throw badRequest(`Message ${msgIdx} text part ${partIdx} must contain a string`);
+            }
+            parts.push({ type: 'text', text: part.text });
+          } else if (part.type === 'image' || part.type === 'image_url' || part.inlineData) {
+            const parsedImage = parseImagePart(part, msgIdx, partIdx);
+            totalImageBytes += parsedImage.byteLength;
+            if (totalImageBytes > MAX_IMAGE_PAYLOAD_BYTES) {
+              throw badRequest('Total image payload exceeds 10MB limit');
+            }
+            parts.push(parsedImage);
+          } else {
+            throw badRequest(`Message ${msgIdx} content part ${partIdx} has unsupported type: "${part.type}"`);
+          }
+        } else {
+          throw badRequest(`Message ${msgIdx} content part ${partIdx} must be a string or object`);
+        }
+      }
+    } else if (m.content != null && typeof m.content !== 'string') {
+      throw badRequest(`Message at index ${msgIdx} content must be a string or array of parts`);
+    }
+
+    // Parse images array if present (e.g. Ollama or helper format)
+    if (hasImagesArray) {
+      for (const [imgIdx, img] of m.images.entries()) {
+        const parsedImage = parseRawImageItem(img, msgIdx, imgIdx);
+        totalImageBytes += parsedImage.byteLength;
+        if (totalImageBytes > MAX_IMAGE_PAYLOAD_BYTES) {
+          throw badRequest('Total image payload exceeds 10MB limit');
+        }
+        parts.push(parsedImage);
+      }
+    }
+
+    const hasImages = parts.some((p) => p.type === 'image');
+    return {
+      role,
+      content: isContentArray ? m.content : m.content ?? '',
+      isMultimodal: hasImages,
+      parts,
+    };
+  });
+}
+
+export function formatGeminiMultimodalContents(normalizedMessages) {
+  return normalizedMessages.map((m) => {
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    if (!m.isMultimodal) {
+      return {
+        role,
+        parts: [{ text: m.content }],
+      };
+    }
+    const parts = [];
+    for (const part of m.parts) {
+      if (part.type === 'text') {
+        parts.push({ text: part.text });
+      } else if (part.type === 'image') {
+        parts.push({
+          inlineData: {
+            mimeType: part.mimeType,
+            data: part.data,
+          },
+        });
+      }
+    }
+    return { role, parts };
+  });
+}
+
+export function formatAnthropicMultimodalMessages(normalizedMessages) {
+  return normalizedMessages.map((m) => {
+    if (!m.isMultimodal) {
+      return { role: m.role, content: m.content };
+    }
+    const content = [];
+    for (const part of m.parts) {
+      if (part.type === 'text') {
+        content.push({ type: 'text', text: part.text });
+      } else if (part.type === 'image') {
+        content.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: part.mimeType,
+            data: part.data,
+          },
+        });
+      }
+    }
+    return { role: m.role, content };
+  });
+}
+
+export function formatOpenAiMultimodalMessages(normalizedMessages, system) {
+  return [
+    ...(system ? [{ role: 'system', content: system }] : []),
+    ...normalizedMessages.map((m) => {
+      if (!m.isMultimodal) {
+        return { role: m.role, content: m.content };
+      }
+      const content = [];
+      for (const part of m.parts) {
+        if (part.type === 'text') {
+          content.push({ type: 'text', text: part.text });
+        } else if (part.type === 'image') {
+          content.push({
+            type: 'image_url',
+            image_url: {
+              url: `data:${part.mimeType};base64,${part.data}`,
+            },
+          });
+        }
+      }
+      return { role: m.role, content };
+    }),
+  ];
+}
+
+export function formatOllamaPayload({ model, messages, system, temperature, maxTokens }) {
+  const normalized = Array.isArray(messages) && messages[0]?.parts
+    ? messages
+    : normalizeMultimodalMessages(messages);
+
+  const nativeMessages = normalized.map((m) => {
+    if (!m.isMultimodal) {
+      return { role: m.role, content: m.content };
+    }
+    const text = m.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+    const images = m.parts.filter((p) => p.type === 'image').map((p) => p.data);
+    return {
+      role: m.role,
+      content: text,
+      ...(images.length > 0 ? { images } : {}),
+    };
+  });
+
+  return {
+    model,
+    stream: false,
+    messages: [
+      ...(system ? [{ role: 'system', content: system }] : []),
+      ...nativeMessages,
+    ],
+    options: {
+      temperature,
+      num_predict: maxTokens,
+    },
+  };
+}
+
+export function extractMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    let text = '';
+    for (const part of content) {
+      if (typeof part === 'string') {
+        text += part;
+      } else if (part?.type === 'text' && typeof part.text === 'string') {
+        text += part.text;
+      }
+    }
+    return text;
+  }
+  return '';
+}
+
+/** Combined message payload size in characters (strictly counts text characters, not base64 images). */
+export function payloadChars(messages, system) {
   let n = (system ?? '').length;
-  for (const m of messages ?? []) n += (m?.content ?? '').length;
+  for (const m of messages ?? []) {
+    if (!m) continue;
+    if (typeof m.content === 'string') {
+      n += m.content.length;
+    } else if (Array.isArray(m.content)) {
+      n += extractMessageText(m.content).length;
+    } else if (Array.isArray(m.parts)) {
+      for (const p of m.parts) {
+        if (p?.type === 'text' && typeof p.text === 'string') {
+          n += p.text.length;
+        }
+      }
+    }
+  }
   return n;
+}
+
+/** Telemetry helper to inspect image counts and approximate bytes without counting as text. */
+export function payloadImages(messages) {
+  let count = 0;
+  let totalBytes = 0;
+  for (const m of messages ?? []) {
+    if (!m) continue;
+    if (Array.isArray(m.images)) {
+      for (const img of m.images) {
+        count++;
+        if (Buffer.isBuffer(img)) {
+          totalBytes += img.length;
+        } else if (typeof img === 'string') {
+          const raw = img.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          totalBytes += Math.floor((raw.length * 3) / 4);
+        }
+      }
+    }
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part?.type === 'image' || part?.type === 'image_url' || part?.inlineData) {
+          count++;
+          if (part.type === 'image') {
+            if (Buffer.isBuffer(part.image)) {
+              totalBytes += part.image.length;
+            } else if (typeof part.data === 'string') {
+              totalBytes += Math.floor((part.data.length * 3) / 4);
+            }
+          } else if (part.type === 'image_url' && typeof (part.image_url?.url || part.url) === 'string') {
+            const raw = (part.image_url?.url || part.url).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+            totalBytes += Math.floor((raw.length * 3) / 4);
+          } else if (part.inlineData?.data) {
+            totalBytes += Math.floor((part.inlineData.data.length * 3) / 4);
+          }
+        }
+      }
+    } else if (Array.isArray(m.parts)) {
+      for (const part of m.parts) {
+        if (part?.type === 'image') {
+          count++;
+          totalBytes += part.byteLength || 0;
+        }
+      }
+    }
+  }
+  return { count, totalBytes };
 }
 
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
@@ -312,11 +711,9 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const payloadSize = payloadChars(messages, system);
-  const contents = messages.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const normalizedMessages = normalizeMultimodalMessages(messages);
+  const payloadSize = payloadChars(normalizedMessages, system);
+  const contents = formatGeminiMultimodalContents(normalizedMessages);
 
   // One retry, only for transient failures that answered QUICKLY. A slow
   // first attempt (stall that hit the deadline, late 503) surfaces its real
@@ -451,13 +848,16 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   if (!apiKey && !local) throw badRequest('No API key configured — add one in Settings');
   if (!model) throw badRequest('No model selected — pick one in Settings');
 
+  const normalizedMessages = normalizeMultimodalMessages(messages);
+
   if (provider === 'gemini') {
-    return geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal });
+    return geminiCompletion({ apiKey, model, baseUrl, messages: normalizedMessages, system, maxTokens, temperature, timeoutMs, json, meta, signal });
   }
 
   if (provider === 'anthropic') {
     const requestId = newRequestId();
     const startedAt = Date.now();
+    const anthropicMessages = formatAnthropicMultimodalMessages(normalizedMessages);
     try {
       const data = await fetchJson(`${baseUrl || 'https://api.anthropic.com'}/v1/messages`, {
         method: 'POST',
@@ -474,7 +874,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
           max_tokens: maxTokens,
           temperature,
           ...(system ? { system } : {}),
-          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+          messages: anthropicMessages,
         }),
       });
       const text = (data.content ?? [])
@@ -489,7 +889,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         latencyMs: Date.now() - startedAt,
         usage: extractUsage(provider, data?.usage),
         attemptNo: 1,
-        batchChars: payloadChars(messages, system),
+        batchChars: payloadChars(normalizedMessages, system),
       });
       const res = { text, model: data.model ?? model };
       const finishReason = data?.stop_reason;
@@ -511,7 +911,63 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         latencyMs: Date.now() - startedAt,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
         attemptNo: 1,
-        batchChars: payloadChars(messages, system),
+        batchChars: payloadChars(normalizedMessages, system),
+      });
+      throw err;
+    }
+  }
+
+  if (provider === 'ollama') {
+    const requestId = newRequestId();
+    const startedAt = Date.now();
+    const url = `${baseUrl || 'http://localhost:11434'}/api/chat`;
+    const ollamaPayload = formatOllamaPayload({
+      model,
+      messages: normalizedMessages,
+      system,
+      temperature,
+      maxTokens,
+    });
+    try {
+      const data = await fetchJson(url, {
+        method: 'POST',
+        providerLabel: 'Ollama',
+        timeoutMs,
+        signal,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(ollamaPayload),
+      });
+      const text = data.message?.content ?? '';
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        usage: extractUsage(provider, data),
+        attemptNo: 1,
+        batchChars: payloadChars(normalizedMessages, system),
+      });
+      const res = { text, model: data.model ?? model };
+      if (data.done_reason) {
+        Object.defineProperty(res, 'finishReason', {
+          value: data.done_reason,
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return res;
+    } catch (err) {
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof AiProviderError ? err : { kind: 'network' },
+        attemptNo: 1,
+        batchChars: payloadChars(normalizedMessages, system),
       });
       throw err;
     }
@@ -522,6 +978,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   // so the same client serves it — requests stay on the server.
   const label = provider === 'groq' ? 'Groq' : 'OpenAI-compatible provider';
   const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
+  const openAiMessages = formatOpenAiMultimodalMessages(normalizedMessages, system);
 
   const attempt = () =>
     fetchJson(url, {
@@ -542,10 +999,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         // consume the visible-answer budget.
         ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         ...(json ? { response_format: { type: 'json_object' } } : {}),
-        messages: [
-          ...(system ? [{ role: 'system', content: system }] : []),
-          ...messages.map((m) => ({ role: m.role, content: m.content })),
-        ],
+        messages: openAiMessages,
       }),
     });
 
@@ -593,7 +1047,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         latencyMs: Date.now() - attemptStarted,
         usage: extractUsage(provider, data?.usage),
         attemptNo,
-        batchChars: payloadChars(messages, system),
+        batchChars: payloadChars(normalizedMessages, system),
       });
       const res = { text, model: data.model ?? model };
       if (finishReason) {
@@ -618,7 +1072,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         latencyMs: elapsed,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
         attemptNo,
-        batchChars: payloadChars(messages, system),
+        batchChars: payloadChars(normalizedMessages, system),
       });
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
@@ -789,11 +1243,9 @@ async function geminiStreamCompletion({
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const payloadSize = payloadChars(messages, system);
-  const contents = messages.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const normalizedMessages = normalizeMultimodalMessages(messages);
+  const payloadSize = payloadChars(normalizedMessages, system);
+  const contents = formatGeminiMultimodalContents(normalizedMessages);
 
   const requestId = newRequestId();
   const startedAt = Date.now();
@@ -962,7 +1414,9 @@ async function streamAnthropic({
   const url = `${baseUrl || 'https://api.anthropic.com'}/v1/messages`;
   const requestId = newRequestId();
   const startedAt = Date.now();
-  const payloadSize = payloadChars(messages, system);
+  const normalizedMessages = normalizeMultimodalMessages(messages);
+  const payloadSize = payloadChars(normalizedMessages, system);
+  const anthropicMessages = formatAnthropicMultimodalMessages(normalizedMessages);
 
   const streamRes = await fetchStream(url, {
     method: 'POST',
@@ -980,7 +1434,7 @@ async function streamAnthropic({
       temperature,
       stream: true,
       ...(system ? { system } : {}),
-      messages: messages.map((m) => ({ role: m.role, content: m.content })),
+      messages: anthropicMessages,
     }),
   });
 
@@ -1100,7 +1554,9 @@ async function streamOpenAiStyle({
   const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
   const requestId = newRequestId();
   const startedAt = Date.now();
-  const payloadSize = payloadChars(messages, system);
+  const normalizedMessages = normalizeMultimodalMessages(messages);
+  const payloadSize = payloadChars(normalizedMessages, system);
+  const openAiMessages = formatOpenAiMultimodalMessages(normalizedMessages, system);
 
   const streamRes = await fetchStream(url, {
     method: 'POST',
@@ -1119,10 +1575,7 @@ async function streamOpenAiStyle({
       stream_options: { include_usage: true },
       ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       ...(json ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        ...(system ? [{ role: 'system', content: system }] : []),
-        ...messages.map((m) => ({ role: m.role, content: m.content })),
-      ],
+      messages: openAiMessages,
     }),
   });
 
