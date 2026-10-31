@@ -3,6 +3,11 @@ import mammoth from 'mammoth';
 import { unzipSync, strFromU8 } from 'fflate';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { parsePptxStructure, isPlaceholderGibberish, decodeXmlEntities } from './extract/pptx.js';
+import { renderPdfPage } from './extract/pdfRenderer.js';
+import { countPageImages } from './extract/pdf.js';
+import { recognizeImage, isDuplicateContent, fuseContent } from './ocr/index.js';
+import { OCR_CONFIG } from './ocr/config.js';
+import { logger } from '../logger.js';
 
 /**
  * Local document-to-Markdown preparation. No AI calls — pure extraction and
@@ -11,12 +16,12 @@ import { parsePptxStructure, isPlaceholderGibberish, decodeXmlEntities } from '.
  *   - `<!-- page:N -->` markers embedded at page/slide boundaries
  *   - `<!-- image: ... -->` structural comment markers for diagrams & content media
  *   - a page-offset map for citation lookups
- *   - diagnostics (sizes, headings, removed noise, media inventory)
+ *   - diagnostics (sizes, headings, removed noise, media inventory, OCR metrics)
  *
  * Bump CONVERTER_VERSION when conversion logic changes so cached results
  * regenerate; unchanged files with matching version are never reconverted.
  */
-export const CONVERTER_VERSION = 'md-v2';
+export const CONVERTER_VERSION = 'md-v3';
 
 export function contentHash(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -29,43 +34,109 @@ export function contentHash(buffer) {
  * items into lines, estimates the page's baseline font size, and marks larger
  * short lines as headings. Detects repeated headers/footers across pages and
  * strips them. Page markers keep citation references intact.
+ * Performs selective local OCR on scanned and hybrid pages.
  */
 async function convertPdf(buffer) {
   const doc = await getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, verbosity: 0 }).promise;
-  const pageLines = []; // [{lines: [{text, height}], base}]
+  const pageLines = []; // [{lines: [{text, height}], base, ocrText, isScannedPage, isHybrid}]
   const noiseCandidates = new Map(); // normalized line -> count
+  let pagesScanned = 0;
+  let pagesOcred = 0;
+  let ocrChars = 0;
+  let imagesOcred = 0;
 
   for (let p = 1; p <= doc.numPages; p++) {
     const page = await doc.getPage(p);
-    const content = await page.getTextContent();
-    const rows = new Map(); // y -> {text, height}
-    for (const item of content.items) {
-      if (typeof item.str !== 'string' || !item.str.trim()) continue;
-      const y = Math.round(item.transform[5]);
-      const cur = rows.get(y) ?? { text: '', height: 0 };
-      cur.text += item.str + (item.str.endsWith(' ') ? '' : ' ');
-      cur.height = Math.max(cur.height, Math.abs(item.transform[3]) || item.height || 10);
-      rows.set(y, cur);
-    }
-    page.cleanup();
-    const lines = [...rows.entries()].sort((a, b) => b[0] - a[0]).map(([, v]) => ({
-      text: v.text.replace(/\s+/g, ' ').trim(),
-      height: v.height,
-    })).filter((l) => l.text.length > 0);
+    let lines = [];
+    let base = 10;
+    let ocrText = null;
+    let isScannedPage = false;
+    let isHybrid = false;
 
-    // baseline font size = the most common rounded line height on the page
-    const freq = new Map();
-    for (const l of lines) freq.set(Math.round(l.height), (freq.get(Math.round(l.height)) ?? 0) + 1);
-    const base = [...freq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 10;
-    pageLines.push({ lines, base });
+    try {
+      const content = await page.getTextContent();
+      const rows = new Map(); // y -> {text, height}
+      for (const item of content.items) {
+        if (typeof item.str !== 'string' || !item.str.trim()) continue;
+        const y = Math.round(item.transform[5]);
+        const cur = rows.get(y) ?? { text: '', height: 0 };
+        cur.text += item.str + (item.str.endsWith(' ') ? '' : ' ');
+        cur.height = Math.max(cur.height, Math.abs(item.transform[3]) || item.height || 10);
+        rows.set(y, cur);
+      }
+      lines = [...rows.entries()].sort((a, b) => b[0] - a[0]).map(([, v]) => ({
+        text: v.text.replace(/\s+/g, ' ').trim(),
+        height: v.height,
+      })).filter((l) => l.text.length > 0);
 
-    // repeated header/footer candidates: first/last lines of each page
-    for (const l of [lines[0], lines[1], lines[lines.length - 1], lines[lines.length - 2]]) {
-      if (l && l.text.length > 0 && l.text.length < 100) {
-        const key = l.text.toLowerCase().replace(/\d+/g, '#');
+      const printableNative = lines.map((l) => l.text).join(' ').replace(/\s/g, '');
+
+      // Baseline font size = the most common rounded line height on the page
+      const freq = new Map();
+      for (const l of lines) freq.set(Math.round(l.height), (freq.get(Math.round(l.height)) ?? 0) + 1);
+      base = [...freq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 10;
+
+      // Repeated header/footer candidates: unique first/last lines of each page
+      const pageCandidates = new Set();
+      for (const l of [lines[0], lines[1], lines[lines.length - 1], lines[lines.length - 2]]) {
+        if (l && l.text.length > 0 && l.text.length < 100) {
+          pageCandidates.add(l.text.toLowerCase().replace(/\d+/g, '#'));
+        }
+      }
+      for (const key of pageCandidates) {
         noiseCandidates.set(key, (noiseCandidates.get(key) ?? 0) + 1);
       }
+
+      // Check for scanned or hybrid page requiring OCR
+      if (OCR_CONFIG.enabled && pagesOcred < OCR_CONFIG.maxPagesPerDoc) {
+        let hasImage = false;
+        try {
+          const ops = await page.getOperatorList();
+          hasImage = countPageImages(ops) > 0;
+        } catch {
+          hasImage = printableNative.length < 20;
+        }
+
+        if (printableNative.length < 20 && hasImage) {
+          pagesScanned++;
+          try {
+            const { imageBuffer } = await renderPdfPage(page);
+            const ocrRes = await recognizeImage(imageBuffer, { sourceType: 'scanned-page' });
+            if (ocrRes.accepted && ocrRes.text.trim()) {
+              ocrText = ocrRes.text.trim();
+              isScannedPage = true;
+              pagesOcred++;
+              imagesOcred++;
+              ocrChars += ocrText.length;
+            }
+          } catch (ocrErr) {
+            logger.warn('PDF scanned-page OCR failed', { page: p, error: ocrErr.message });
+          }
+        } else if (printableNative.length >= 20 && printableNative.length < 400 && hasImage) {
+          try {
+            const { imageBuffer } = await renderPdfPage(page);
+            const ocrRes = await recognizeImage(imageBuffer, { sourceType: 'hybrid-page' });
+            if (ocrRes.accepted && ocrRes.text.trim()) {
+              const rawOcr = ocrRes.text.trim();
+              const nativeStr = lines.map((l) => l.text).join('\n');
+              if (!isDuplicateContent(nativeStr, rawOcr)) {
+                ocrText = rawOcr;
+                isHybrid = true;
+                pagesOcred++;
+                imagesOcred++;
+                ocrChars += ocrText.length;
+              }
+            }
+          } catch (ocrErr) {
+            logger.warn('PDF hybrid-page OCR failed', { page: p, error: ocrErr.message });
+          }
+        }
+      }
+    } finally {
+      page.cleanup();
     }
+
+    pageLines.push({ lines, base, ocrText, isScannedPage, isHybrid });
   }
   await doc.destroy();
 
@@ -82,7 +153,15 @@ async function convertPdf(buffer) {
   for (let p = 0; p < pageCount; p++) {
     pages.push({ page: p + 1, offset: out.length });
     out.push(`<!-- page:${p + 1} -->\n`);
-    const { lines, base } = pageLines[p];
+    const pageData = pageLines[p];
+
+    if (pageData.isScannedPage && pageData.ocrText) {
+      out.push('<!-- OCR source: scanned-page -->\n\n');
+      out.push(pageData.ocrText + '\n\n');
+      continue;
+    }
+
+    const { lines, base } = pageData;
     let inList = false;
     for (const line of lines) {
       if (isNoise(line.text)) { noiseRemoved++; continue; }
@@ -102,17 +181,32 @@ async function convertPdf(buffer) {
       }
     }
     out.push('\n');
+
+    if (pageData.isHybrid && pageData.ocrText) {
+      out.push('<!-- OCR source: embedded-image -->\n**Text recovered from image:**\n\n' + pageData.ocrText + '\n\n');
+    }
   }
 
   const markdown = out.join('').replace(/\n{3,}/g, '\n\n').trim();
-  return { markdown, pages, diagnostics: { headings, noiseRemoved } };
+  return {
+    markdown,
+    pages,
+    diagnostics: {
+      headings,
+      noiseRemoved,
+      pagesScanned,
+      pagesOcred,
+      imagesOcred,
+      ocrChars,
+    },
+  };
 }
 
 /* ────────────────────────────── DOCX ────────────────────────────── */
 
 const escapeMd = (s) => String(s ?? '').replace(/([\\`*_{}[\]()#+!|-])/g, '\\$1');
 
-function htmlToMarkdown(html) {
+function htmlToMarkdown(html, ocrRecoveries = new Map()) {
   let md = String(html);
   md = md.replace(/<br\s*\/?>/gi, '  \n');
   md = md.replace(/<(h[1-6])[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, inner) => {
@@ -126,9 +220,30 @@ function htmlToMarkdown(html) {
   // Inline code: <code>...</code>
   md = md.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, '`$1`');
   // Images: <img ... />
-  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*alt="([^"]*)"[^>]*\/?>/gi, '<!-- image: $1 ($2) -->\n\n');
-  md = md.replace(/<img[^>]*alt="([^"]*)"[^>]*src="([^"]*)"[^>]*\/?>/gi, '<!-- image: $2 ($1) -->\n\n');
-  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*\/?>/gi, '<!-- image: $1 -->\n\n');
+  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*alt="([^"]*)"[^>]*\/?>/gi, (_, src, alt) => {
+    const ocr = ocrRecoveries.get(src);
+    const comment = `<!-- image: ${src} (${alt}) -->\n\n`;
+    if (ocr) {
+      return `${comment}**Text recovered from image:**\n\n${ocr}\n\n`;
+    }
+    return comment;
+  });
+  md = md.replace(/<img[^>]*alt="([^"]*)"[^>]*src="([^"]*)"[^>]*\/?>/gi, (_, alt, src) => {
+    const ocr = ocrRecoveries.get(src);
+    const comment = `<!-- image: ${src} (${alt}) -->\n\n`;
+    if (ocr) {
+      return `${comment}**Text recovered from image:**\n\n${ocr}\n\n`;
+    }
+    return comment;
+  });
+  md = md.replace(/<img[^>]*src="([^"]*)"[^>]*\/?>/gi, (_, src) => {
+    const ocr = ocrRecoveries.get(src);
+    const comment = `<!-- image: ${src} -->\n\n`;
+    if (ocr) {
+      return `${comment}**Text recovered from image:**\n\n${ocr}\n\n`;
+    }
+    return comment;
+  });
 
   md = md.replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**');
   md = md.replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, '*$2*');
@@ -154,6 +269,10 @@ function htmlToMarkdown(html) {
 
 async function convertDocx(buffer) {
   let imageCount = 0;
+  let imagesOcred = 0;
+  let ocrChars = 0;
+  const ocrRecoveries = new Map();
+
   const { value } = await mammoth.convertToHtml(
     { buffer },
     {
@@ -168,23 +287,53 @@ async function convertDocx(buffer) {
         "p[style-name='Source Code'] => pre > code:fresh",
         "r[style-name='Code Char'] => code",
       ],
-      convertImage: mammoth.images.imgElement((element) => {
+      convertImage: mammoth.images.imgElement(async (element) => {
         imageCount++;
-        return element.read('base64').then(() => ({
-          src: `docx_media_image_${imageCount}.${element.contentType.split('/')[1] || 'png'}`,
-          alt: `Figure ${imageCount}`,
-        }));
+        const ext = element.contentType.split('/')[1] || 'png';
+        const src = `docx_media_image_${imageCount}.${ext}`;
+        const alt = `Figure ${imageCount}`;
+
+        if (OCR_CONFIG.enabled && imagesOcred < OCR_CONFIG.maxImagesPerDoc) {
+          try {
+            const base64Str = await element.read('base64');
+            const imgBuf = Buffer.from(base64Str, 'base64');
+            // Ignore tiny decorative icons/bullets (< 2KB)
+            if (imgBuf.length >= 2000) {
+              const ocrRes = await recognizeImage(imgBuf, { sourceType: 'docx-image' });
+              if (ocrRes.accepted && ocrRes.text.trim()) {
+                const recovered = ocrRes.text.trim();
+                ocrRecoveries.set(src, recovered);
+                imagesOcred++;
+                ocrChars += recovered.length;
+              }
+            }
+          } catch (ocrErr) {
+            logger.warn('DOCX image OCR failed in convertDocx', { imageCount, error: ocrErr.message });
+          }
+        }
+
+        return { src, alt };
       }),
     }
   );
-  const markdown = htmlToMarkdown(value);
+  const markdown = htmlToMarkdown(value, ocrRecoveries);
   const headings = (markdown.match(/^#{1,6} /gm) ?? []).length;
-  return { markdown, pages: [], diagnostics: { headings, noiseRemoved: 0, imageCount } };
+  return {
+    markdown,
+    pages: [],
+    diagnostics: {
+      headings,
+      noiseRemoved: 0,
+      imageCount,
+      imagesOcred,
+      ocrChars,
+    },
+  };
 }
 
 /* ────────────────────────────── PPTX ────────────────────────────── */
 
-function convertPptx(buffer) {
+async function convertPptx(buffer) {
   const structure = parsePptxStructure(buffer);
   if (!structure.slides.length) {
     throw new Error('No slides found in the PowerPoint file');
@@ -193,6 +342,8 @@ function convertPptx(buffer) {
   const out = [];
   const pages = [];
   let headings = 0;
+  let imagesOcred = 0;
+  let ocrChars = 0;
 
   for (const s of structure.slides) {
     pages.push({ page: s.page, offset: out.length });
@@ -264,7 +415,7 @@ function convertPptx(buffer) {
       }
     }
 
-    // Content Images: emit structural comment markers for diagrams and illustrations
+    // Content Images: emit structural comment markers for diagrams and illustrations, plus OCR recovered text
     if (s.images && s.images.length > 0) {
       const contentImgs = s.images.filter((img) => img.isContent);
       for (const img of contentImgs) {
@@ -277,6 +428,22 @@ function convertPptx(buffer) {
         }
         const detailStr = details.length ? ` (${details.join(', ')})` : '';
         out.push(`<!-- image: ${img.filename}${detailStr} -->\n\n`);
+
+        if (OCR_CONFIG.enabled && img.buffer && imagesOcred < OCR_CONFIG.maxImagesPerDoc) {
+          try {
+            const ocr = await recognizeImage(img.buffer, { sourceType: 'slide-image' });
+            if (ocr.accepted && ocr.text.trim()) {
+              const text = ocr.text.trim();
+              if (!isPlaceholderGibberish(text) && !isDuplicateContent(s.rawText, text)) {
+                out.push(`**Text recovered from image:**\n\n${text}\n\n`);
+                imagesOcred++;
+                ocrChars += text.length;
+              }
+            }
+          } catch (ocrErr) {
+            logger.warn('Slide image OCR failed in convertPptx', { slide: s.page, file: img.filename, error: ocrErr.message });
+          }
+        }
       }
     }
 
@@ -291,6 +458,8 @@ function convertPptx(buffer) {
       headings,
       noiseRemoved: 0,
       mediaInventory: structure.mediaInventory,
+      imagesOcred,
+      ocrChars,
     },
   };
 }

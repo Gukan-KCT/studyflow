@@ -293,8 +293,8 @@ describe('Phase 2 — Native PPTX and DOCX Extraction Suite', () => {
   });
 
   describe('8. Markdown Preparation, Chunking & Versioning Safeguards', () => {
-    it('exports md-v2 CONVERTER_VERSION and retains short slides with images/headings', () => {
-      expect(CONVERTER_VERSION).toBe('md-v2');
+    it('exports active CONVERTER_VERSION (md-v3) and retains short slides with images/headings', () => {
+      expect(CONVERTER_VERSION).toBe('md-v3');
 
       const md = `<!-- page:1 -->
 ## Slide 1: Short
@@ -397,7 +397,7 @@ Content on tree traversal algorithms.`;
       expect(markdown).toContain('## Slide 16: Tree -Terminology');
       expect(markdown).toContain('<!-- image: image14.png');
       expect(markdown).not.toContain('JHKCNSDFMVDGHJHBJHGB');
-    });
+    }, 20000);
   });
 
   describe('10. Live Verification on Presentation with Tables & SmartArt (UNIT 3 PPT 1.pptx)', () => {
@@ -431,6 +431,6 @@ Content on tree traversal algorithms.`;
       expect(markdown).toContain('    - Before Execution');
       expect(markdown).toContain('  - Run time error');
       expect(markdown).toContain('    - After Execution');
-    });
+    }, 20000);
   });
 });

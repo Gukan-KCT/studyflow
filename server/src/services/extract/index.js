@@ -1,7 +1,9 @@
 import { extractPdf } from './pdf.js';
 import { extractDocx } from './docx.js';
-import { extractPptx } from './pptx.js';
+import { extractPptx, parsePptxStructure, isPlaceholderGibberish } from './pptx.js';
 import { extractTxt } from './txt.js';
+import { recognizeImage } from '../ocr/index.js';
+import { OCR_CONFIG } from '../ocr/config.js';
 import { unprocessable } from '../../errors.js';
 
 export const SUPPORTED_EXTENSIONS = ['pdf', 'docx', 'pptx', 'txt', 'md'];
@@ -62,10 +64,39 @@ export async function extractDocument(buffer, ext) {
     result = { kind, ...(await extractDocx(buffer)) };
   } else if (kind === 'pptx') {
     const { pages, pageCount, metadata } = await extractPptx(buffer);
-    const text = pages.map((p) => p.text).join('\n\n');
-    const printable = text.replace(/\s/g, '');
+    let text = pages.map((p) => p.text).join('\n\n');
+    let printable = text.replace(/\s/g, '');
     const hasContentImages = (metadata?.mediaInventory?.contentImages ?? 0) > 0;
-    const needsOcr = (printable.length < 50 && hasContentImages) || printable.length === 0;
+
+    if (printable.length < 50 && hasContentImages && OCR_CONFIG.enabled) {
+      try {
+        const structure = parsePptxStructure(buffer);
+        let ocredCount = 0;
+        for (const s of structure.slides) {
+          const contentImgs = (s.images || []).filter((i) => i.isContent && i.buffer);
+          for (const img of contentImgs) {
+            if (ocredCount >= OCR_CONFIG.maxImagesPerDoc) break;
+            const ocr = await recognizeImage(img.buffer, { sourceType: 'slide-image' });
+            if (ocr.accepted && ocr.text.trim()) {
+              const ocrText = ocr.text.trim();
+              if (!isPlaceholderGibberish(ocrText)) {
+                const targetPage = pages.find((p) => p.page === s.page);
+                if (targetPage) {
+                  targetPage.text = targetPage.text ? `${targetPage.text}\n\n${ocrText}` : ocrText;
+                }
+                ocredCount++;
+              }
+            }
+          }
+        }
+        text = pages.map((p) => p.text).join('\n\n');
+        printable = text.replace(/\s/g, '');
+      } catch {
+        // Fall back to native check
+      }
+    }
+
+    const needsOcr = printable.length < 20 || (printable.length < 50 && !OCR_CONFIG.enabled && hasContentImages);
     result = { kind, pages, pageCount, text, needsOcr, metadata };
   } else {
     result = { kind, ...(await extractTxt(buffer)) };

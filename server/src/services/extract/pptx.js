@@ -582,9 +582,9 @@ export function parsePptxStructure(buffer) {
       // Classify decorative vs content image
       const freq = imageSlideFrequency.get(mediaPath) || 1;
       const isTemplateLogo = freq >= templateThreshold;
-      const isSmallIcon = (widthPt != null && widthPt < 90) || (heightPt != null && heightPt < 90) || sizeBytes < 6000;
+      const isSmallIcon = ((widthPt != null && widthPt < 90) || (heightPt != null && heightPt < 90)) && sizeBytes < 10000;
       const isDecorative = isTemplateLogo || isSmallIcon;
-      const isContent = !isDecorative && sizeBytes >= 10000;
+      const isContent = !isDecorative && (sizeBytes >= 10000 || (widthPt != null && widthPt >= 120 && heightPt != null && heightPt >= 80 && sizeBytes >= 2000));
 
       if (isContent) totalContentImages++;
       else totalDecorativeImages++;
@@ -604,6 +604,7 @@ export function parsePptxStructure(buffer) {
         altText: pic.desc,
         isDecorative,
         isContent,
+        buffer: mediaFileBuf ? Buffer.from(mediaFileBuf) : null,
       });
     }
 
@@ -631,6 +632,7 @@ export function parsePptxStructure(buffer) {
           yPt: null,
           isDecorative,
           isContent: !isDecorative,
+          buffer: files[mediaPath] ? Buffer.from(files[mediaPath]) : null,
         });
       }
     }

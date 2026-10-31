@@ -81,6 +81,10 @@ export async function prepareDocumentMarkdown(documentId) {
       chunks: chunks.length,
       headings: conv.headings,
       noiseRemoved: conv.noiseRemoved,
+      pagesScanned: conv.pagesScanned || 0,
+      pagesOcred: conv.pagesOcred || 0,
+      imagesOcred: conv.imagesOcred || 0,
+      ocrChars: conv.ocrChars || 0,
       elapsedMs: Date.now() - startedAt,
     });
     return { cached: false, row };
