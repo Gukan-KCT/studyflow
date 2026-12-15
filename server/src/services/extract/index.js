@@ -115,3 +115,14 @@ export async function extractDocument(buffer, ext) {
   }
   return { ...result, charCount };
 }
+
+export {
+  harvestDocumentImages,
+  harvestPptxImages,
+  harvestDocxImages,
+  harvestPdfImages,
+  computeImageHash,
+  parseImageDimensions,
+  tokenizeOcrText,
+} from './inventory.js';
+

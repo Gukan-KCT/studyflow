@@ -5,6 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
+    host: true,
     port: 5173,
     // Dev-only: allow the Vite dev server to serve requests arriving through an
     // HTTPS tunnel (e.g. trycloudflare.com) so share links work externally.
@@ -13,7 +14,7 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:4000',
+        target: process.env.VITE_API_URL || `http://localhost:${process.env.PORT || 4000}`,
         changeOrigin: true,
       },
     },
