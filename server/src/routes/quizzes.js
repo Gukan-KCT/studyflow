@@ -5,7 +5,9 @@ import { config } from '../config.js';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
-import { notFound, unprocessable, badRequest } from '../errors.js';
+import { AppError, notFound } from '../errors.js';
+import { logger } from '../logger.js';
+import { AiProviderError } from '../services/ai/provider.js';
 import { generateQuiz, gradeShortAnswer, isExactAnswerMatch } from '../services/ai/quiz.js';
 import { enqueueJob } from '../services/jobQueue.js';
 
@@ -31,6 +33,8 @@ export function normalizeGiven(value) {
 }
 
 export function gradeMcq(question, given) {
+  // Number('') and Number(null) are 0, which would count a blank as option A
+  if (given == null || String(given).trim() === '') return { correct: false, points: 0 };
   const idx = Number(given);
   if (!Number.isInteger(idx) || idx < 0 || idx >= (question.options?.length ?? 0)) {
     return { correct: false, points: 0 };
@@ -56,14 +60,14 @@ quizzesRouter.get('/quizzes', async (req, res, next) => {
         id: true, title: true, documentId: true,
         document: { select: { id: true, title: true } },
         createdAt: true,
-        _count: { select: { questions: true, attempts: true } },
-        attempts: { orderBy: { finishedAt: 'desc' }, take: 1, select: { score: true, finishedAt: true, status: true } },
+        _count: { select: { questions: true, attempts: { where: { status: 'COMPLETED' } } } },
+        attempts: { where: { status: 'COMPLETED' }, orderBy: { finishedAt: 'desc' }, take: 1, select: { score: true } },
       },
     });
     res.json({
       quizzes: quizzes.map((q) => ({
         ...q,
-        lastScore: q.attempts[0]?.status === 'COMPLETED' ? q.attempts[0]?.score ?? null : null,
+        lastScore: q.attempts[0]?.score ?? null,
         attempts: undefined,
       })),
     });
@@ -137,7 +141,113 @@ quizzesRouter.post('/quizzes/:id/attempts', async (req, res, next) => {
 });
 
 
-/** Submit answers, grade MCQs locally + short answers via AI, complete the attempt. */
+/**
+ * While grading is unfinished, an attempt stores `{ submitted, graded }`; once
+ * completed it stores the graded array. Clients always get the graded array.
+ */
+function publicAttempt({ quiz, ...attempt }) {
+  const saved = attempt.answers;
+  if (attempt.status === 'COMPLETED' || !saved || Array.isArray(saved)) return attempt;
+  return { ...attempt, answers: saved.graded ?? [], gradingIncomplete: true };
+}
+
+/** Attempts being graded now, so a repeated submit waits instead of grading twice. */
+const gradingInProgress = new Map();
+
+async function gradeAttempt(attempt, freshAnswers) {
+  // Answers already submitted win: their results may have been shown.
+  const saved = attempt.answers && !Array.isArray(attempt.answers) ? attempt.answers : null;
+  const submitted = saved?.submitted ?? freshAnswers;
+  const earlier = new Map((saved?.graded ?? []).map((g) => [g.questionId, g]));
+
+  // Save the answers before grading, so a provider failure cannot lose them.
+  const { count } = await prisma.quizAttempt.updateMany({
+    where: { id: attempt.id, status: 'IN_PROGRESS' },
+    data: { answers: { submitted, graded: saved?.graded ?? [] } },
+  });
+  if (count === 0) {
+    // Completed by another request in the meantime: never overwrite that result
+    return { attempt: publicAttempt(await prisma.quizAttempt.findUnique({ where: { id: attempt.id } })) };
+  }
+
+  let failure = null;
+  const graded = await Promise.all(
+    attempt.quiz.questions.map(async (q) => {
+      const given = normalizeGiven(submitted[q.id]);
+      const item = {
+        questionId: q.id,
+        type: q.type,
+        prompt: q.prompt,
+        given,
+        correct: false,
+        points: 0,
+        maxPoints: 1,
+        ...(q.type === 'MCQ' ? { correctIndex: q.correctIndex } : { referenceAnswer: q.referenceAnswer }),
+        explanation: q.explanation ?? null,
+      };
+      if (!given) return { ...item, feedback: 'No answer provided' };
+      if (q.type === 'MCQ') {
+        const { correct, points } = gradeMcq(q, given);
+        return { ...item, correct, points, feedback: correct ? 'Correct.' : (q.explanation ?? 'Incorrect.') };
+      }
+      if (isExactAnswerMatch(given, q.referenceAnswer)) {
+        return { ...item, correct: true, points: 1, feedback: 'Correct. Matches reference answer.' };
+      }
+      const previous = earlier.get(q.id);
+      if (previous && !previous.gradePending) return previous;
+      try {
+        const { score, feedback } = await gradeShortAnswer({
+          userId: attempt.userId,
+          prompt: q.prompt,
+          referenceAnswer: q.referenceAnswer,
+          given,
+        });
+        return { ...item, correct: score >= 1, points: score, feedback };
+      } catch (err) {
+        failure = failure ?? err;
+        logger.warn('quiz AI grading failed', {
+          attemptId: attempt.id,
+          questionId: q.id,
+          kind: err?.kind ?? 'unknown',
+          status: err?.status ?? null,
+        });
+        return { ...item, gradePending: true, feedback: 'Not graded yet — your answer is saved.' };
+      }
+    })
+  );
+
+  if (failure) {
+    const updated = await prisma.quizAttempt.update({
+      where: { id: attempt.id },
+      data: { answers: { submitted, graded } },
+    });
+    // Only provider and app errors carry messages meant for users
+    const reason = failure instanceof AiProviderError || failure instanceof AppError ? ` Reason: ${failure.message}` : '';
+    return {
+      attempt: publicAttempt(updated),
+      gradingIncomplete: true,
+      message: `Your answers are saved, but the AI could not grade all of them.${reason}`,
+    };
+  }
+
+  const points = graded.reduce((sum, g) => sum + g.points, 0);
+  const updated = await prisma.quizAttempt.update({
+    where: { id: attempt.id },
+    data: {
+      status: 'COMPLETED',
+      correctCount: graded.filter((g) => g.correct).length,
+      score: graded.length > 0 ? Math.round((points / graded.length) * 1000) / 10 : 0,
+      answers: graded,
+      finishedAt: new Date(),
+    },
+  });
+  return { attempt: publicAttempt(updated) };
+}
+
+/**
+ * Submit answers: MCQs are graded locally, short answers via AI. If the AI
+ * fails, everything else is kept and submitting again finishes the grading.
+ */
 quizzesRouter.post('/attempts/:id/submit', aiLimiter, async (req, res, next) => {
   try {
     const attempt = await prisma.quizAttempt.findUnique({
@@ -145,110 +255,16 @@ quizzesRouter.post('/attempts/:id/submit', aiLimiter, async (req, res, next) => 
       include: { quiz: { include: { questions: { orderBy: { idx: 'asc' } } } } },
     });
     if (!attempt || attempt.userId !== req.user.id) throw notFound('Attempt not found');
-    if (attempt.status === 'COMPLETED') throw badRequest('This attempt was already submitted');
+    // Submitting twice returns the saved result (e.g. after a browser timeout)
+    if (attempt.status === 'COMPLETED') return res.json({ attempt: publicAttempt(attempt) });
 
-    const givenMap = z.record(z.string()).parse(req.body?.answers ?? {});
-
-    const graded = [];
-    let points = 0;
-    let maxPoints = 0;
-    const aiTasks = [];
-
-    for (const q of attempt.quiz.questions) {
-      const given = normalizeGiven(givenMap[q.id]);
-      maxPoints += 1;
-      if (q.type === 'MCQ') {
-        const { correct, points: p } = gradeMcq(q, given);
-        points += p;
-        graded.push({
-          questionId: q.id,
-          type: q.type,
-          prompt: q.prompt,
-          given,
-          correct,
-          points: p,
-          maxPoints: 1,
-          correctIndex: q.correctIndex,
-          explanation: q.explanation ?? null,
-          feedback: correct ? 'Correct.' : (q.explanation ?? 'Incorrect.'),
-        });
-      } else {
-        // SHORT_ANSWER: Deterministic fast-paths first
-        if (!given) {
-          graded.push({
-            questionId: q.id,
-            type: q.type,
-            prompt: q.prompt,
-            given: '',
-            correct: false,
-            points: 0,
-            maxPoints: 1,
-            referenceAnswer: q.referenceAnswer,
-            explanation: q.explanation ?? null,
-            feedback: 'No answer provided',
-          });
-        } else if (isExactAnswerMatch(given, q.referenceAnswer)) {
-          points += 1;
-          graded.push({
-            questionId: q.id,
-            type: q.type,
-            prompt: q.prompt,
-            given,
-            correct: true,
-            points: 1,
-            maxPoints: 1,
-            referenceAnswer: q.referenceAnswer,
-            explanation: q.explanation ?? null,
-            feedback: 'Correct. Matches reference answer.',
-          });
-        } else {
-          // AI grading for semantic evaluation: executed in parallel
-          const item = {
-            questionId: q.id,
-            type: q.type,
-            prompt: q.prompt,
-            given,
-            correct: false,
-            points: 0,
-            maxPoints: 1,
-            referenceAnswer: q.referenceAnswer,
-            explanation: q.explanation ?? null,
-            feedback: '',
-          };
-          graded.push(item);
-          aiTasks.push(
-            gradeShortAnswer({
-              userId: req.user.id,
-              prompt: q.prompt,
-              referenceAnswer: q.referenceAnswer,
-              given,
-            }).then(({ score, feedback }) => {
-              item.points = score;
-              item.correct = score >= 1;
-              item.feedback = feedback;
-              points += score;
-            })
-          );
-        }
-      }
+    const answers = z.record(z.string()).parse(req.body?.answers ?? {});
+    let grading = gradingInProgress.get(attempt.id);
+    if (!grading) {
+      grading = gradeAttempt(attempt, answers).finally(() => gradingInProgress.delete(attempt.id));
+      gradingInProgress.set(attempt.id, grading);
     }
-
-    if (aiTasks.length > 0) {
-      await Promise.all(aiTasks);
-    }
-
-    const score = maxPoints > 0 ? Math.round((points / maxPoints) * 1000) / 10 : 0;
-    const updated = await prisma.quizAttempt.update({
-      where: { id: attempt.id },
-      data: {
-        status: 'COMPLETED',
-        correctCount: graded.filter((g) => g.correct).length,
-        score,
-        answers: graded,
-        finishedAt: new Date(),
-      },
-    });
-    res.json({ attempt: updated });
+    res.json(await grading);
   } catch (err) {
     next(err);
   }
@@ -261,12 +277,13 @@ quizzesRouter.get('/attempts/:id', async (req, res, next) => {
       include: { quiz: { include: { questions: { orderBy: { idx: 'asc' } } } } },
     });
     if (!attempt || attempt.userId !== req.user.id) throw notFound('Attempt not found');
-    res.json({ attempt });
+    res.json({ attempt: publicAttempt(attempt), questions: attempt.quiz.questions.map(publicQuestion) });
   } catch (err) {
     next(err);
   }
 });
 
+/** The owner's submitted attempts; ones that were started but never submitted are left out. */
 quizzesRouter.get('/quizzes/:id/attempts', async (req, res, next) => {
   try {
     const quiz = await findOwnedQuiz(req);
@@ -275,10 +292,15 @@ quizzesRouter.get('/quizzes/:id/attempts', async (req, res, next) => {
       orderBy: { startedAt: 'desc' },
       select: {
         id: true, status: true, score: true, correctCount: true,
-        totalQuestions: true, startedAt: true, finishedAt: true,
+        totalQuestions: true, startedAt: true, finishedAt: true, answers: true,
       },
     });
-    res.json({ attempts });
+    res.json({
+      attempts: attempts
+        .map(publicAttempt)
+        .filter((a) => a.status === 'COMPLETED' || a.gradingIncomplete)
+        .map(({ answers, ...a }) => a),
+    });
   } catch (err) {
     next(err);
   }

@@ -115,9 +115,11 @@ export default function Progress() {
                   </p>
                   <ProgressBar value={a.score} className="mt-1.5 max-w-56" tone={a.score >= 80 ? 'green' : a.score >= 50 ? 'amber' : 'indigo'} />
                 </div>
-                <Link to={`/library/${a.quiz.id}`}>
-                  <Badge tone="indigo">review quiz</Badge>
-                </Link>
+                {a.quiz.documentId && (
+                  <Link to={`/documents/${a.quiz.documentId}?tab=quiz&quiz=${a.quiz.id}&attempt=${a.id}`}>
+                    <Badge tone="indigo">review quiz</Badge>
+                  </Link>
+                )}
               </li>
             ))}
           </ul>

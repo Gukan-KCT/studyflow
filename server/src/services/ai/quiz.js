@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget, effectiveProviderConcurrency } from './config.js';
-import { chatCompletion } from './provider.js';
+import { AiProviderError, chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
@@ -553,6 +553,11 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   return { ...quiz, timing };
 }
 
+const GradeSchema = z.object({
+  score: z.preprocess((v) => (typeof v === 'string' && v.trim() ? Number(v) : v), z.number().min(0).max(1)),
+  feedback: z.string().trim().transform((v) => v.slice(0, 1000)).default(''),
+});
+
 /** Grade a SHORT_ANSWER response against the reference answer. Returns {score, feedback}. */
 export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given }) {
   const cfg = await resolveAiConfig(userId);
@@ -572,22 +577,20 @@ export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given 
           `Question: ${prompt}\nReference answer: ${referenceAnswer}\nStudent answer: ${given || '(empty)'}`,
       },
     ],
-    maxTokens: 300,
+    // Reasoning models think inside this allowance, so it depends on the model
+    maxTokens: calculateItemTokenBudget({ feature: 'grading', itemCount: 1, cfg }),
     temperature: 0.1,
     json: true,
     meta,
     reasoningEffort: 'low',
   });
   try {
-    const parsed = z
-      .object({
-        score: z.union([z.number().min(0).max(1), z.string().regex(/^[01](\.5)?$/).transform(Number)]),
-        feedback: z.string().trim().max(1000),
-      })
-      .parse(parseModelJson(text));
-    return parsed;
+    return GradeSchema.parse(parseModelJson(text));
   } catch {
-    // Unparseable grading output: don't fail the whole attempt — mark ungraded
-    return { score: 0, feedback: 'The grader could not evaluate this answer. Reference answer: ' + referenceAnswer };
+    // Never record an unreadable reply as a zero: callers keep the answer pending
+    throw new AiProviderError('The AI grader sent a reply that could not be read — try again', {
+      status: 502,
+      kind: 'provider',
+    });
   }
 }

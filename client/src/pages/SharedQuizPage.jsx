@@ -323,8 +323,8 @@ export default function SharedQuizPage() {
                       <div className="rounded-lg bg-slate-50 p-3 text-sm">
                         <div className="text-xs font-medium text-slate-500">Your answer:</div>
                         <div className={clsx('mt-0.5 font-medium', a.correct ? 'text-emerald-800' : 'text-rose-700')}>
-                          {a.type === 'MCQ' && originalQ?.options
-                            ? originalQ.options[Number(a.given)] ?? (a.given != null ? `Option ${Number(a.given) + 1}` : '(No answer given)')
+                          {a.type === 'MCQ' && a.given != null && originalQ?.options
+                            ? originalQ.options[Number(a.given)] ?? `Option ${Number(a.given) + 1}`
                             : a.given || '(No answer given)'}
                         </div>
                       </div>

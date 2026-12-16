@@ -1,13 +1,15 @@
 import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import {
-  ListChecks, Sparkles, Loader2, Trash2, RotateCcw, ChevronLeft, CircleCheck, CircleX, History,
+  ListChecks, Sparkles, Loader2, Trash2, RotateCcw, ChevronLeft, History,
   Share2, Copy, Check, Users, Ban, RefreshCw, ChevronDown,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
 import { useJobStream } from '../lib/useJobStream.js';
-import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, EmptyState, Spinner, Input } from './ui.jsx';
+import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, Spinner, Input, Tabs } from './ui.jsx';
+import QuizAttemptResult, { submitAttempt, useRefreshAttempts } from './QuizAttemptResult.jsx';
 import clsx from 'clsx';
 
 /* ── Quiz runner ─────────────────────────────────────────────────────────── */
@@ -18,16 +20,22 @@ function QuizRunner({ quiz, onExit, onShare }) {
   const [answers, setAnswers] = useState({});
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+  const refreshAttempts = useRefreshAttempts();
 
   const start = useMutation({
     mutationFn: () => api.post(`/quizzes/${quiz.id}/attempts`),
+    onMutate: () => setError(''),
     onSuccess: (data) => setAttemptId(data.attempt.id),
     onError: (err) => setError(err instanceof ApiError ? err.message : 'Could not start the quiz'),
   });
 
   const submit = useMutation({
-    mutationFn: () => api.post(`/attempts/${attemptId}/submit`, { answers }, { timeoutMs: 180_000 }),
-    onSuccess: (data) => setResult(data.attempt),
+    mutationFn: () => submitAttempt(attemptId, answers),
+    onMutate: () => setError(''),
+    onSuccess: (data) => {
+      setResult(data);
+      refreshAttempts();
+    },
     onError: (err) => setError(err instanceof ApiError ? err.message : 'Submission failed'),
   });
 
@@ -54,63 +62,17 @@ function QuizRunner({ quiz, onExit, onShare }) {
   }
 
   if (result) {
-    const pct = result.score ?? 0;
     return (
       <Card className="p-6">
-        <div className="mb-5 flex flex-wrap items-center gap-4">
-          <div
-            className={clsx(
-              'grid size-16 place-items-center rounded-full text-lg font-bold',
-              pct >= 80 ? 'bg-emerald-100 text-emerald-700' : pct >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'
-            )}
-          >
-            {Math.round(pct)}%
-          </div>
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">
-              {pct >= 80 ? 'Great work!' : pct >= 50 ? 'Solid attempt' : 'Keep practicing'}
-            </h3>
-            <p className="text-sm text-slate-500">
-              {result.correctCount} of {result.totalQuestions} questions correct · score saved to your history.
-            </p>
-          </div>
-          <span className="flex-1" />
-          <Button variant="secondary" onClick={onExit}><RotateCcw aria-hidden className="size-4" /> Back to quizzes</Button>
-        </div>
-
-        <ul className="space-y-3">
-          {result.answers.map((a, i) => (
-            <li key={a.questionId} className="rounded-lg border border-slate-100 p-4">
-              <div className="flex items-start gap-2">
-                {a.correct ? (
-                  <CircleCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-emerald-500" />
-                ) : (
-                  <CircleX aria-hidden className="mt-0.5 size-4 shrink-0 text-rose-400" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-slate-900">{i + 1}. {a.prompt}</p>
-                  <p className="mt-1 text-sm text-slate-600">
-                    Your answer:{' '}
-                    <span className={a.correct ? 'text-emerald-700' : 'text-rose-600'}>
-                      {a.type === 'MCQ' && quiz.questions
-                        ? (quiz.questions.find((x) => x.id === a.questionId)?.options?.[Number(a.given)] ?? a.given ?? '(blank)')
-                        : a.given || '(blank)'}
-                    </span>
-                  </p>
-                  {!a.correct && a.correctIndex != null && quiz.questions && (
-                    <p className="mt-0.5 text-sm text-slate-500">
-                      Correct: {quiz.questions.find((x) => x.id === a.questionId)?.options?.[a.correctIndex] ?? a.correctIndex}
-                    </p>
-                  )}
-                  {a.referenceAnswer && !a.correct && (
-                    <p className="mt-0.5 text-sm text-slate-500">Model answer: {a.referenceAnswer}</p>
-                  )}
-                  <p className="mt-1 text-xs text-slate-400">{a.feedback}</p>
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
+        <QuizAttemptResult
+          attempt={result.attempt}
+          message={result.message}
+          questions={quiz.questions}
+          onUpdated={setResult}
+          actions={
+            <Button variant="secondary" onClick={onExit}><RotateCcw aria-hidden className="size-4" /> Back to quizzes</Button>
+          }
+        />
       </Card>
     );
   }
@@ -433,21 +395,118 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
   );
 }
 
-/* ── Participant Attempts Modal ─────────────────────────────────────────── */
+/* ── Results Modal: the owner's attempts and shared-link attempts ────────── */
 
-function QuizAttemptsModal({ quiz, open, onClose }) {
+function AttemptScore({ attempt }) {
+  if (attempt.status !== 'COMPLETED') return <Badge tone="amber">Grading not finished</Badge>;
+  const score = attempt.score ?? 0;
+  return (
+    <Badge tone={score >= 80 ? 'green' : score >= 50 ? 'amber' : 'red'}>
+      {Math.round(score)}% ({attempt.correctCount}/{attempt.totalQuestions})
+    </Badge>
+  );
+}
+
+function OwnAttempts({ quiz, initialAttemptId }) {
+  const queryClient = useQueryClient();
+  const [openId, setOpenId] = useState(initialAttemptId ?? null);
+  const [message, setMessage] = useState('');
+
+  const listQuery = useQuery({
+    queryKey: ['quiz-attempts', quiz.id],
+    queryFn: () => api.get(`/quizzes/${quiz.id}/attempts`),
+    enabled: !openId,
+  });
+  const attemptQuery = useQuery({
+    queryKey: ['quiz-attempt', openId],
+    queryFn: () => api.get(`/attempts/${openId}`),
+    enabled: !!openId,
+  });
+
+  if (openId) {
+    return (
+      <div className="space-y-4">
+        <Button variant="ghost" size="sm" onClick={() => { setOpenId(null); setMessage(''); }}>
+          <ChevronLeft aria-hidden className="size-4" /> All my attempts
+        </Button>
+        {attemptQuery.status === 'pending' && <Spinner label="Loading attempt…" />}
+        {attemptQuery.status === 'error' && (
+          <ErrorState error={attemptQuery.error} onRetry={attemptQuery.refetch} title="Could not load this attempt" />
+        )}
+        {attemptQuery.status === 'success' && (
+          <QuizAttemptResult
+            attempt={attemptQuery.data.attempt}
+            questions={attemptQuery.data.questions}
+            message={message}
+            onUpdated={(data) => {
+              setMessage(data.message ?? '');
+              queryClient.setQueryData(['quiz-attempt', openId], (old) => ({ ...old, attempt: data.attempt }));
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  if (listQuery.status === 'pending') return <Spinner label="Loading your attempts…" />;
+  if (listQuery.status === 'error') {
+    return <ErrorState error={listQuery.error} onRetry={listQuery.refetch} title="Could not load your attempts" />;
+  }
+  const attempts = listQuery.data.attempts;
+  if (attempts.length === 0) {
+    return <p className="py-8 text-center text-sm text-slate-500">You have not finished this quiz yet.</p>;
+  }
+  return (
+    <ul className="space-y-2">
+      {attempts.map((att) => (
+        <li key={att.id}>
+          <button
+            type="button"
+            onClick={() => setOpenId(att.id)}
+            className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 text-left transition-colors hover:bg-slate-50"
+          >
+            <span className="text-sm text-slate-700">
+              {new Date(att.finishedAt ?? att.startedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+            </span>
+            <AttemptScore attempt={att} />
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function QuizResultsModal({ quiz, open, onClose, initialView = 'mine', initialAttemptId }) {
+  const [view, setView] = useState(initialView);
+  return (
+    <Modal open={open} onClose={onClose} title={`Results: ${quiz?.title || ''}`} wide>
+      <Tabs
+        className="mb-4"
+        value={view}
+        onChange={setView}
+        tabs={[
+          { value: 'mine', label: 'My attempts' },
+          { value: 'shared', label: 'Shared link' },
+        ]}
+      />
+      {quiz && (view === 'mine'
+        ? <OwnAttempts quiz={quiz} initialAttemptId={initialAttemptId} />
+        : <SharedAttempts quiz={quiz} />)}
+    </Modal>
+  );
+}
+
+function SharedAttempts({ quiz }) {
   const [expandedAttemptId, setExpandedAttemptId] = useState(null);
 
   const attemptsQuery = useQuery({
     queryKey: ['quiz-shared-attempts', quiz?.id],
     queryFn: () => api.get(`/quizzes/${quiz.id}/shared-attempts`),
-    enabled: open && !!quiz?.id,
   });
 
   const attempts = attemptsQuery.data?.attempts ?? [];
 
   return (
-    <Modal open={open} onClose={onClose} title={`Participant Results: ${quiz?.title || ''}`} wide>
       <div className="space-y-4">
         {attemptsQuery.isLoading ? (
           <div className="py-8 text-center"><Spinner label="Loading participant attempts…" /></div>
@@ -561,7 +620,6 @@ function QuizAttemptsModal({ quiz, open, onClose }) {
           </div>
         )}
       </div>
-    </Modal>
   );
 }
 
@@ -645,7 +703,8 @@ export default function QuizzesTab({ document }) {
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [shareTarget, setShareTarget] = useState(null);
-  const [attemptsTarget, setAttemptsTarget] = useState(null);
+  const [resultsTarget, setResultsTarget] = useState(null); // { quiz, view, attemptId }
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const { getActiveJob, getRecentJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
   const activeJob = getActiveJob('QUIZ');
@@ -686,6 +745,23 @@ export default function QuizzesTab({ document }) {
   });
 
   const quizzes = quizzesQuery.data?.quizzes ?? [];
+
+  // "Review quiz" links open one attempt directly: ?tab=quiz&quiz=<id>&attempt=<id>
+  const linkedQuizId = searchParams.get('quiz');
+  const linkedQuiz = linkedQuizId ? quizzes.find((q) => q.id === linkedQuizId) : null;
+  const results = resultsTarget ?? (linkedQuiz && { quiz: linkedQuiz, view: 'mine', attemptId: searchParams.get('attempt') });
+  const closeResults = () => {
+    setResultsTarget(null);
+    if (linkedQuizId) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('quiz');
+        next.delete('attempt');
+        return next;
+      }, { replace: true });
+    }
+  };
+
   // The list payload has no questions; the runner fetches the full quiz itself.
   const fullQuizQuery = useQuery({
     queryKey: ['quiz', runningQuizId],
@@ -792,7 +868,7 @@ export default function QuizzesTab({ document }) {
                 <Button size="sm" variant="secondary" onClick={() => setShareTarget(quiz)}>
                   <Share2 aria-hidden className="size-3.5" /> Share
                 </Button>
-                <Button size="sm" variant="ghost" className="text-slate-600 hover:text-slate-900" onClick={() => setAttemptsTarget(quiz)} title="View shared participant attempts">
+                <Button size="sm" variant="ghost" className="text-slate-600 hover:text-slate-900" onClick={() => setResultsTarget({ quiz, view: 'mine' })} title="View your attempts and shared results">
                   <Users aria-hidden className="size-3.5" /> Results
                 </Button>
                 <Button size="sm" variant="ghost" className="text-rose-600 hover:bg-rose-50" onClick={() => setDeleteTarget(quiz)} aria-label={`Delete ${quiz.title}`}>
@@ -826,15 +902,20 @@ export default function QuizzesTab({ document }) {
         onClose={() => setShareTarget(null)}
         onViewAttempts={(q) => {
           setShareTarget(null);
-          setAttemptsTarget(q);
+          setResultsTarget({ quiz: q, view: 'shared' });
         }}
       />
 
-      <QuizAttemptsModal
-        quiz={attemptsTarget}
-        open={!!attemptsTarget}
-        onClose={() => setAttemptsTarget(null)}
-      />
+      {results && (
+        <QuizResultsModal
+          key={`${results.quiz.id}-${results.view}-${results.attemptId ?? ''}`}
+          open
+          quiz={results.quiz}
+          initialView={results.view}
+          initialAttemptId={results.attemptId}
+          onClose={closeResults}
+        />
+      )}
     </div>
   );
 }

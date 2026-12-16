@@ -62,6 +62,10 @@ vi.mock('../src/lib/prisma.js', () => ({
         attemptStore = { ...attemptStore, ...data };
         return { id: where.id, ...attemptStore };
       }),
+      updateMany: vi.fn(async ({ data }) => {
+        attemptStore = { ...attemptStore, ...data };
+        return { count: 1 };
+      }),
     },
     quiz: {
       findUnique: vi.fn(),
@@ -93,7 +97,8 @@ vi.mock('../src/services/ai/quiz.js', async () => {
   };
 });
 
-vi.mock('../src/services/ai/provider.js', () => ({
+vi.mock('../src/services/ai/provider.js', async (importOriginal) => ({
+  ...(await importOriginal()),
   chatCompletion: vi.fn(async () => {
     const err = new Error('Gateway timeout 504');
     err.kind = 'timeout';

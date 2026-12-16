@@ -34,7 +34,7 @@ progressRouter.get('/progress/overview', async (req, res, next) => {
           take: 5,
           select: {
             id: true, score: true, correctCount: true, totalQuestions: true, finishedAt: true,
-            quiz: { select: { id: true, title: true } },
+            quiz: { select: { id: true, title: true, documentId: true } },
           },
         }),
         prisma.reviewLog.count({ where: { userId } }),
