@@ -126,7 +126,7 @@ export default function Progress() {
 
       {d.documents.needsOcr > 0 && (
         <Card className="mt-6 border-amber-200 bg-amber-50/60 p-4 text-sm text-amber-800">
-          {d.documents.needsOcr} document{d.documents.needsOcr === 1 ? ' needs' : 's need'} OCR (scanned images without text) — AI features are unavailable for them.
+          {d.documents.needsOcr} document{d.documents.needsOcr === 1 ? ' needs' : 's need'} OCR (no readable text found) — AI features are unavailable for them.
         </Card>
       )}
     </PageShell>

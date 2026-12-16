@@ -15,7 +15,11 @@ function renderTextToRgbBuffer(text, width = 360, height = 80) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = '#000000';
-  ctx.font = 'bold 26px sans-serif';
+  // Default fonts differ between systems: shrink until the text fits
+  for (let size = 26; size > 8; size--) {
+    ctx.font = `bold ${size}px sans-serif`;
+    if (ctx.measureText(text).width <= width - 40) break;
+  }
   ctx.fillText(text, 20, 50);
 
   const rawData = ctx.getImageData(0, 0, width, height).data;

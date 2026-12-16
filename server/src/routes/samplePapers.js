@@ -8,6 +8,7 @@ import { uploadLimiter, aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, badRequest, payloadTooLarge } from '../errors.js';
 import { storage, generateStorageKey } from '../services/storage.js';
 import { detectKind, extractDocument, SUPPORTED_EXTENSIONS } from '../services/extract/index.js';
+import { purgeOcrCache, hashBytes } from '../services/ocr/index.js';
 import { analyzeSamplePaperPattern, validateAndReconcileBlueprint } from '../services/ai/patternAnalyzer.js';
 import { resolveAiConfig } from '../services/ai/config.js';
 
@@ -97,7 +98,7 @@ samplePapersRouter.post(
         extraction = await extractDocument(req.file.buffer, fileExt);
         if (extraction.needsOcr) {
           status = 'NEEDS_OCR';
-          errorMessage = 'Scanned PDF detected with no extractable text. Text cannot be analyzed automatically.';
+          errorMessage = 'No readable text found, even with OCR. Text cannot be analyzed automatically.';
         }
       } catch (extractErr) {
         status = 'FAILED';
@@ -182,6 +183,7 @@ samplePapersRouter.delete('/sample-papers/:id', async (req, res, next) => {
     });
     if (!sp || sp.userId !== req.user.id) throw notFound('Sample paper not found');
 
+    await storage.get(sp.storageKey).then((file) => purgeOcrCache(hashBytes(file))).catch(() => {});
     await storage.delete(sp.storageKey).catch(() => {});
     await prisma.sampleQuestionPaper.delete({ where: { id: sp.id } });
 

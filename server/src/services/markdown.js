@@ -1,12 +1,9 @@
-import { createHash } from 'node:crypto';
 import mammoth from 'mammoth';
 import { unzipSync, strFromU8 } from 'fflate';
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { parsePptxStructure, isPlaceholderGibberish, decodeXmlEntities } from './extract/pptx.js';
-import { renderPdfPage } from './extract/pdfRenderer.js';
-import { countPageImages } from './extract/pdf.js';
-import { recognizeImage, isDuplicateContent, fuseContent } from './ocr/index.js';
-import { OCR_CONFIG } from './ocr/config.js';
+import { openPdf, ocrPageIfNeeded, createOcrTally } from './extract/pdfPageOcr.js';
+import { recognizeUploadedImage, IMAGE_EXTENSIONS } from './extract/index.js';
+import { recognizeEmbeddedImage, isDuplicateContent, hashBytes, mapLimit, OCR_CONFIG } from './ocr/index.js';
 import { logger } from '../logger.js';
 
 /**
@@ -21,10 +18,10 @@ import { logger } from '../logger.js';
  * Bump CONVERTER_VERSION when conversion logic changes so cached results
  * regenerate; unchanged files with matching version are never reconverted.
  */
-export const CONVERTER_VERSION = 'md-v3';
+export const CONVERTER_VERSION = 'md-v4';
 
 export function contentHash(buffer) {
-  return createHash('sha256').update(buffer).digest('hex');
+  return hashBytes(buffer);
 }
 
 /* ────────────────────────────── PDF ────────────────────────────── */
@@ -37,15 +34,16 @@ export function contentHash(buffer) {
  * Performs selective local OCR on scanned and hybrid pages.
  */
 async function convertPdf(buffer) {
-  const doc = await getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, verbosity: 0 }).promise;
-  const pageLines = []; // [{lines: [{text, height}], base, ocrText, isScannedPage, isHybrid}]
+  const docHash = hashBytes(buffer);
+  const doc = await openPdf(buffer);
+  const tally = createOcrTally();
   const noiseCandidates = new Map(); // normalized line -> count
-  let pagesScanned = 0;
   let pagesOcred = 0;
   let ocrChars = 0;
-  let imagesOcred = 0;
 
-  for (let p = 1; p <= doc.numPages; p++) {
+  const pageNumbers = Array.from({ length: doc.numPages }, (_, i) => i + 1);
+  // One entry per page: { lines: [{text, height}], base, ocrText, isScannedPage, isHybrid }
+  const pageLines = await mapLimit(pageNumbers, OCR_CONFIG.maxWorkers, async (p) => {
     const page = await doc.getPage(p);
     let lines = [];
     let base = 10;
@@ -69,8 +67,6 @@ async function convertPdf(buffer) {
         height: v.height,
       })).filter((l) => l.text.length > 0);
 
-      const printableNative = lines.map((l) => l.text).join(' ').replace(/\s/g, '');
-
       // Baseline font size = the most common rounded line height on the page
       const freq = new Map();
       for (const l of lines) freq.set(Math.round(l.height), (freq.get(Math.round(l.height)) ?? 0) + 1);
@@ -87,58 +83,21 @@ async function convertPdf(buffer) {
         noiseCandidates.set(key, (noiseCandidates.get(key) ?? 0) + 1);
       }
 
-      // Check for scanned or hybrid page requiring OCR
-      if (OCR_CONFIG.enabled && pagesOcred < OCR_CONFIG.maxPagesPerDoc) {
-        let hasImage = false;
-        try {
-          const ops = await page.getOperatorList();
-          hasImage = countPageImages(ops) > 0;
-        } catch {
-          hasImage = printableNative.length < 20;
-        }
-
-        if (printableNative.length < 20 && hasImage) {
-          pagesScanned++;
-          try {
-            const { imageBuffer } = await renderPdfPage(page);
-            const ocrRes = await recognizeImage(imageBuffer, { sourceType: 'scanned-page' });
-            if (ocrRes.accepted && ocrRes.text.trim()) {
-              ocrText = ocrRes.text.trim();
-              isScannedPage = true;
-              pagesOcred++;
-              imagesOcred++;
-              ocrChars += ocrText.length;
-            }
-          } catch (ocrErr) {
-            logger.warn('PDF scanned-page OCR failed', { page: p, error: ocrErr.message });
-          }
-        } else if (printableNative.length >= 20 && printableNative.length < 400 && hasImage) {
-          try {
-            const { imageBuffer } = await renderPdfPage(page);
-            const ocrRes = await recognizeImage(imageBuffer, { sourceType: 'hybrid-page' });
-            if (ocrRes.accepted && ocrRes.text.trim()) {
-              const rawOcr = ocrRes.text.trim();
-              const nativeStr = lines.map((l) => l.text).join('\n');
-              if (!isDuplicateContent(nativeStr, rawOcr)) {
-                ocrText = rawOcr;
-                isHybrid = true;
-                pagesOcred++;
-                imagesOcred++;
-                ocrChars += ocrText.length;
-              }
-            }
-          } catch (ocrErr) {
-            logger.warn('PDF hybrid-page OCR failed', { page: p, error: ocrErr.message });
-          }
-        }
+      const nativeText = lines.map((l) => l.text).join('\n');
+      const ocr = await ocrPageIfNeeded(page, { docHash, nativeText, tally });
+      if (ocr && (ocr.mode === 'scanned-page' || !isDuplicateContent(nativeText, ocr.text))) {
+        ocrText = ocr.text;
+        isScannedPage = ocr.mode === 'scanned-page';
+        isHybrid = !isScannedPage;
+        pagesOcred++;
+        ocrChars += ocrText.length;
       }
     } finally {
       page.cleanup();
     }
 
-    pageLines.push({ lines, base, ocrText, isScannedPage, isHybrid });
-  }
-  await doc.destroy();
+    return { lines, base, ocrText, isScannedPage, isHybrid };
+  }).finally(() => doc.destroy());
 
   const pageCount = pageLines.length;
   const noise = new Set(
@@ -194,9 +153,11 @@ async function convertPdf(buffer) {
     diagnostics: {
       headings,
       noiseRemoved,
-      pagesScanned,
+      pagesScanned: tally.scannedPages,
       pagesOcred,
-      imagesOcred,
+      imagesOcred: pagesOcred,
+      ocrFailedPages: tally.failedPages,
+      ocrSkippedPages: tally.skippedPages,
       ocrChars,
     },
   };
@@ -268,7 +229,9 @@ function htmlToMarkdown(html, ocrRecoveries = new Map()) {
 }
 
 async function convertDocx(buffer) {
+  const docHash = hashBytes(buffer);
   let imageCount = 0;
+  let ocrAttempts = 0;
   let imagesOcred = 0;
   let ocrChars = 0;
   const ocrRecoveries = new Map();
@@ -293,13 +256,14 @@ async function convertDocx(buffer) {
         const src = `docx_media_image_${imageCount}.${ext}`;
         const alt = `Figure ${imageCount}`;
 
-        if (OCR_CONFIG.enabled && imagesOcred < OCR_CONFIG.maxImagesPerDoc) {
+        if (OCR_CONFIG.enabled && ocrAttempts < OCR_CONFIG.maxImagesPerDoc) {
           try {
             const base64Str = await element.read('base64');
             const imgBuf = Buffer.from(base64Str, 'base64');
             // Ignore tiny decorative icons/bullets (< 2KB)
             if (imgBuf.length >= 2000) {
-              const ocrRes = await recognizeImage(imgBuf, { sourceType: 'docx-image' });
+              ocrAttempts++;
+              const ocrRes = await recognizeEmbeddedImage(imgBuf, { docHash, sourceType: 'docx-image' });
               if (ocrRes.accepted && ocrRes.text.trim()) {
                 const recovered = ocrRes.text.trim();
                 ocrRecoveries.set(src, recovered);
@@ -337,6 +301,23 @@ async function convertPptx(buffer) {
   const structure = parsePptxStructure(buffer);
   if (!structure.slides.length) {
     throw new Error('No slides found in the PowerPoint file');
+  }
+
+  // Recognize content images first, several at a time, each distinct one once
+  const docHash = hashBytes(buffer);
+  const ocrByImage = new Map();
+  if (OCR_CONFIG.enabled) {
+    const contentImages = new Map();
+    for (const img of structure.slides.flatMap((s) => s.images ?? [])) {
+      if (img.isContent && img.buffer) contentImages.set(hashBytes(img.buffer), img.buffer);
+    }
+    await mapLimit(
+      [...contentImages].slice(0, OCR_CONFIG.maxImagesPerDoc),
+      OCR_CONFIG.maxWorkers,
+      async ([hash, image]) => {
+        ocrByImage.set(hash, await recognizeEmbeddedImage(image, { docHash, sourceType: 'slide-image' }));
+      }
+    );
   }
 
   const out = [];
@@ -429,20 +410,12 @@ async function convertPptx(buffer) {
         const detailStr = details.length ? ` (${details.join(', ')})` : '';
         out.push(`<!-- image: ${img.filename}${detailStr} -->\n\n`);
 
-        if (OCR_CONFIG.enabled && img.buffer && imagesOcred < OCR_CONFIG.maxImagesPerDoc) {
-          try {
-            const ocr = await recognizeImage(img.buffer, { sourceType: 'slide-image' });
-            if (ocr.accepted && ocr.text.trim()) {
-              const text = ocr.text.trim();
-              if (!isPlaceholderGibberish(text) && !isDuplicateContent(s.rawText, text)) {
-                out.push(`**Text recovered from image:**\n\n${text}\n\n`);
-                imagesOcred++;
-                ocrChars += text.length;
-              }
-            }
-          } catch (ocrErr) {
-            logger.warn('Slide image OCR failed in convertPptx', { slide: s.page, file: img.filename, error: ocrErr.message });
-          }
+        const ocr = img.buffer && ocrByImage.get(hashBytes(img.buffer));
+        const text = ocr?.accepted ? ocr.text.trim() : '';
+        if (text && !isPlaceholderGibberish(text) && !isDuplicateContent(s.rawText, text)) {
+          out.push(`**Text recovered from image:**\n\n${text}\n\n`);
+          imagesOcred++;
+          ocrChars += text.length;
         }
       }
     }
@@ -461,6 +434,18 @@ async function convertPptx(buffer) {
       imagesOcred,
       ocrChars,
     },
+  };
+}
+
+/* ────────────────────────────── Images ──────────────────────────── */
+
+async function convertImage(buffer) {
+  const ocr = OCR_CONFIG.enabled ? await recognizeUploadedImage(buffer) : null;
+  const text = ocr?.accepted ? ocr.text.trim() : '';
+  return {
+    markdown: text && `<!-- page:1 -->\n<!-- OCR source: uploaded-image -->\n\n${text}`,
+    pages: [{ page: 1, offset: 0 }],
+    diagnostics: { headings: 0, noiseRemoved: 0, imagesOcred: text ? 1 : 0, ocrChars: text.length },
   };
 }
 
@@ -494,6 +479,7 @@ export async function convertToMarkdown(buffer, fileExt) {
   if (fileExt === 'pdf') return convertPdf(buffer);
   if (fileExt === 'docx') return convertDocx(buffer);
   if (fileExt === 'pptx') return convertPptx(buffer);
+  if (IMAGE_EXTENSIONS.includes(fileExt)) return convertImage(buffer);
   if (fileExt === 'txt' || fileExt === 'md') return convertTxt(buffer);
   throw new Error(`Markdown conversion not supported for .${fileExt}`);
 }

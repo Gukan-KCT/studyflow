@@ -293,8 +293,8 @@ describe('Phase 2 — Native PPTX and DOCX Extraction Suite', () => {
   });
 
   describe('8. Markdown Preparation, Chunking & Versioning Safeguards', () => {
-    it('exports active CONVERTER_VERSION (md-v3) and retains short slides with images/headings', () => {
-      expect(CONVERTER_VERSION).toBe('md-v3');
+    it('exports active CONVERTER_VERSION (md-v4) and retains short slides with images/headings', () => {
+      expect(CONVERTER_VERSION).toBe('md-v4');
 
       const md = `<!-- page:1 -->
 ## Slide 1: Short

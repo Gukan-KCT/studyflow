@@ -11,6 +11,10 @@ import { publishJobEvent } from './jobStream.js';
 
 const MAX_CONCURRENT_JOBS = 2;
 let activeWorkers = 0;
+// OCR is heavy on the CPU, so one document is read at a time. This also keeps
+// a slot free for AI generation while a long scan is processed.
+const DOCUMENT_JOB = 'DOCUMENT_PROCESSING';
+let documentJobActive = false;
 let workerScheduled = false;
 
 // In-memory registry of active abort controllers for explicit cancellation
@@ -149,6 +153,10 @@ async function executeJob(job, signal) {
         queueWaitMs,
         totalJobDurationMs: Date.now() - executionStart + queueWaitMs,
       };
+    } else if (type === DOCUMENT_JOB) {
+      const { runDocumentJob } = await import('./documents.js');
+      result = await runDocumentJob(documentId, { onProgress, signal });
+      timing = { queueWaitMs, totalJobDurationMs: Date.now() - executionStart + queueWaitMs };
     } else {
       throw new Error(`Unsupported job type: ${type}`);
     }
@@ -220,7 +228,7 @@ export async function processNextJob() {
   let nextJob = null;
   try {
     nextJob = await prisma.generationJob.findFirst({
-      where: { status: 'QUEUED' },
+      where: { status: 'QUEUED', ...(documentJobActive ? { type: { not: DOCUMENT_JOB } } : {}) },
       orderBy: { createdAt: 'asc' },
     });
   } catch (err) {
@@ -232,13 +240,26 @@ export async function processNextJob() {
     return;
   }
 
+  const isDocumentJob = nextJob.type === DOCUMENT_JOB;
+  if (isDocumentJob) {
+    if (documentJobActive) return; // another lookup got here first
+    documentJobActive = true;
+  }
+
   // Atomic reservation: update status to RUNNING only if still QUEUED
-  const claim = await prisma.generationJob.updateMany({
-    where: { id: nextJob.id, status: 'QUEUED' },
-    data: { status: 'RUNNING', startedAt: new Date() },
-  });
+  let claim;
+  try {
+    claim = await prisma.generationJob.updateMany({
+      where: { id: nextJob.id, status: 'QUEUED' },
+      data: { status: 'RUNNING', startedAt: new Date() },
+    });
+  } catch (err) {
+    if (isDocumentJob) documentJobActive = false;
+    throw err;
+  }
 
   if (claim.count === 0) {
+    if (isDocumentJob) documentJobActive = false;
     // Another worker claimed it or it was cancelled concurrently
     return;
   }
@@ -256,6 +277,7 @@ export async function processNextJob() {
     } finally {
       activeJobControllers.delete(nextJob.id);
       activeWorkers--;
+      if (isDocumentJob) documentJobActive = false;
       triggerWorker();
     }
   })();
@@ -300,7 +322,7 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
 
   // Snapshot active AI configuration onto job params to isolate running jobs from configuration changes
   let aiConfigParams = {};
-  try {
+  if (type !== DOCUMENT_JOB) try {
     const { resolveAiConfig } = await import('./ai/config.js');
     const aiCfg = await resolveAiConfig(userId);
     if (aiCfg) {
@@ -418,6 +440,14 @@ export async function cancelJob(jobId, userId) {
       document: { select: { id: true, title: true } },
     },
   });
+
+  // A document cancelled while still queued would otherwise wait forever
+  if (job.type === DOCUMENT_JOB && job.status === 'QUEUED') {
+    await prisma.document.updateMany({
+      where: { id: job.documentId, status: 'PENDING' },
+      data: { status: 'FAILED', errorMessage: 'Processing was cancelled' },
+    });
+  }
 
   publishJobEvent(jobId, 'job_cancelled', { error: 'Cancelled by user' });
 

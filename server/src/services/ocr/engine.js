@@ -2,15 +2,24 @@ import { createWorker } from 'tesseract.js';
 import { createHash } from 'node:crypto';
 import { OCR_CONFIG, resolveLangPath } from './config.js';
 import { filterOcrText } from './filter.js';
+import { prepareImage } from './preprocess.js';
 import { logger } from '../../logger.js';
+
+// Tesseract page segmentation. SINGLE_BLOCK is the more reliable one but reads
+// straight across columns; AUTO reads columns in order but sometimes splits
+// first letters off ordinary lines, so it is used only where there are columns.
+const PSM_AUTO = '3';
+const PSM_SINGLE_BLOCK = '6';
+const RETRY_BELOW_CONFIDENCE = 65;
 
 class OcrWorkerPool {
   constructor() {
     this.workers = [];
     this.busyWorkers = new Set();
     this.queue = [];
+    this.spawning = 0; // workers being created; they count toward the limit
+    this.idleTimers = new Map();
     this.isTerminating = false;
-    this.initPromise = null;
   }
 
   async acquireWorker(lang = 'eng') {
@@ -18,19 +27,14 @@ class OcrWorkerPool {
       throw new Error('OCR worker pool is shutting down');
     }
 
-    // Check if an existing idle worker is available
     const idleWorker = this.workers.find((w) => !this.busyWorkers.has(w) && w.__lang === lang);
     if (idleWorker) {
-      this.busyWorkers.add(idleWorker);
+      this._markBusy(idleWorker);
       return idleWorker;
     }
 
-    // If pool has capacity, spawn a new worker
-    if (this.workers.length < OCR_CONFIG.maxWorkers) {
-      const worker = await this._spawnWorker(lang);
-      this.workers.push(worker);
-      this.busyWorkers.add(worker);
-      return worker;
+    if (this.workers.length + this.spawning < OCR_CONFIG.maxWorkers) {
+      return this._spawnBusyWorker(lang);
     }
 
     // Wait in queue for next available worker
@@ -46,15 +50,40 @@ class OcrWorkerPool {
       return;
     }
 
-    // Check if tasks are waiting in queue
-    if (this.queue.length > 0) {
-      const nextIdx = this.queue.findIndex((item) => item.lang === worker.__lang);
-      if (nextIdx !== -1) {
-        const [nextItem] = this.queue.splice(nextIdx, 1);
-        this.busyWorkers.add(worker);
-        nextItem.resolve(worker);
-        return;
+    const nextIdx = this.queue.findIndex((item) => item.lang === worker.__lang);
+    if (nextIdx !== -1) {
+      const [nextItem] = this.queue.splice(nextIdx, 1);
+      this._markBusy(worker);
+      nextItem.resolve(worker);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (!this.busyWorkers.has(worker)) this._destroyWorker(worker);
+    }, OCR_CONFIG.workerIdleMs);
+    timer.unref?.();
+    this.idleTimers.set(worker, timer);
+  }
+
+  _markBusy(worker) {
+    clearTimeout(this.idleTimers.get(worker));
+    this.idleTimers.delete(worker);
+    this.busyWorkers.add(worker);
+  }
+
+  async _spawnBusyWorker(lang) {
+    this.spawning++;
+    try {
+      const worker = await this._spawnWorker(lang);
+      if (this.isTerminating) {
+        await worker.terminate().catch(() => {});
+        throw new Error('OCR worker pool is shutting down');
       }
+      this.workers.push(worker);
+      this.busyWorkers.add(worker);
+      return worker;
+    } finally {
+      this.spawning--;
     }
   }
 
@@ -80,13 +109,32 @@ class OcrWorkerPool {
   }
 
   async _destroyWorker(worker) {
+    clearTimeout(this.idleTimers.get(worker));
+    this.idleTimers.delete(worker);
+    this.busyWorkers.delete(worker);
+    const idx = this.workers.indexOf(worker);
+    if (idx !== -1) this.workers.splice(idx, 1);
     try {
       await worker.terminate();
     } catch {
       // Ignore cleanup error
     }
-    const idx = this.workers.indexOf(worker);
-    if (idx !== -1) this.workers.splice(idx, 1);
+    this._serveQueue();
+  }
+
+  /** Replace lost workers so queued pages are never left waiting forever. */
+  _serveQueue() {
+    while (
+      !this.isTerminating &&
+      this.queue.length > 0 &&
+      this.workers.length + this.spawning < OCR_CONFIG.maxWorkers
+    ) {
+      const item = this.queue.shift();
+      this._spawnBusyWorker(item.lang).then(item.resolve, (err) => {
+        item.reject(err);
+        this._serveQueue();
+      });
+    }
   }
 
   async terminate() {
@@ -95,12 +143,7 @@ class OcrWorkerPool {
       item.reject(new Error('OCR worker pool terminated'));
     }
     this.queue = [];
-
-    const activeWorkers = [...this.workers];
-    this.workers = [];
-    this.busyWorkers.clear();
-
-    await Promise.all(activeWorkers.map((w) => this._destroyWorker(w)));
+    await Promise.all([...this.workers].map((w) => this._destroyWorker(w)));
     this.isTerminating = false;
   }
 }
@@ -135,81 +178,133 @@ export function isValidImageHeader(buf) {
   return false;
 }
 
+function emptyResult(base, status, extra = {}) {
+  return {
+    text: '',
+    rawText: '',
+    confidence: 0,
+    words: [],
+    lines: [],
+    steps: [],
+    processingTimeMs: 0,
+    status,
+    accepted: false,
+    ...base,
+    ...extra,
+  };
+}
+
+/** One bounded recognition. A worker that fails or times out is discarded. */
+async function runTesseract(image, { language, psm, timeoutMs }) {
+  const worker = await pool.acquireWorker(language);
+  let timer;
+  let abandoned = false;
+  try {
+    const work = (async () => {
+      if (worker.__psm !== psm) {
+        await worker.setParameters({ tessedit_pageseg_mode: psm });
+        worker.__psm = psm;
+        // Calling a worker that was stopped meanwhile throws outside any promise
+        if (abandoned) throw new Error('OCR attempt was abandoned');
+      }
+      return worker.recognize(image, {}, { text: true, blocks: true });
+    })();
+    work.catch(() => {}); // a late failure after the timeout is already handled
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`OCR timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    const { data } = await Promise.race([work, timeout]);
+    pool.releaseWorker(worker);
+    return data;
+  } catch (err) {
+    abandoned = true;
+    await pool._destroyWorker(worker);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Lines and words in reading order, boxes in the source image's pixels. */
+function collectLayout(data, toSourceBox) {
+  const lines = [];
+  const words = [];
+  const entry = (n) => ({
+    text: n.text.trim(),
+    confidence: Math.round(n.confidence),
+    bbox: toSourceBox(n.bbox),
+  });
+  for (const block of data.blocks ?? []) {
+    for (const paragraph of block.paragraphs) {
+      for (const line of paragraph.lines) {
+        for (const word of line.words) words.push({ ...entry(word), line: lines.length });
+        lines.push(entry(line));
+      }
+    }
+  }
+  return { lines, words };
+}
+
 /**
- * Recognizes text from an image buffer using local Tesseract.js.
+ * Recognizes text from an image using local Tesseract.js.
  *
- * @param {Buffer | Uint8Array} imageBuffer - Raw image bytes (PNG, JPEG, etc.)
+ * @param {Buffer | Uint8Array | { data: Uint8ClampedArray, width: number, height: number }} input
+ *   Encoded image bytes (PNG, JPEG, WebP, …) or raw RGBA pixels
  * @param {object} options
  * @param {string} [options.language='eng'] - OCR language
  * @param {string} [options.sourceType='image'] - Diagnostic source identifier
- * @param {number} [options.timeoutMs] - Recognition timeout
+ * @param {number} [options.timeoutMs] - Limit for each recognition attempt
  * @param {number} [options.confidenceThreshold] - Minimum confidence to accept
- * @returns {Promise<object>} - Structured OCR result
+ * @returns {Promise<object>} - Structured OCR result with word and line boxes
  */
-export async function recognizeImage(imageBuffer, options = {}) {
+export async function recognizeImage(input, options = {}) {
   const language = options.language || OCR_CONFIG.defaultLanguage;
   const sourceType = options.sourceType || 'image';
   const timeoutMs = options.timeoutMs || OCR_CONFIG.timeoutMs;
+  const base = { language, sourceType, imageHash: null };
 
-  if (!imageBuffer || !(imageBuffer instanceof Uint8Array || Buffer.isBuffer(imageBuffer)) || imageBuffer.length === 0) {
-    return {
-      text: '',
-      confidence: 0,
-      language,
-      sourceType,
-      imageHash: null,
-      processingTimeMs: 0,
-      status: 'EMPTY_INPUT',
-      accepted: false,
-    };
+  const isPixels = Boolean(input?.data && input.width && input.height);
+  if (!isPixels) {
+    if (!(input instanceof Uint8Array) || input.length === 0) return emptyResult(base, 'EMPTY_INPUT');
+    if (!isValidImageHeader(input)) {
+      return emptyResult(base, 'INVALID_IMAGE_FORMAT', {
+        rejectionReason: 'Invalid or unsupported image format',
+      });
+    }
   }
 
-  if (!isValidImageHeader(imageBuffer)) {
-    return {
-      text: '',
-      confidence: 0,
-      language,
-      sourceType,
-      imageHash: null,
-      processingTimeMs: 0,
-      status: 'INVALID_IMAGE_FORMAT',
-      accepted: false,
-      rejectionReason: 'Invalid or unsupported image format',
-    };
-  }
-
-  const imageHash = createHash('sha256').update(imageBuffer).digest('hex');
+  base.imageHash = createHash('sha256').update(isPixels ? input.data : input).digest('hex');
   const startedAt = Date.now();
 
-  let worker = null;
   try {
-    worker = await pool.acquireWorker(language);
+    const prepared = await prepareImage(input);
+    const psm = prepared.columns ? PSM_AUTO : PSM_SINGLE_BLOCK;
+    let data = await runTesseract(prepared.image, { language, timeoutMs, psm });
+    let used = prepared;
 
-    // Timeout-bounded recognition
-    const recognitionPromise = worker.recognize(imageBuffer);
-    const timeoutPromise = new Promise((_, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`OCR timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      recognitionPromise.finally(() => clearTimeout(timer));
-    });
+    // Safety net: if the result is weak, retry the plain image with the other
+    // layout mode and keep whichever Tesseract is more confident in.
+    if (data.confidence < RETRY_BELOW_CONFIDENCE && (data.text.trim().length >= 20 || prepared.steps.length)) {
+      const otherPsm = prepared.columns ? PSM_SINGLE_BLOCK : PSM_AUTO;
+      const retry = await runTesseract(prepared.plain, { language, timeoutMs, psm: otherPsm }).catch(() => null);
+      if (retry && retry.confidence > data.confidence) {
+        data = retry;
+        used = { steps: ['plain-retry'], toSourceBox: prepared.plainToSourceBox };
+      }
+    }
 
-    const result = await Promise.race([recognitionPromise, timeoutPromise]);
-    const processingTimeMs = Date.now() - startedAt;
-
-    const rawText = result?.data?.text || '';
-    const confidence = Math.round(result?.data?.confidence || 0);
-
+    const rawText = data.text || '';
+    const confidence = Math.round(data.confidence || 0);
     const filter = filterOcrText(rawText, confidence, options);
 
     return {
+      ...base,
       text: filter.cleanText,
       rawText,
       confidence,
-      language,
-      sourceType,
-      imageHash,
-      processingTimeMs,
+      ...collectLayout(data, used.toSourceBox),
+      steps: used.steps,
+      processingTimeMs: Date.now() - startedAt,
       status: filter.accepted ? 'COMPLETED' : `REJECTED_${filter.reason}`,
       accepted: filter.accepted,
       rejectionReason: filter.reason,
@@ -217,34 +312,12 @@ export async function recognizeImage(imageBuffer, options = {}) {
   } catch (err) {
     const processingTimeMs = Date.now() - startedAt;
     logger.warn('OCR recognition failed for image', {
-      imageHash,
+      imageHash: base.imageHash,
       sourceType,
       error: err.message,
       elapsedMs: processingTimeMs,
     });
-
-    // Destroy worker if recognition failed to prevent worker poisoning
-    if (worker) {
-      await pool._destroyWorker(worker);
-      worker = null;
-    }
-
-    return {
-      text: '',
-      rawText: '',
-      confidence: 0,
-      language,
-      sourceType,
-      imageHash,
-      processingTimeMs,
-      status: 'FAILED',
-      accepted: false,
-      error: err.message,
-    };
-  } finally {
-    if (worker) {
-      pool.releaseWorker(worker);
-    }
+    return emptyResult(base, 'FAILED', { processingTimeMs, error: err.message });
   }
 }
 

@@ -10,6 +10,7 @@ import { storage, generateStorageKey } from '../services/storage.js';
 import { detectKind, SUPPORTED_EXTENSIONS, MIME_BY_EXT, EXT_BY_MIME } from '../services/extract/index.js';
 import { queueDocumentProcessing, reprocessDocument } from '../services/documents.js';
 import { prepareDocumentMarkdown } from '../services/markdownPrep.js';
+import { purgeOcrCache, hashBytes } from '../services/ocr/index.js';
 
 export const documentsRouter = Router();
 documentsRouter.use(attachUser, requireAuth);
@@ -209,6 +210,7 @@ documentsRouter.patch('/documents/:id', async (req, res, next) => {
 documentsRouter.delete('/documents/:id', async (req, res, next) => {
   try {
     const doc = await findOwnedDocument(req);
+    await storage.get(doc.storageKey).then((file) => purgeOcrCache(hashBytes(file))).catch(() => {});
     await storage.delete(doc.storageKey).catch((err) => {
       // File already gone is fine; anything else still allows removing the row
       req.app.get('log')?.warn?.('storage delete failed', { key: doc.storageKey, error: err?.message });
@@ -225,7 +227,7 @@ documentsRouter.post('/documents/:id/prepare-markdown', async (req, res, next) =
   try {
     const doc = await findOwnedDocument(req);
     if (doc.status === 'NEEDS_OCR') {
-      return res.status(422).json({ error: { message: 'Scanned document without extractable text — OCR is not available, so Markdown cannot be prepared' } });
+      return res.status(422).json({ error: { message: 'No readable text was found in this document, so Markdown cannot be prepared' } });
     }
     if (doc.status !== 'READY') {
       return res.status(422).json({ error: { message: 'Document has not finished processing yet — try again in a moment' } });

@@ -26,6 +26,9 @@
     "test:ci": "npm run test:unit && npm run test:integration && npm run build && npm run test:e2e",
     "test:coverage": "npm run test:coverage -w server && npm run test:coverage -w client"
   },
+  "overrides": {
+    "@napi-rs/canvas": "1.2.1"
+  },
   "devDependencies": {
     "@playwright/test": "^1.64.1",
     "concurrently": "^9.1.2",

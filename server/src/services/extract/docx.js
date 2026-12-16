@@ -7,6 +7,7 @@ import mammoth from 'mammoth';
  */
 export async function extractDocx(buffer) {
   let imageCount = 0;
+  const images = [];
 
   const options = {
     buffer,
@@ -23,7 +24,8 @@ export async function extractDocx(buffer) {
     ],
     convertImage: mammoth.images.imgElement((element) => {
       imageCount++;
-      return element.read('base64').then(() => {
+      return element.read('base64').then((base64) => {
+        images.push(Buffer.from(base64, 'base64'));
         // Return a lightweight structural marker instead of giant base64 data
         return {
           src: `docx_media_image_${imageCount}.${element.contentType.split('/')[1] || 'png'}`,
@@ -49,6 +51,7 @@ export async function extractDocx(buffer) {
     pages: null,
     pageCount: null,
     text: cleanRawText,
+    images,
     metadata: {
       imageCount,
       tableCount,

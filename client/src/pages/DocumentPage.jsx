@@ -18,7 +18,7 @@ import ModelPapersTab from '../components/ModelPapersTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
 } from '../components/ui.jsx';
-import { formatBytes, formatDate, unitLabel } from '../lib/format.js';
+import { formatBytes, formatDate, unitLabel, isImageType } from '../lib/format.js';
 
 const TAB_ALIASES = {
   quizzes: 'quiz',
@@ -58,7 +58,7 @@ function ProcessingNotice({ document: doc, onReprocess }) {
           <h3 className="text-sm font-semibold text-slate-900">
             {doc.status === 'PENDING' ? 'Queued for processing…' : 'Extracting text and building chunks…'}
           </h3>
-          <p className="max-w-sm text-sm text-slate-500">This usually takes a few seconds. The page updates automatically.</p>
+          <p className="max-w-sm text-sm text-slate-500">Scanned pages are read on this computer and can take a few seconds each. The page updates automatically.</p>
           {onReprocess && (
             <Button variant="secondary" size="sm" className="mt-2 text-slate-600" onClick={onReprocess}>
               <RotateCcw aria-hidden className="size-4" /> Retry extraction
@@ -74,7 +74,7 @@ function ProcessingNotice({ document: doc, onReprocess }) {
         <div className="flex gap-3">
           <FileScan aria-hidden className="size-6 shrink-0 text-amber-500" />
           <div>
-            <h3 className="text-sm font-semibold text-amber-900">Scanned document — OCR not available</h3>
+            <h3 className="text-sm font-semibold text-amber-900">No readable text found</h3>
             <p className="mt-1 text-sm text-amber-800">{doc.errorMessage}</p>
             <p className="mt-2 text-sm text-amber-700">
               You can still open the original file to read it, but AI features need extractable text.
@@ -104,6 +104,14 @@ function ProcessingNotice({ document: doc, onReprocess }) {
     );
   }
   return null;
+}
+
+function OriginalImage({ document: doc }) {
+  return (
+    <div className="border-b border-slate-200 bg-slate-50 p-4">
+      <img src={`/api/documents/${doc.id}/file`} alt={doc.title} className="mx-auto max-h-[480px] max-w-full object-contain" />
+    </div>
+  );
 }
 
 export default function DocumentPage() {
@@ -175,6 +183,7 @@ export default function DocumentPage() {
   const badge = STATUS_BADGE[doc.status];
   const isReady = doc.status === 'READY';
   const isPdf = doc.fileExt === 'pdf';
+  const isImage = isImageType(doc.fileExt);
   const canViewFile = doc.status !== 'PENDING' && doc.status !== 'PROCESSING';
 
   return (
@@ -246,12 +255,20 @@ export default function DocumentPage() {
                     <PdfViewer documentId={doc.id} />
                   </div>
                 ) : (
-                  <DocumentRenderer document={doc} />
+                  <>
+                    {isImage && <OriginalImage document={doc} />}
+                    <DocumentRenderer document={doc} />
+                  </>
                 )}
               </Card>
             )}
             {!isReady && canViewFile && doc.status !== 'NEEDS_OCR' && null}
-            {doc.status === 'NEEDS_OCR' && (
+            {doc.status === 'NEEDS_OCR' && isImage && (
+              <Card className="mt-4 overflow-hidden !p-0">
+                <OriginalImage document={doc} />
+              </Card>
+            )}
+            {doc.status === 'NEEDS_OCR' && isPdf && (
               <Card className="mt-4 overflow-hidden !p-0">
                 <div className="h-[calc(100vh-420px)] min-h-[360px]">
                   <PdfViewer documentId={doc.id} />

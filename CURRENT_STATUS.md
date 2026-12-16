@@ -30,7 +30,7 @@
 | **AI Usage Telemetry & Analytics** | **Implemented** | Provider-reported token logging (input, output, reasoning), cost estimation, SQL aggregation, CSV export in `server/src/services/usage.js`. |
 | **Study Progress & Streaks** | **Implemented** | 14-day daily review activity buckets, consecutive review streak calculation, quiz score averages in `server/src/routes/progress.js`. |
 | **AI Model Question Paper Generator** | **Implemented** | Dual-source architecture: reference sample papers (Source B) analyzed for examination blueprint and mathematical marks rules (`ALL_COMPULSORY`, `INTERNAL_CHOICE` either/or, `N_OF_M`), study material markdown chunks (Source A) used to generate original grounded questions with section batching, deduplication, answer keys, marking schemes, interactive practice mode, text/markdown export, and formal print/PDF layout in `server/src/services/ai/patternAnalyzer.js`, `server/src/services/ai/modelPaper.js`, and `client/src/components/ModelPapersTab.jsx`. |
-| **OCR for Scanned PDFs** | **Unimplemented** | Intentionally not supported. Handled honestly via `NEEDS_OCR` status. |
+| **OCR for Scans & Images** | **Implemented** | Offline Tesseract.js 7 (English) for scanned and mixed PDFs, PNG/JPG/WebP uploads, and images in DOCX/PPTX. Conditional OpenCV clean-up, per-page cache, runs in the job queue as `DOCUMENT_PROCESSING`. `NEEDS_OCR` now means no text was found. Pages rotated by 90° or more and handwriting are not supported. |
 
 ---
 

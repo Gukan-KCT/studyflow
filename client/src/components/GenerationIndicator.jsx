@@ -10,6 +10,7 @@ const TYPE_CONFIG = {
   FLASHCARDS: { label: 'Flashcards', tab: 'flashcards' },
   QUIZ: { label: 'Quiz', tab: 'quiz' },
   STUDY_GUIDE: { label: 'Study Guide', tab: 'guide' },
+  DOCUMENT_PROCESSING: { label: 'Reading document', tab: 'content' },
 };
 
 export default function GenerationIndicator() {

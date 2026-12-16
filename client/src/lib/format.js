@@ -16,7 +16,13 @@ export const DOC_TYPE_META = {
   pptx: { label: 'PPTX', color: 'text-orange-500' },
   txt: { label: 'TXT', color: 'text-slate-500' },
   md: { label: 'MD', color: 'text-slate-500' },
+  png: { label: 'PNG', color: 'text-violet-500' },
+  jpg: { label: 'JPG', color: 'text-violet-500' },
+  jpeg: { label: 'JPG', color: 'text-violet-500' },
+  webp: { label: 'WebP', color: 'text-violet-500' },
 };
+
+export const isImageType = (fileExt) => ['png', 'jpg', 'jpeg', 'webp'].includes(fileExt);
 
 /** Short human label for units stored in pageCount (pages vs slides). */
 export function unitLabel(fileExt) {

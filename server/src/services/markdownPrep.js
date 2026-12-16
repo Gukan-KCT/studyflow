@@ -31,7 +31,7 @@ export async function prepareDocumentMarkdown(documentId) {
   try {
     const { markdown, pages, diagnostics: conv } = await convertToMarkdown(buffer, doc.fileExt);
     if (!markdown || markdown.replace(/\s/g, '').length < 20) {
-      throw new Error('Markdown conversion produced no usable content (scanned/image-only documents need OCR, which is not available)');
+      throw new Error('Markdown conversion produced no usable content (scanned/image-only document with no readable text, even with OCR)');
     }
 
     const chunks = chunkMarkdown(markdown, pages, { maxChars: Math.max(2000, effectiveMapCharLimit({ provider: 'openai-compatible', baseUrl: doc.fileExt === 'pdf' ? 'darkbloom' : undefined })) });

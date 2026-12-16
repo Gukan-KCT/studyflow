@@ -15,7 +15,11 @@ function createSyntheticDiagramImage(text, width = 360, height = 80) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = '#000000';
-  ctx.font = 'bold 24px sans-serif';
+  // Default fonts differ between systems: shrink until the text fits
+  for (let size = 24; size > 8; size--) {
+    ctx.font = `bold ${size}px sans-serif`;
+    if (ctx.measureText(text).width <= width - 40) break;
+  }
   ctx.fillText(text, 20, 50);
   return canvas.toBuffer('image/png');
 }
@@ -245,8 +249,8 @@ describe('Phase 2B — DOCX Local OCR & Embedded Image Recovery Regression Suite
     expect(markdown).not.toContain('**Text recovered from image:**');
   });
 
-  it('5. Confirms active CONVERTER_VERSION is md-v3 to invalidate legacy caches', () => {
-    expect(CONVERTER_VERSION).toBe('md-v3');
+  it('5. Confirms active CONVERTER_VERSION is md-v4 to invalidate legacy caches', () => {
+    expect(CONVERTER_VERSION).toBe('md-v4');
   });
 });
 

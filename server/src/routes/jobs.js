@@ -12,7 +12,7 @@ jobsRouter.get('/jobs', async (req, res, next) => {
     const query = z
       .object({
         documentId: z.string().uuid().optional(),
-        type: z.enum(['SUMMARY_COMPACT', 'SUMMARY_DETAILED', 'FLASHCARDS', 'QUIZ', 'STUDY_GUIDE']).optional(),
+        type: z.enum(['SUMMARY_COMPACT', 'SUMMARY_DETAILED', 'FLASHCARDS', 'QUIZ', 'STUDY_GUIDE', 'DOCUMENT_PROCESSING']).optional(),
         active: z
           .string()
           .optional()

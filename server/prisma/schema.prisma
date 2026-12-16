@@ -17,7 +17,7 @@ enum DocumentStatus {
   PENDING
   PROCESSING
   READY
-  NEEDS_OCR // scanned PDF without extractable text; OCR not available
+  NEEDS_OCR // no text found, natively or by local OCR
   FAILED
 }
 
@@ -532,6 +532,7 @@ enum JobType {
   QUIZ
   STUDY_GUIDE
   MODEL_PAPER
+  DOCUMENT_PROCESSING // text extraction and local OCR
 }
 
 enum JobStatus {

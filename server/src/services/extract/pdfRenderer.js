@@ -8,7 +8,8 @@ import { logger } from '../../logger.js';
  * @param {object} [options]
  * @param {number} [options.scale=1.5] - Rendering scale (1.5 = approx 108-150 DPI)
  * @param {number} [options.maxDimension=4096] - Maximum allowed pixel dimension
- * @returns {Promise<{ imageBuffer: Buffer, width: number, height: number }>}
+ * @param {boolean} [options.asCanvas=false] - Return the canvas and skip PNG encoding
+ * @returns {Promise<{ imageBuffer?: Buffer, canvas?: object, width: number, height: number }>}
  */
 export async function renderPdfPage(page, options = {}) {
   const baseScale = options.scale || 1.5;
@@ -38,6 +39,8 @@ export async function renderPdfPage(page, options = {}) {
       canvasContext,
       viewport,
     }).promise;
+
+    if (options.asCanvas) return { canvas, width, height };
 
     const imageBuffer = canvas.toBuffer('image/png');
     return {

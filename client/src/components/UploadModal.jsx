@@ -4,7 +4,7 @@ import { UploadCloud, FileUp } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { Button, Modal, Field, Select } from './ui.jsx';
 
-const ACCEPT = '.pdf,.docx,.pptx,.txt,.md';
+const ACCEPT = '.pdf,.docx,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp';
 const MAX_MB = 25;
 
 export default function UploadModal({ open, onClose, subjects, defaultSubjectId }) {
@@ -38,7 +38,7 @@ export default function UploadModal({ open, onClose, subjects, defaultSubjectId 
     if (!f) return;
     const ext = `.${(f.name.split('.').pop() || '').toLowerCase()}`;
     if (!ACCEPT.split(',').includes(ext)) {
-      setError(`Unsupported type "${ext}". Supported: PDF, DOCX, PPTX, TXT, MD`);
+      setError(`Unsupported type "${ext}". Supported: PDF, DOCX, PPTX, TXT, MD, PNG, JPG, WebP`);
       return;
     }
     if (f.size > MAX_MB * 1024 * 1024) {
@@ -100,7 +100,7 @@ export default function UploadModal({ open, onClose, subjects, defaultSubjectId 
           >
             <FileUp aria-hidden className="size-8 text-slate-400" />
             <span className="text-sm font-medium text-slate-700">Click to choose or drop a file here</span>
-            <span className="text-xs text-slate-400">PDF, Word, PowerPoint, TXT — up to {MAX_MB}MB</span>
+            <span className="text-xs text-slate-400">PDF, Word, PowerPoint, TXT or image — up to {MAX_MB}MB</span>
           </button>
         ) : (
           <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">

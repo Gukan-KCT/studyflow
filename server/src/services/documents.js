@@ -20,9 +20,11 @@ export function isDocumentProcessingActive(documentId) {
 /**
  * Extract, chunk, and persist. Status transitions:
  * PENDING -> PROCESSING -> READY | NEEDS_OCR | FAILED.
- * NEEDS_OCR = scanned PDF without extractable text; reported explicitly.
+ * NEEDS_OCR = neither the file nor local OCR yielded text; reported explicitly.
+ *
+ * options.onProgress receives { stage, percent }; options.signal cancels.
  */
-export async function processDocument(documentId) {
+export async function processDocument(documentId, { onProgress, signal, deferMarkdown = false } = {}) {
   // Prevent duplicate concurrent processing in this instance
   if (activeDocumentProcessors.has(documentId)) {
     logger.warn('Document processing already active in worker', { documentId });
@@ -53,7 +55,12 @@ export async function processDocument(documentId) {
     if (!doc) return;
 
     const buffer = await storage.get(doc.storageKey);
-    const extracted = await extractDocument(buffer, doc.fileExt);
+    const extracted = await extractDocument(buffer, doc.fileExt, {
+      signal,
+      onPage: (done, total) =>
+        onProgress?.({ stage: `Reading page ${done} of ${total}`, percent: Math.round((done / total) * 90) }),
+    });
+    signal?.throwIfAborted();
 
     if (extracted.needsOcr) {
       await prisma.document.update({
@@ -61,8 +68,8 @@ export async function processDocument(documentId) {
         data: {
           status: 'NEEDS_OCR',
           errorMessage:
-            'No extractable text found — this looks like a scanned PDF (images only). ' +
-            'OCR is not available, so AI features cannot use this document.',
+            'No readable text found, even after scanning the images for text (OCR). ' +
+            'A sharper or better-lit scan may work.',
           pageCount: extracted.pageCount ?? null,
           charCount: 0,
         },
@@ -102,10 +109,14 @@ export async function processDocument(documentId) {
     logger.info('document processed', { documentId, chunks: chunks.length, chars: extracted.charCount });
     // Fire-and-forget local Markdown preparation (no AI); failures are logged
     // and can be retried via the prepare endpoint without affecting READY.
-    const { queueMarkdownPreparation } = await import('./markdownPrep.js');
-    queueMarkdownPreparation(documentId);
+    if (!deferMarkdown) {
+      const { queueMarkdownPreparation } = await import('./markdownPrep.js');
+      queueMarkdownPreparation(documentId);
+    }
   } catch (err) {
-    const message = err?.expose ? err.message : 'Document processing failed — the file may be corrupt or unsupported';
+    const message = signal?.aborted
+      ? 'Processing was cancelled'
+      : err?.expose ? err.message : 'Document processing failed — the file may be corrupt or unsupported';
     logger.error('document processing failed', { documentId, error: err?.message });
     await prisma.document
       .update({
@@ -118,8 +129,64 @@ export async function processDocument(documentId) {
   }
 }
 
-/** Fire-and-forget wrapper so upload responses stay fast. */
+/**
+ * Job-queue entry point: extraction (with OCR), then Markdown preparation,
+ * which reuses the OCR results from the first step.
+ */
+export async function runDocumentJob(documentId, { onProgress, signal } = {}) {
+  // Left over from a run that a server restart interrupted
+  if (!isDocumentProcessingActive(documentId)) {
+    await prisma.document.updateMany({
+      where: { id: documentId, status: 'PROCESSING' },
+      data: { status: 'PENDING' },
+    });
+  }
+
+  let doc;
+  do {
+    onProgress?.({ stage: 'Reading document', percent: 5 });
+    await processDocument(documentId, { onProgress, signal, deferMarkdown: true });
+
+    doc = await prisma.document.findUnique({ where: { id: documentId } });
+    if (!doc) throw new Error('Document was deleted');
+    if (doc.status === 'FAILED') throw new Error(doc.errorMessage || 'Document processing failed');
+    if (doc.status === 'READY') {
+      onProgress?.({ stage: 'Preparing study text', percent: 92 });
+      const { prepareDocumentMarkdown } = await import('./markdownPrep.js');
+      // Plain text is already saved; Markdown can be prepared again on demand
+      await prepareDocumentMarkdown(documentId).catch(() => {});
+      doc = await prisma.document.findUnique({ where: { id: documentId } });
+    }
+    // PENDING here means a retry was requested while this job was finishing
+  } while (doc?.status === 'PENDING' && !signal?.aborted);
+
+  return { documentStatus: doc?.status ?? null };
+}
+
+/** Plain text needs no OCR and finishes instantly, so it skips the queue. */
+const isPlainText = (fileExt) => fileExt === 'txt' || fileExt === 'md';
+
+/** Queue processing in the background so upload responses stay fast. */
 export function queueDocumentProcessing(documentId) {
+  enqueueDocument(documentId).catch((err) => {
+    // For example when the job-type migration has not been applied yet
+    logger.warn('job queue unavailable, processing document directly', { documentId, error: err?.message });
+    processDirectly(documentId);
+  });
+}
+
+async function enqueueDocument(documentId) {
+  const doc = await prisma.document.findUnique({ where: { id: documentId } });
+  if (!doc) return;
+  if (isPlainText(doc.fileExt)) {
+    processDirectly(documentId);
+    return;
+  }
+  const { enqueueJob } = await import('./jobQueue.js');
+  await enqueueJob({ userId: doc.userId, documentId, type: 'DOCUMENT_PROCESSING' });
+}
+
+function processDirectly(documentId) {
   processDocument(documentId).catch((err) => {
     logger.error('unexpected processing crash', { documentId, error: err?.message });
     prisma.document
@@ -144,7 +211,7 @@ export async function reprocessDocument(documentId, { userId, force = false } = 
   }
 
   // Atomically claim the document for reprocessing by resetting to PENDING
-  const allowedStatuses = ['PENDING', 'FAILED', 'READY'];
+  const allowedStatuses = ['PENDING', 'FAILED', 'READY', 'NEEDS_OCR'];
   if (force || !isDocumentProcessingActive(documentId)) {
     allowedStatuses.push('PROCESSING');
   }
@@ -178,7 +245,13 @@ export async function reconcileDocumentsOnStartup() {
     if (dangling.length === 0) return;
 
     logger.info(`Reconciling ${dangling.length} interrupted document(s) from previous process run`);
+    // Documents with a live job are resumed by the job queue instead
+    const jobs = await prisma.generationJob.findMany({
+      where: { type: 'DOCUMENT_PROCESSING', status: { in: ['QUEUED', 'RUNNING'] } },
+    });
+    const queuedIds = new Set(jobs.map((j) => j.documentId));
     for (const doc of dangling) {
+      if (queuedIds.has(doc.id)) continue;
       // If legacy chunks already exist and processing had actually completed before restart
       const chunkCount = await prisma.documentChunk.count({ where: { documentId: doc.id } });
       if (chunkCount > 0 && doc.charCount != null && doc.charCount > 0) {
