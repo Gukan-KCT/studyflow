@@ -51,7 +51,7 @@ function Ring({ radius, duration, reverse, nodes, accent }) {
               <div
                 className={`grid size-12 place-items-center rounded-2xl border backdrop-blur ${
                   accent
-                    ? 'border-[#c8f53c]/50 bg-[#1a2012] text-[#c8f53c]'
+                    ? 'border-[#b5d77a]/50 bg-[#1c2116] text-[#b5d77a]'
                     : 'border-white/15 bg-[#171922] text-white'
                 }`}
                 style={{ animation: 'sf-pulse-ring 2.6s ease-out infinite' }}
@@ -73,13 +73,13 @@ export default function StudyOrbit() {
   return (
     <div aria-hidden className="relative mx-auto aspect-square w-full max-w-[560px] select-none">
       {/* soft core glow */}
-      <div className="absolute left-1/2 top-1/2 size-64 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#c8f53c]/10 blur-3xl" />
+      <div className="absolute left-1/2 top-1/2 size-64 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#b5d77a]/10 blur-3xl" />
 
       {/* particles flowing from the document to the tools */}
       {PARTICLES.map((p, i) => (
         <span
           key={i}
-          className="absolute left-1/2 top-1/2 size-1.5 rounded-full bg-[#c8f53c] shadow-[0_0_8px_#c8f53c]"
+          className="absolute left-1/2 top-1/2 size-1.5 rounded-full bg-[#b5d77a] shadow-[0_0_8px_#b5d77a]"
           style={{
             '--a': `${p.angle}deg`,
             '--r': `${p.radius}px`,
@@ -100,7 +100,7 @@ export default function StudyOrbit() {
       >
         <div className="relative h-full w-full overflow-hidden rounded-2xl border border-white/15 bg-gradient-to-b from-[#1c1f2b] to-[#12141c] p-3.5 shadow-2xl shadow-black/60">
           <div className="mb-3 flex items-center gap-1.5">
-            <FileText className="size-4 text-[#c8f53c]" />
+            <FileText className="size-4 text-[#b5d77a]" />
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">notes.pdf</span>
           </div>
           <div className="mb-2 h-2 w-2/3 rounded bg-white/40" />
@@ -112,10 +112,10 @@ export default function StudyOrbit() {
             />
           ))}
           <div
-            className="absolute inset-x-0 h-8 bg-gradient-to-b from-transparent via-[#c8f53c]/25 to-transparent"
+            className="absolute inset-x-0 h-8 bg-gradient-to-b from-transparent via-[#b5d77a]/25 to-transparent"
             style={{ animation: 'sf-scan 3.2s ease-in-out infinite' }}
           >
-            <div className="absolute inset-x-0 top-1/2 h-px bg-[#c8f53c]/80 shadow-[0_0_10px_#c8f53c]" />
+            <div className="absolute inset-x-0 top-1/2 h-px bg-[#b5d77a]/80 shadow-[0_0_10px_#b5d77a]" />
           </div>
         </div>
       </div>

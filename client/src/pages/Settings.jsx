@@ -23,6 +23,7 @@ import {
 import { api, ApiError } from '../api.js';
 import { useAuth } from '../auth.jsx';
 import PageShell from '../components/PageShell.jsx';
+import ThemePicker from '../components/ThemePicker.jsx';
 import {
   Card,
   CardHeader,
@@ -534,6 +535,8 @@ export default function Settings() {
               )}
             </div>
           </Card>
+
+          <ThemePicker />
         </div>
 
         {/* ── Sidebar: Security & Account ──────────────────────────────── */}

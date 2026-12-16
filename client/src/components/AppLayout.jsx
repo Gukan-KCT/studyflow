@@ -87,9 +87,9 @@ export default function AppLayout({ dueCount }) {
   );
 
   return (
-    <div className="flex h-full">
+    <div className="sf-backdrop flex h-full">
       {/* Desktop sidebar */}
-      <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white lg:block">{sidebar}</aside>
+      <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white/70 backdrop-blur lg:block">{sidebar}</aside>
 
       {/* Mobile drawer */}
       {mobileOpen && (

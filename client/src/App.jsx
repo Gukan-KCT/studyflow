@@ -13,6 +13,7 @@ import Progress from './pages/Progress.jsx';
 import Usage from './pages/Usage.jsx';
 import Settings from './pages/Settings.jsx';
 import SharedQuizPage from './pages/SharedQuizPage.jsx';
+import { ThemeProvider, WorkspaceTheme } from './theme/ThemeContext.jsx';
 
 function RequireAuth({ children }) {
   const { user, status } = useAuth();
@@ -33,11 +34,12 @@ function Shell() {
 
 export default function App() {
   return (
+    <ThemeProvider>
     <AuthProvider>
       <Routes>
         <Route path="/login" element={<AuthPage />} />
-        <Route path="/shared/quiz/:token" element={<SharedQuizPage />} />
-        <Route element={<RequireAuth><Shell /></RequireAuth>}>
+        <Route path="/shared/quiz/:token" element={<WorkspaceTheme><SharedQuizPage /></WorkspaceTheme>} />
+        <Route element={<WorkspaceTheme><RequireAuth><Shell /></RequireAuth></WorkspaceTheme>}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/library" element={<Library />} />
           <Route path="/library/:documentId" element={<DocumentPage />} />
@@ -50,5 +52,6 @@ export default function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AuthProvider>
+    </ThemeProvider>
   );
 }

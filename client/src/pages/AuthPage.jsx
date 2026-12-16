@@ -8,14 +8,14 @@ import { AUTH_CSS } from '../components/auth/authStyles.js';
 
 const darkInput =
   'h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 text-sm text-white placeholder:text-slate-500 ' +
-  'transition-colors focus:border-[#c8f53c]/70 focus:bg-white/[0.06] focus:outline-none focus:ring-2 focus:ring-[#c8f53c]/20';
+  'transition-colors focus:border-[#b5d77a]/70 focus:bg-white/[0.06] focus:outline-none focus:ring-2 focus:ring-[#b5d77a]/20';
 
 function DarkField({ label, hint, required, children }) {
   return (
     <label className="block">
       <span className="mb-1.5 flex items-baseline gap-1 text-[13px] font-medium text-slate-300">
         {label}
-        {required && <span className="text-[#c8f53c]">*</span>}
+        {required && <span className="text-[#b5d77a]">*</span>}
       </span>
       {children}
       {hint && <span className="mt-1 block text-xs text-slate-500">{hint}</span>}
@@ -69,7 +69,7 @@ export default function AuthPage() {
       {/* backdrop: animated aurora + dot grid */}
       <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="absolute -left-40 -top-40 size-[560px] rounded-full bg-indigo-600/25 blur-[120px]" style={{ animation: 'sf-aurora 18s ease-in-out infinite' }} />
-        <div className="absolute -right-32 top-24 size-[460px] rounded-full bg-[#c8f53c]/10 blur-[120px]" style={{ animation: 'sf-aurora 22s ease-in-out infinite reverse' }} />
+        <div className="absolute -right-32 top-24 size-[460px] rounded-full bg-[#b5d77a]/10 blur-[120px]" style={{ animation: 'sf-aurora 22s ease-in-out infinite reverse' }} />
         <div className="sf-grid-bg absolute inset-0" />
       </div>
 
@@ -77,7 +77,7 @@ export default function AuthPage() {
       <header className="relative z-10 border-b border-white/5 bg-black/20 backdrop-blur">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
           <div className="flex items-center gap-2.5">
-            <span className="grid size-9 place-items-center rounded-xl bg-[#c8f53c] text-black shadow-[0_0_24px_rgba(200,245,60,.35)]">
+            <span className="grid size-9 place-items-center rounded-xl bg-[#b5d77a] text-black shadow-[0_0_24px_rgba(181,215,122,.35)]">
               <GraduationCap aria-hidden className="size-5" />
             </span>
             <h1 className="text-lg font-bold tracking-tight">StudyFlow</h1>
@@ -96,7 +96,7 @@ export default function AuthPage() {
             <button
               type="button"
               onClick={() => switchMode('register')}
-              className="rounded-lg bg-[#c8f53c] px-3.5 py-2 text-sm font-semibold text-black transition-transform hover:scale-[1.03]"
+              className="rounded-lg bg-[#b5d77a] px-3.5 py-2 text-sm font-semibold text-black transition-transform hover:scale-[1.03]"
             >
               Get started
             </button>
@@ -108,7 +108,7 @@ export default function AuthPage() {
       <main className="relative z-10">
         <div className="mx-auto grid max-w-6xl items-center gap-10 px-5 pb-10 pt-10 sm:px-8 lg:grid-cols-[1.05fr_1fr] lg:pt-16">
           <div className="order-2 lg:order-1">
-            <span className="sf-enter mb-5 inline-flex items-center gap-2 rounded-full border border-[#c8f53c]/30 bg-[#c8f53c]/10 px-3 py-1 text-xs font-medium text-[#e6ff9e]">
+            <span className="sf-enter mb-5 inline-flex items-center gap-2 rounded-full border border-[#b5d77a]/30 bg-[#b5d77a]/10 px-3 py-1 text-xs font-medium text-[#dcebc0]">
               <Sparkles aria-hidden className="size-3.5" />
               Your personal AI study workspace
             </span>
@@ -132,7 +132,7 @@ export default function AuthPage() {
           {/* auth card */}
           <div className="order-1 lg:order-2 lg:self-start lg:pt-4">
             <div className="sf-enter relative mx-auto w-full max-w-md" style={{ animationDelay: '120ms' }}>
-              <div aria-hidden className="absolute -inset-px rounded-3xl bg-gradient-to-b from-[#c8f53c]/40 via-white/10 to-indigo-500/30 opacity-70" />
+              <div aria-hidden className="absolute -inset-px rounded-3xl bg-gradient-to-b from-[#b5d77a]/40 via-white/10 to-indigo-500/30 opacity-70" />
               <div className="relative rounded-3xl bg-[#101219]/95 p-6 shadow-2xl shadow-black/60 backdrop-blur sm:p-7">
                 <div className="mb-1 text-xl font-bold tracking-tight">
                   {mode === 'login' ? 'Welcome back' : 'Start studying smarter'}
@@ -144,7 +144,7 @@ export default function AuthPage() {
                 <div className="relative mb-5 grid grid-cols-2 rounded-xl bg-white/[0.05] p-1" role="tablist">
                   <span
                     aria-hidden
-                    className="absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-lg bg-[#c8f53c] shadow-[0_0_18px_rgba(200,245,60,.35)] transition-transform duration-300 ease-out"
+                    className="absolute bottom-1 left-1 top-1 w-[calc(50%-4px)] rounded-lg bg-[#b5d77a] shadow-[0_0_18px_rgba(181,215,122,.35)] transition-transform duration-300 ease-out"
                     style={{ transform: mode === 'register' ? 'translateX(100%)' : 'translateX(0)' }}
                   />
                   {['login', 'register'].map((m) => (
@@ -210,7 +210,7 @@ export default function AuthPage() {
                   <button
                     type="submit"
                     disabled={mutation.isPending}
-                    className="group flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#c8f53c] text-sm font-semibold text-black transition-all hover:shadow-[0_0_28px_rgba(200,245,60,.45)] disabled:cursor-not-allowed disabled:opacity-70"
+                    className="group flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#b5d77a] text-sm font-semibold text-black transition-all hover:shadow-[0_0_28px_rgba(181,215,122,.45)] disabled:cursor-not-allowed disabled:opacity-70"
                   >
                     {mutation.isPending && <Loader2 aria-hidden className="size-4 animate-spin" />}
                     {mode === 'login' ? 'Sign in' : 'Create account'}
@@ -221,7 +221,7 @@ export default function AuthPage() {
                 </form>
 
                 <p className="mt-5 flex items-center justify-center gap-1.5 text-center text-xs text-slate-500">
-                  <ShieldCheck aria-hidden className="size-3.5 text-[#c8f53c]/80" />
+                  <ShieldCheck aria-hidden className="size-3.5 text-[#b5d77a]/80" />
                   Your documents and API keys stay on your server. Nothing is shared.
                 </p>
               </div>
@@ -235,14 +235,14 @@ export default function AuthPage() {
             <StudyOrbit />
           </div>
           <div>
-            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.2em] text-[#c8f53c]">How it works</p>
+            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.2em] text-[#b5d77a]">How it works</p>
             <h2 id="sf-how-title" className="text-2xl font-bold tracking-tight sm:text-3xl">
               One document in. A whole study kit out.
             </h2>
             <ol className="mt-6 space-y-4">
               {STEPS.map((s, i) => (
                 <li key={s.title} className="flex gap-4 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-                  <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-[#c8f53c] text-sm font-bold text-black">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-[#b5d77a] text-sm font-bold text-black">
                     {i + 1}
                   </span>
                   <div>

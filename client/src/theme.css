@@ -1,0 +1,76 @@
+/*
+ * StudyFlow workspace themes.
+ *
+ * The palette (slate / white / indigo / violet / purple variables) is set
+ * inline on `.sf-theme` from src/theme/themes.js, so a theme switch re-colours
+ * every page at once. This file holds what does not change per theme:
+ * the backdrop, and dark-mode adjustments for status colours and for elements
+ * that were designed dark already (overlays, code blocks).
+ */
+@media screen {
+  .sf-theme {
+    background-color: var(--sf-bg);
+    color: var(--color-slate-800);
+  }
+  .sf-theme[data-mode="dark"] { color-scheme: dark; }
+  .sf-theme[data-mode="light"] { color-scheme: light; }
+
+  /* Soft glow behind the workspace, echoing the login page. */
+  .sf-theme .sf-backdrop {
+    background:
+      radial-gradient(600px circle at 0% 0%, var(--sf-glow-1), transparent 60%),
+      radial-gradient(520px circle at 100% 10%, var(--sf-glow-2), transparent 60%),
+      var(--sf-bg);
+  }
+
+  .sf-theme :focus-visible { outline-color: var(--sf-accent); }
+  .sf-theme ::selection { background: color-mix(in srgb, var(--sf-accent) 35%, transparent); }
+
+  /* ── dark themes only ── */
+  .sf-theme[data-mode="dark"] {
+    /* error */
+    --color-rose-50: #1e0f14; --color-rose-100: #2b1219; --color-rose-200: #4d1c29; --color-rose-300: #8a2a42;
+    --color-rose-400: #fb7185; --color-rose-500: #f43f5e; --color-rose-600: #fb7185; --color-rose-700: #fda4af;
+    --color-rose-800: #fecdd3; --color-rose-900: #ffe4e6;
+    /* success */
+    --color-emerald-50: #0b1a14; --color-emerald-100: #0f251c; --color-emerald-200: #154230; --color-emerald-300: #1f6b4c;
+    --color-emerald-400: #34d399; --color-emerald-500: #10b981; --color-emerald-600: #34d399; --color-emerald-700: #6ee7b7;
+    --color-emerald-800: #a7f3d0; --color-emerald-900: #d1fae5;
+    /* warning */
+    --color-amber-50: #1d1608; --color-amber-100: #2a1f0a; --color-amber-200: #4a3510; --color-amber-300: #8a5a12;
+    --color-amber-400: #fbbf24; --color-amber-500: #f59e0b; --color-amber-600: #fbbf24; --color-amber-700: #fcd34d;
+    --color-amber-800: #fde68a; --color-amber-900: #fef3c7;
+    /* info */
+    --color-sky-50: #0a1820; --color-sky-100: #0c2230; --color-sky-200: #0f3a52; --color-sky-300: #1c6187;
+    --color-sky-400: #38bdf8; --color-sky-500: #0ea5e9; --color-sky-600: #38bdf8; --color-sky-700: #7dd3fc;
+    --color-sky-800: #bae6fd; --color-sky-900: #e0f2fe;
+    --color-orange-50: #1e1209; --color-orange-100: #2b170b; --color-orange-200: #4d2a12; --color-orange-300: #8a4517;
+    --color-orange-400: #fb923c; --color-orange-500: #f97316; --color-orange-600: #fb923c; --color-orange-700: #fdba74;
+    --color-orange-800: #fed7aa; --color-orange-900: #ffedd5;
+  }
+
+  /* Dimming overlays behind dialogs and the mobile menu stay dark. */
+  .sf-theme[data-mode="dark"] .bg-slate-900\/50 { background-color: rgb(0 0 0 / 0.6); }
+
+  /* Code blocks are dark in every theme: give them fixed light-on-black neutrals. */
+  .sf-theme .bg-slate-950 {
+    background-color: #07080c;
+    --color-slate-200: #e2e5eb;
+    --color-slate-400: #9399a9;
+    --color-slate-800: #232733;
+    --color-slate-900: #0f1118;
+  }
+}
+
+/* Printing always uses the original light palette, whatever the theme. */
+@media print {
+  .sf-theme {
+    --color-white: #ffffff !important;
+    --color-slate-50: #f8fafc !important; --color-slate-100: #f1f5f9 !important; --color-slate-200: #e2e8f0 !important;
+    --color-slate-300: #cbd5e1 !important; --color-slate-400: #94a3b8 !important; --color-slate-500: #64748b !important;
+    --color-slate-600: #475569 !important; --color-slate-700: #334155 !important; --color-slate-800: #1e293b !important;
+    --color-slate-900: #0f172a !important; --color-slate-950: #020617 !important;
+    --color-indigo-50: #eef2ff !important; --color-indigo-100: #e0e7ff !important; --color-indigo-500: #6366f1 !important;
+    --color-indigo-600: #4f46e5 !important; --color-indigo-700: #4338ca !important;
+  }
+}
