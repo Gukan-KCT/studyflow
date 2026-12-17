@@ -60,3 +60,5 @@ if (command === 'stop') {
   console.error('Usage: node scripts/db.mjs [start|stop]');
   process.exit(1);
 }
+
+//
