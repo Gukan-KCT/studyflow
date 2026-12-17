@@ -68,9 +68,9 @@ const DARKBLOOM_COMBINE_CHAR_LIMIT = Number(process.env.DARKBLOOM_COMBINE_CHAR_L
  * with the model's demonstrated reasoning appetite. Configurable via
  * STUDY_GUIDE_SECTION_MAX_TOKENS.
  */
-const DEFAULT_SECTION_MAX_TOKENS = Number(process.env.STUDY_GUIDE_SECTION_MAX_TOKENS) || 4096;
-const DARKBLOOM_SECTION_MAX_TOKENS = Number(process.env.DARKBLOOM_SECTION_MAX_TOKENS) || 8192;
-const SECTION_MAX_TOKENS_HARD_CAP = 16_384;
+const DEFAULT_SECTION_MAX_TOKENS = Number(process.env.STUDY_GUIDE_SECTION_MAX_TOKENS) || 8192;
+const DARKBLOOM_SECTION_MAX_TOKENS = Number(process.env.DARKBLOOM_SECTION_MAX_TOKENS) || 16_384;
+const SECTION_MAX_TOKENS_HARD_CAP = 32_768;
 
 export function effectiveSectionMaxTokens({ baseUrl, provider, model, isLocal, isReasoning } = {}) {
   const url = String(baseUrl ?? '');
@@ -96,11 +96,11 @@ export function effectiveCombineCharLimit({ provider, baseUrl } = {}) {
  * Overridable via process.env.AI_MAX_OUTPUT_TOKENS.
  */
 export const PROVIDER_DEFAULT_OUTPUT_TOKEN_LIMITS = {
-  gemini: 8192,
-  anthropic: 8192,
-  groq: 8192,
-  'openai-compatible': 8192,
-  openai: 4096,
+  gemini: 16_384,
+  anthropic: 16_384,
+  groq: 16_384,
+  'openai-compatible': 16_384,
+  openai: 8192,
 };
 
 /**
@@ -112,9 +112,9 @@ export function providerTokenCeiling({ provider, baseUrl, isLocal } = {}) {
   if (Number.isFinite(envLimit) && envLimit > 0) return envLimit;
 
   const url = String(baseUrl ?? '');
-  if (/darkbloom/i.test(url)) return 8192;
-  if (isLocal || isLocalEndpoint({ provider, baseUrl })) return 8192;
-  return PROVIDER_DEFAULT_OUTPUT_TOKEN_LIMITS[provider] ?? 4096;
+  if (/darkbloom/i.test(url)) return 16_384;
+  if (isLocal || isLocalEndpoint({ provider, baseUrl })) return 16_384;
+  return PROVIDER_DEFAULT_OUTPUT_TOKEN_LIMITS[provider] ?? 8192;
 }
 
 /**
@@ -159,18 +159,18 @@ export function calculateItemTokenBudget({ feature, itemCount, provider, baseUrl
   });
 
   // Base allowance for system prompt, JSON wrappers, and reasoning overhead
-  const baseOverhead = reasoning ? 2048 : 512;
+  const baseOverhead = reasoning ? 4096 : 1024;
 
   // Expected tokens per structured item
-  let tokensPerItem = 140; // Flashcards: front (term) + back (answer)
+  let tokensPerItem = 280; // Flashcards: front (term) + back (answer)
   if (feature === 'quiz' || feature === 'quizzes') {
-    tokensPerItem = 360; // MCQ has 4 options, feedback, explanation, metadata
+    tokensPerItem = 720; // MCQ has 4 options, feedback, explanation, metadata
   } else if (feature === 'study-guide' || feature === 'test-yourself' || feature === 'study-guide-questions') {
-    tokensPerItem = 280; // Question + 1-3 sentence answer + JSON formatting
+    tokensPerItem = 560; // Question + 1-3 sentence answer + JSON formatting
   }
 
   const rawBudget = baseOverhead + count * tokensPerItem;
-  const minFloor = reasoning ? 3072 : 1536;
+  const minFloor = reasoning ? 6144 : 3072;
   const budget = Math.max(minFloor, rawBudget);
 
   return Math.min(budget, ceiling);

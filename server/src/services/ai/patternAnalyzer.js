@@ -211,7 +211,7 @@ export async function analyzeSamplePaperPattern({ samplePapers, documentTitle, c
         content: `${PATTERN_ANALYSIS_PROMPT}\n\nSubject / Module Context: ${documentTitle || 'Study Module'}\n\n<sample_papers>\n${boundedText}\n</sample_papers>`,
       },
     ],
-    maxTokens: 4096,
+    maxTokens: 8192,
     temperature: 0.2,
     json: true,
     meta: { userId: effectiveUserId, feature: 'model-paper-analysis', operationId: newOperationId() },

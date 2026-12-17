@@ -1,57 +1,203 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { MessageSquareText, SendHorizonal, Loader2, Trash2, Quote, Plus, MessageSquarePlus } from 'lucide-react';
+import { MessageSquareText, SendHorizonal, Loader2, Trash2, Plus, MessageSquarePlus, FileText, Globe, ExternalLink } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { Button, Card, Badge, Modal, Textarea } from './ui.jsx';
 import MarkdownLite from './MarkdownLite.jsx';
 
-function CitationChip({ citation, documentId, onJump }) {
-  const label =
-    citation.page != null
-      ? `S: ${citation.pageEnd > citation.page ? `${citation.page}–${citation.pageEnd}` : citation.page}`
-      : 'Source';
+// Citation tags like [S2] or [S1, W1] stay in the saved answer (they are what
+// maps the text to its sources) but are hidden when reading; the consolidated
+// Sources list below the answer replaces them.
+export function cleanAnswer(text, { streaming = false } = {}) {
+  let out = String(text ?? '')
+    .replace(/[ \t]*\[(?:[SW]\d+\s*[,;]?\s*)+\]/g, '')
+    .replace(/[ \t]+([.,;:!?])/g, '$1');
+  // mid-stream, hide a tag that has started but not closed yet ("[S", "[S1,")
+  if (streaming) out = out.replace(/[ \t]*\[(?:[SW]?\d*\s*[,;]?\s*)*$/, '');
+  // Models often put blank lines between list items; keep them one list so a
+  // numbered list counts 1, 2, 3 instead of restarting at 1 for every item.
+  const LIST_ITEM = /^([ \t]*(?:\d+[.)]|[-*])[ \t]+.*)\n(?:[ \t]*\n)+(?=[ \t]*(?:\d+[.)]|[-*])[ \t]+)/gm;
+  let previous;
+  do {
+    previous = out;
+    out = out.replace(LIST_ITEM, '$1\n');
+  } while (out !== previous);
+  return out;
+}
+
+const UNIT_LABEL = { pptx: 'Slide', ppt: 'Slide', pdf: 'Page' };
+
+function citationTitle(citation) {
+  if (citation.title) return citation.title;
+  // older answers have no title: use the slide heading or the excerpt's opening words
+  const text = String(citation.snippet ?? '');
+  const heading = text.match(/##\s*Slide\s+\d+\s*[:.\-–]?\s*([^\n]+)/)?.[1];
+  const source = (heading ?? text).replace(/<!--.*?-->/g, ' ').replace(/[#*_`…]/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = source.split(' ').slice(0, 7).join(' ');
+  return words.length > 60 ? `${words.slice(0, 60)}…` : words || null;
+}
+
+/** Document and web sources of one answer, each listed once. */
+export function groupSources(citations = []) {
+  const documents = [];
+  const web = [];
+  const seen = new Set();
+  for (const c of citations) {
+    if (!c) continue;
+    if (c.kind === 'web') {
+      if (!c.url || seen.has(c.url)) continue;
+      seen.add(c.url);
+      web.push(c);
+    } else {
+      const key = c.page != null ? `p${c.page}-${c.pageEnd ?? c.page}` : `c${c.chunkId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      documents.push(c);
+    }
+  }
+  return { documents, web };
+}
+
+function SourceList({ citations, fileExt, onJump }) {
+  const { documents, web } = groupSources(citations);
+  if (!documents.length && !web.length) return null;
+  const unit = UNIT_LABEL[fileExt] ?? 'Page';
   return (
-    <button
-      onClick={() => onJump(citation)}
-      title={citation.snippet?.slice(0, 200)}
-      className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100"
-    >
-      <Quote aria-hidden className="size-3" /> {citation.ref} · {label}
-    </button>
+    <div className="mt-4 border-t border-slate-100 pt-3">
+      <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">Sources</p>
+      <ul className="space-y-0.5">
+        {documents.map((c) => {
+          const where =
+            c.page == null
+              ? 'Document'
+              : `${unit} ${c.pageEnd > c.page ? `${c.page}–${c.pageEnd}` : c.page}`;
+          const title = citationTitle(c);
+          return (
+            <li key={`d-${c.ref}-${c.chunkId}`}>
+              <button
+                type="button"
+                onClick={() => onJump(c)}
+                title={c.snippet?.slice(0, 200)}
+                className="group flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] text-slate-600 transition-colors hover:bg-indigo-50 hover:text-indigo-700"
+              >
+                <FileText aria-hidden className="size-3.5 shrink-0 text-slate-400 group-hover:text-indigo-500" />
+                <span className="shrink-0 font-medium text-slate-800 group-hover:text-indigo-700">{where}</span>{' '}
+                {title && <span className="min-w-0 truncate">· {title}</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {web.length > 0 && (
+        <>
+          <p className="mb-1.5 mt-2.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">From the web</p>
+          <ul className="space-y-0.5">
+            {web.map((c) => (
+              <li key={`w-${c.url}`}>
+                <a
+                  href={c.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={c.snippet?.slice(0, 200)}
+                  className="group flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-slate-600 transition-colors hover:bg-indigo-50 hover:text-indigo-700"
+                >
+                  <Globe aria-hidden className="size-3.5 shrink-0 text-slate-400 group-hover:text-indigo-500" />
+                  <span className="min-w-0 truncate font-medium text-slate-800 group-hover:text-indigo-700">{c.title}</span>{' '}
+                  <span className="shrink-0 text-slate-400">· {safeHost(c.url)}</span>
+                  <ExternalLink aria-hidden className="size-3 shrink-0 text-slate-400" />
+                </a>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
   );
 }
 
-function MessageBubble({ message, onJump, isUser }) {
-  return (
-    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
-      <div
-        className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm ${
-          isUser ? 'rounded-br-sm bg-indigo-600 text-white' : 'rounded-bl-sm border border-slate-200 bg-white text-slate-800 shadow-sm'
-        }`}
-      >
-        {isUser ? (
+function safeHost(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return 'external';
+  }
+}
+
+// Answer typography: a step up from the rest of the UI (15px, 16px on desktop)
+// with roomier lines, paragraph and list spacing, and clearer headings.
+const ANSWER_PROSE =
+  '[&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ' +
+  '[&_p]:my-3 [&_p]:text-[15px] [&_p]:leading-7 md:[&_p]:text-base ' +
+  '[&_li]:text-[15px] [&_li]:leading-7 md:[&_li]:text-base [&_li]:pl-1 ' +
+  '[&_ul]:my-3 [&_ol]:my-3 [&_ul]:space-y-1.5 [&_ol]:space-y-1.5 [&_ol]:marker:font-semibold [&_ol]:marker:text-slate-500 ' +
+  '[&_h3]:mb-2 [&_h3]:mt-6 [&_h3]:text-[17px] md:[&_h3]:text-lg [&_h3]:pb-1.5 ' +
+  '[&_h4]:mb-1.5 [&_h4]:mt-5 [&_h4]:text-[15px] md:[&_h4]:text-base ' +
+  '[&_h2]:mt-6 [&_h2]:text-lg md:[&_h2]:text-xl ' +
+  '[&_strong]:font-semibold [&_strong]:text-slate-900 [&_code]:text-[0.9em]';
+
+const ASSISTANT_BUBBLE =
+  'max-w-[min(92%,46rem)] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-5 py-4 text-slate-800 shadow-sm';
+
+function MessageBubble({ message, onJump, isUser, fileExt }) {
+  if (isUser) {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-indigo-600 px-4 py-3 text-sm text-white">
           <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
-        ) : (
-          <>
-            <MarkdownLite content={message.content} className="leading-relaxed [&_p]:my-1" />
-            {message.citations?.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1.5 border-t border-slate-100 pt-2">
-                {message.citations.map((c) => (
-                  <CitationChip key={`${message.id}-${c.ref}`} citation={c} onJump={onJump} />
-                ))}
-              </div>
-            )}
-          </>
-        )}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex justify-start">
+      <div className={ASSISTANT_BUBBLE}>
+        <MarkdownLite content={cleanAnswer(message.content)} className={ANSWER_PROSE} />
+        <SourceList citations={message.citations} fileExt={fileExt} onJump={onJump} />
       </div>
     </div>
   );
 }
 
+function readStored(key) {
+  try {
+    return window.sessionStorage.getItem(key) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key, value) {
+  try {
+    if (value) window.sessionStorage.setItem(key, value);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    /* storage unavailable: state still works for this mount */
+  }
+}
+
 export default function TutorTab({ document, onJumpToPage }) {
   const queryClient = useQueryClient();
-  const [sessionId, setSessionId] = useState(null);
-  const [input, setInput] = useState('');
+  // The active conversation and the unsent draft are kept per document in
+  // sessionStorage. Switching workspace tabs (including via a citation click)
+  // unmounts this component; before, it came back with no session selected,
+  // which looked like a brand-new conversation. Only "New conversation" clears it.
+  const storageKey = `studyflow.tutor.${document.id}`;
+  const [sessionId, setSessionIdState] = useState(() => readStored(`${storageKey}.session`));
+  const [input, setInputState] = useState(() => readStored(`${storageKey}.draft`) ?? '');
+  const setSessionId = useCallback(
+    (id) => {
+      setSessionIdState(id);
+      writeStored(`${storageKey}.session`, id);
+    },
+    [storageKey]
+  );
+  const setInput = useCallback(
+    (text) => {
+      setInputState(text);
+      writeStored(`${storageKey}.draft`, text);
+    },
+    [storageKey]
+  );
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [streamingState, setStreamingState] = useState(null);
@@ -71,7 +217,21 @@ export default function TutorTab({ document, onJumpToPage }) {
     queryKey: ['chat-session', sessionId],
     queryFn: () => api.get(`/chat/sessions/${sessionId}`),
     enabled: !!sessionId,
+    retry: (count, err) => !(err instanceof ApiError && err.status === 404) && count < 2,
+    // Left the tab while an answer was streaming: the server still saves it, so
+    // poll briefly until it appears instead of showing an unanswered question.
+    refetchInterval: (query) => {
+      if (streamingState) return false;
+      const last = query.state.data?.session?.messages?.at(-1);
+      const recent = last && Date.now() - new Date(last.createdAt).getTime() < 3 * 60 * 1000;
+      return last?.role === 'USER' && recent ? 2500 : false;
+    },
   });
+
+  // A remembered conversation that no longer exists (deleted elsewhere)
+  useEffect(() => {
+    if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 404) setSessionId(null);
+  }, [sessionQuery.error, setSessionId]);
 
   const sessionsQuery = useQuery({
     queryKey: ['chat-sessions', document.id],
@@ -297,7 +457,7 @@ export default function TutorTab({ document, onJumpToPage }) {
             </div>
             <h3 className="text-sm font-semibold text-slate-900">Ask anything about “{document.title}”</h3>
             <p className="max-w-sm text-sm text-slate-500">
-              The tutor searches this document and answers with page references. It only uses your document's content.
+              The tutor answers from this document and lists the slides or pages it used. When the document doesn't cover something, it may add a little outside context, clearly marked with links.
             </p>
           </div>
         )}
@@ -307,6 +467,7 @@ export default function TutorTab({ document, onJumpToPage }) {
             message={m}
             isUser={m.role === 'USER'}
             onJump={onJumpToPage}
+            fileExt={document.fileExt}
           />
         ))}
         {streamingState && (
@@ -317,16 +478,16 @@ export default function TutorTab({ document, onJumpToPage }) {
               onJump={onJumpToPage}
             />
             <div className="flex justify-start">
-              <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 shadow-sm">
+              <div className={ASSISTANT_BUBBLE}>
                 {streamingState.status === 'thinking' && !streamingState.assistantText && (
-                  <div className="flex items-center gap-2 text-slate-500">
+                  <div className="flex items-center gap-2 text-sm text-slate-500">
                     <Loader2 aria-hidden className="size-4 animate-spin text-indigo-500" />
                     Searching the document and thinking…
                   </div>
                 )}
                 {streamingState.assistantText && (
                   <>
-                    <MarkdownLite content={streamingState.assistantText} className="leading-relaxed [&_p]:my-1" />
+                    <MarkdownLite content={cleanAnswer(streamingState.assistantText, { streaming: true })} className={ANSWER_PROSE} />
                     <div className="mt-2 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs font-medium text-indigo-600">
                       <span className="inline-block size-1.5 animate-pulse rounded-full bg-indigo-500" />
                       Streaming response…

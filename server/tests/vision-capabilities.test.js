@@ -69,7 +69,7 @@ describe('Phase 3 Milestone 1 — Model Capability Detection & Semantic Probe Su
 
     const body = JSON.parse(init.body);
     expect(body.model).toBe('ternary-bonsai-2-27b');
-    expect(body.max_tokens).toBe(10);
+    expect(body.max_tokens).toBe(20);
     expect(body.temperature).toBe(0.1);
     expect(body.messages[0].content[0].text).toContain('triangle');
     expect(body.messages[0].content[1].type).toBe('image_url');

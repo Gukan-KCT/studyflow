@@ -308,8 +308,8 @@ async function generateSectionContent({ cfg, sectionKey, sectionTitle, chunks, s
   const baseBudget = effectiveSectionMaxTokens(cfg);
   const attempts = [
     { maxTokens: baseBudget, contextChunks: targetChunks, itemCap: null },
-    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: targetChunks, itemCap: 6 },
-    { maxTokens: Math.min(baseBudget * 2, 16_384), contextChunks: halveChunks(targetChunks), itemCap: 4 },
+    { maxTokens: Math.min(baseBudget * 2, 32_768), contextChunks: targetChunks, itemCap: 6 },
+    { maxTokens: Math.min(baseBudget * 2, 32_768), contextChunks: halveChunks(targetChunks), itemCap: 4 },
   ];
 
   let lastErr = null;
@@ -511,13 +511,13 @@ export async function generateTestYourself({
     { type: 'single', maxTokens: baseBudget, chunks: targetChunks, count },
     {
       type: count >= 4 ? 'split' : 'single',
-      maxTokens: Math.min(baseBudget * 2, 16_384),
+      maxTokens: Math.min(baseBudget * 2, 32_768),
       chunks: targetChunks,
       count: count >= 4 ? count : Math.max(3, count),
     },
     {
       type: 'single',
-      maxTokens: Math.min(baseBudget * 2, 16_384),
+      maxTokens: Math.min(baseBudget * 2, 32_768),
       chunks: halveChunks(targetChunks),
       count: 3,
     },
