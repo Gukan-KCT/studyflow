@@ -113,11 +113,11 @@ function callGuide(chatImpl) {
 }
 
 describe('study-guide token budgets', () => {
-  it('uses the provider-aware section budget (Darkbloom 8192, default 4096)', () => {
-    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.darkbloom.dev/v1' })).toBe(8192);
-    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.openai.com/v1' })).toBe(4096);
+  it('uses the provider-aware section budget (Darkbloom 16384, default 8192)', () => {
+    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.darkbloom.dev/v1' })).toBe(16_384);
+    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.openai.com/v1' })).toBe(8192);
     // hard cap respected
-    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.darkbloom.dev/v1' })).toBeLessThanOrEqual(16_384);
+    expect(effectiveSectionMaxTokens({ baseUrl: 'https://api.darkbloom.dev/v1' })).toBeLessThanOrEqual(32_768);
   });
 });
 
@@ -126,11 +126,11 @@ describe('study-guide recovery ladder', () => {
     const budgets = [];
     chatMock.mockImplementation(async ({ messages, maxTokens }) => {
       budgets.push({ maxTokens, prompt: messages[0].content });
-      // attempt 1 (big-idea, 8192): succeeds
+      // attempt 1 (big-idea, 16384): succeeds
       if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
-      // must-remember: attempt 1 (8192) exhausted → attempt 2 (16384) succeeds
+      // must-remember: attempt 1 (16384) exhausted → attempt 2 (32768) succeeds
       if (messages[0].content.includes('Must Remember')) {
-        if (maxTokens === 8192) throw exhaustedReasoningError();
+        if (maxTokens === 16_384) throw exhaustedReasoningError();
         return { text: GROUNDED('must-remember') };
       }
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
@@ -141,12 +141,12 @@ describe('study-guide recovery ladder', () => {
     expect(result.status).toBe('COMPLETED');
     expect(store.sections.get('must-remember')?.status).toBe('COMPLETED');
 
-    // first must-remember attempt used the base Darkbloom budget (8192),
-    // the recovery attempt used a strictly larger budget (16384)
+    // first must-remember attempt used the base Darkbloom budget (16384),
+    // the recovery attempt used a strictly larger budget (32768)
     const mr = budgets.filter((b) => b.prompt.includes('Must Remember'));
     expect(mr.length).toBe(2);
-    expect(mr[0].maxTokens).toBe(8192);
-    expect(mr[1].maxTokens).toBe(16_384);
+    expect(mr[0].maxTokens).toBe(16_384);
+    expect(mr[1].maxTokens).toBe(32_768);
     // identical request NOT retried: the recovery request differs in budget
     expect(mr[0]).not.toEqual(mr[1]);
   });

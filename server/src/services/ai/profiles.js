@@ -471,8 +471,8 @@ export async function testModelConnection({ provider, model, baseUrl, apiKey, co
 
   // Reasoning models spend reasoning + visible text from one allowance: a
   // small test budget starves them. Scale the test budget to the model type.
-  const baseBudget = isReasoning || isLocal ? 4096 : 512;
-  let maxTokens = Math.min(baseBudget, 8192);
+  const baseBudget = isReasoning || isLocal ? 8192 : 1024;
+  let maxTokens = Math.min(baseBudget, 16_384);
   let effort = reasoningEffort ?? (isReasoning ? 'low' : null);
 
   const classifyGenerationError = (err) => {

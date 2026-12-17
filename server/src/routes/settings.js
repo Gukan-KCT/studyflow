@@ -182,7 +182,7 @@ settingsRouter.post('/settings/ai/test', async (req, res, next) => {
       messages: [{ role: 'user', content: 'Reply with exactly the word: OK' }],
       // Thinking-capable models can burn very small budgets on internal
       // reasoning before emitting any text; 64 keeps the probe tiny but safe.
-      maxTokens: 64,
+      maxTokens: 128,
       temperature: 0,
       timeoutMs: 30_000,
       meta: { userId: req.user.id, feature: 'connection-test', operationId: newOperationId() },

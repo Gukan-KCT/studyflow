@@ -60,9 +60,9 @@ beforeEach(() => {
 });
 
 describe('Step 2: Token budget configuration', () => {
-  it('configures COMPACT summary with 8192 maxTokens matching DETAILED', () => {
-    expect(PROMPTS.COMPACT.maxTokens).toBe(8192);
-    expect(PROMPTS.DETAILED.maxTokens).toBe(8192);
+  it('configures COMPACT summary with 16384 maxTokens matching DETAILED', () => {
+    expect(PROMPTS.COMPACT.maxTokens).toBe(16_384);
+    expect(PROMPTS.DETAILED.maxTokens).toBe(16_384);
   });
 });
 

@@ -262,11 +262,11 @@ describe('Token Budgets & Output Scaling Suite', () => {
 
   // 4. The configured provider's hard token ceiling is respected
   it('4. The configured provider hard token ceiling is respected', () => {
-    expect(providerTokenCeiling({ provider: 'gemini' })).toBe(8192);
-    expect(providerTokenCeiling({ provider: 'groq' })).toBe(8192);
-    expect(providerTokenCeiling({ provider: 'anthropic' })).toBe(8192);
-    expect(providerTokenCeiling({ provider: 'openai-compatible', baseUrl: 'https://api.darkbloom.dev/v1' })).toBe(8192);
-    expect(providerTokenCeiling({ provider: 'openai' })).toBe(4096);
+    expect(providerTokenCeiling({ provider: 'gemini' })).toBe(16_384);
+    expect(providerTokenCeiling({ provider: 'groq' })).toBe(16_384);
+    expect(providerTokenCeiling({ provider: 'anthropic' })).toBe(16_384);
+    expect(providerTokenCeiling({ provider: 'openai-compatible', baseUrl: 'https://api.darkbloom.dev/v1' })).toBe(16_384);
+    expect(providerTokenCeiling({ provider: 'openai' })).toBe(8192);
 
     // Configurable override via env
     process.env.AI_MAX_OUTPUT_TOKENS = '6500';

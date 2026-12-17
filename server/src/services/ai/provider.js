@@ -839,7 +839,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
 /**
  * Non-streaming chat request across providers.
  */
-async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 1024, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal, isLocal }) {
+async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 2048, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal, isLocal }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -1399,7 +1399,7 @@ async function streamAnthropic({
   baseUrl,
   messages,
   system,
-  maxTokens = 1024,
+  maxTokens = 2048,
   temperature = 0.4,
   timeoutMs,
   meta,
@@ -1536,7 +1536,7 @@ async function streamOpenAiStyle({
   baseUrl,
   messages,
   system,
-  maxTokens = 1024,
+  maxTokens = 2048,
   temperature = 0.4,
   timeoutMs,
   json,
@@ -1690,7 +1690,7 @@ export async function streamCompletion(options) {
     baseUrl,
     messages,
     system,
-    maxTokens = 1024,
+    maxTokens = 2048,
     temperature = 0.4,
     timeoutMs,
     json,

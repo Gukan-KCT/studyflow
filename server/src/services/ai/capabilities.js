@@ -153,7 +153,7 @@ export async function probeMultimodalEndpoint({ provider, model, baseUrl, apiKey
       baseUrl,
       timeoutMs,
       signal,
-      maxTokens: 10,
+      maxTokens: 20,
       temperature: 0.1,
       meta: { feature: 'capability-probe' },
       messages: [

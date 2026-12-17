@@ -197,20 +197,20 @@ describe('Study Guide Test Yourself — Deduplication Suite', () => {
 });
 
 describe('Study Guide Test Yourself — Token Budget Calculation', () => {
-  it('allocates at least 8192 tokens for local endpoints', () => {
+  it('allocates at least 16384 tokens for local endpoints', () => {
     const ceiling = providerTokenCeiling({
       provider: 'openai',
       baseUrl: 'http://127.0.0.1:8888/v1',
       isLocal: true,
     });
-    expect(ceiling).toBe(8192);
+    expect(ceiling).toBe(16_384);
 
     const sectionMax = effectiveSectionMaxTokens({
       provider: 'openai',
       baseUrl: 'http://127.0.0.1:8888/v1',
       isLocal: true,
     });
-    expect(sectionMax).toBe(8192);
+    expect(sectionMax).toBe(16_384);
   });
 
   it('calculates proper item token budget scaling with question count and reasoning overhead', () => {
@@ -220,8 +220,8 @@ describe('Study Guide Test Yourself — Token Budget Calculation', () => {
       provider: 'openai',
       baseUrl: 'https://api.openai.com/v1',
     });
-    // 512 + 5 * 280 = 1912, min floor 1536
-    expect(budgetStandard).toBe(1912);
+    // 1024 + 5 * 560 = 3824, min floor 3072
+    expect(budgetStandard).toBe(3824);
 
     const budgetReasoning = calculateItemTokenBudget({
       feature: 'study-guide',
@@ -229,8 +229,8 @@ describe('Study Guide Test Yourself — Token Budget Calculation', () => {
       provider: 'openai-compatible',
       baseUrl: 'https://api.darkbloom.dev/v1',
     });
-    // baseOverhead 2048 + 5 * 280 = 3448, floor 3072
-    expect(budgetReasoning).toBe(3448);
+    // baseOverhead 4096 + 5 * 560 = 6896, floor 6144
+    expect(budgetReasoning).toBe(6896);
   });
 });
 
@@ -287,8 +287,8 @@ describe('Study Guide Test Yourself — Multi-Tier Escalation & Recovery', () =>
     expect(res.questions.length).toBe(3);
     // Escalation occurred: 1 failed attempt + 2 split batch requests
     expect(attempts.length).toBe(3);
-    expect(attempts[0].maxTokens).toBe(8192); // Base local budget
-    expect(attempts[1].maxTokens).toBe(16384); // Escalated budget
+    expect(attempts[0].maxTokens).toBe(16_384); // Base local budget
+    expect(attempts[1].maxTokens).toBe(32_768); // Escalated budget
   });
 
   it('deduplicates overlapping questions produced across split batches', async () => {

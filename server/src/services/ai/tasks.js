@@ -40,7 +40,7 @@ const PROMPTS = {
       '- A 2-4 sentence overview paragraph\n' +
       '- A "## Key Points" section with 5-8 concise bullets capturing the essentials\n' +
       'Be brief but precise. Keep technical terms in **bold**. Total under 250 words.',
-    maxTokens: 8192,
+    maxTokens: 16_384,
   },
   DETAILED: {
     instruction:
@@ -50,7 +50,7 @@ const PROMPTS = {
       '- Preserve definitions, formulas, names, numbers and examples; bold key terms\n' +
       '- Close with "## Things to Remember" (5-8 bullets)\n' +
       'Be thorough — this replaces re-reading the source.',
-    maxTokens: 8192,
+    maxTokens: 16_384,
   },
 };
 
@@ -676,7 +676,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           cfg.model?.includes('ternary') ||
           cfg.model?.includes('bonsai') ||
           cfg.model?.includes('thinking');
-        const mapBatchMaxTokens = isThinkingModel ? 8192 : 4096;
+        const mapBatchMaxTokens = isThinkingModel ? 16_384 : 8192;
 
         if (jobId) {
           publishJobEvent(jobId, 'batch_started', {
