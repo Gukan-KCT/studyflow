@@ -50,7 +50,11 @@ export default function Dashboard() {
   const today = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
 
   return (
-    <PageShell>
+    // `relative` gives the Dashboard's absolutely positioned helpers (screen-reader
+    // table, live region, tooltips) a containing block inside <main>'s scroll area;
+    // without it they were placed against the document and stretched it, adding a
+    // second scrollbar and empty space under the page.
+    <PageShell className="relative">
       <div className="relative">
         {/* Ambient light behind the header; static for reduced-motion users */}
         <div aria-hidden className="pointer-events-none absolute -top-28 left-1/4 h-72 w-2/3">
