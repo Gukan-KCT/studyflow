@@ -1,16 +1,15 @@
 import { Link } from 'react-router-dom';
 import clsx from 'clsx';
-import { ArrowRight, ArrowUpRight, FileText, ListChecks } from 'lucide-react';
-import { Badge, Card } from '../ui.jsx';
-import { DOC_TYPE_META, formatDate } from '../../lib/format.js';
+import { ArrowRight, Brain, CalendarClock, FileText, Flame, Layers, Lightbulb, ListChecks, MessageSquare, RotateCcw, ScrollText, Trophy, Upload } from 'lucide-react';
+import { Card } from '../ui.jsx';
+import { CountUp } from './motion.jsx';
 
-/* Dashboard-only building blocks. They reuse the shared Card/Badge but add no
-   styles to them, so other pages are unaffected. */
+/* Dashboard-only building blocks. They reuse the shared Card but add no
+   styles to it, so other pages are unaffected. */
 
-/** Section card with a consistent header row. */
-export function Panel({ title, description, action, className, children }) {
+export function Panel({ title, description, action, className, children, style }) {
   return (
-    <Card className={clsx('flex flex-col', className)}>
+    <Card className={clsx('sfd-enter flex flex-col', className)} style={style}>
       <div className="flex items-start justify-between gap-3 px-5 pb-1 pt-5">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
@@ -25,186 +24,126 @@ export function Panel({ title, description, action, className, children }) {
 
 export function PanelLink({ to, children }) {
   return (
-    <Link
-      to={to}
-      className="inline-flex shrink-0 items-center gap-1 rounded-md text-xs font-medium text-indigo-600 transition-colors hover:text-indigo-500"
-    >
+    <Link to={to} className="inline-flex shrink-0 items-center gap-1 rounded-md text-xs font-medium text-indigo-600 transition-colors hover:text-indigo-500">
       {children} <ArrowRight aria-hidden className="size-3.5" />
     </Link>
   );
 }
 
-/** Key metric tile. The whole tile is a link to the page with the details. */
-export function StatTile({ to, icon: Icon, label, value, detail, highlight = false }) {
+const plural = (n, word) => `${word}${n === 1 ? '' : 's'}`;
+
+function Metric({ to, icon: Icon, label, value, decimals, suffix, detail, emphasis }) {
   return (
     <Link
       to={to}
-      className={clsx(
-        'group relative flex flex-col rounded-xl border p-4 transition-all duration-150',
-        'hover:-translate-y-px hover:shadow-md focus-visible:outline-2',
-        highlight
-          ? 'border-indigo-300 bg-indigo-50 hover:border-indigo-400'
-          : 'border-slate-200 bg-white hover:border-slate-300'
-      )}
+      className="group flex min-w-0 items-center gap-3 rounded-xl p-3 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-500"
     >
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-slate-500">{label}</span>
-        <span className={clsx('grid size-8 place-items-center rounded-lg', highlight ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500')}>
-          <Icon aria-hidden className="size-4" />
-        </span>
-      </div>
-      <div className="mt-3 text-2xl font-semibold tracking-tight tabular-nums text-slate-900">{value}</div>
-      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500">
-        <span className="truncate">{detail}</span>
-        <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-slate-300 transition-colors group-hover:text-slate-500" />
-      </div>
-    </Link>
-  );
-}
-
-export function StatTileSkeleton() {
-  return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4" aria-hidden>
-      <div className="h-3 w-20 animate-pulse rounded bg-slate-100" />
-      <div className="mt-4 h-6 w-14 animate-pulse rounded bg-slate-100" />
-      <div className="mt-2 h-3 w-28 animate-pulse rounded bg-slate-100" />
-    </div>
-  );
-}
-
-/** One quick-action row (keeps the three original Dashboard shortcuts). */
-export function QuickAction({ to, icon: Icon, title, description }) {
-  return (
-    <Link
-      to={to}
-      className="group flex items-start gap-3 rounded-lg border border-transparent p-3 transition-colors hover:border-slate-200 hover:bg-slate-50"
-    >
-      <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
-        <Icon aria-hidden className="size-[18px]" />
+      <span className={clsx('grid size-10 shrink-0 place-items-center rounded-xl transition-transform group-hover:scale-105', emphasis ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-600')}>
+        <Icon aria-hidden className="size-5" />
       </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1 text-sm font-medium text-slate-900">
-          {title}
-          <ArrowRight aria-hidden className="size-3.5 text-slate-400 transition-transform group-hover:translate-x-0.5" />
+      <span className="min-w-0">
+        <span className="block text-xs text-slate-500">{label}</span>
+        <span className="block text-xl font-semibold tracking-tight tabular-nums text-slate-900">
+          {value == null ? '—' : <CountUp value={value} decimals={decimals} suffix={suffix} />}
         </span>
-        <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">{description}</span>
+        <span className="block truncate text-[11px] text-slate-500">{detail}</span>
       </span>
     </Link>
   );
 }
 
-const STATUS_META = {
-  PENDING: { label: 'Queued', tone: 'slate' },
-  PROCESSING: { label: 'Processing', tone: 'indigo' },
-  READY: { label: 'Ready', tone: 'green' },
-  NEEDS_OCR: { label: 'Needs OCR', tone: 'amber' },
-  FAILED: { label: 'Failed', tone: 'red' },
+/** One card summarising the learner's state — numbers come from /progress/overview. */
+export function Overview({ overview }) {
+  if (!overview) {
+    return (
+      <div className="grid grid-cols-2 gap-2 p-2 lg:grid-cols-4" aria-hidden>
+        {[0, 1, 2, 3].map((i) => <div key={i} className="sfd-skeleton h-16 rounded-xl" />)}
+      </div>
+    );
+  }
+  const reviews14 = overview.activity.reduce((n, a) => n + a.count, 0);
+  const avg = overview.avgScore;
+  return (
+    <section aria-label="Learning overview" className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-4">
+      <Metric to="/review" icon={Brain} label="Due for review" value={overview.dueCount} emphasis={overview.dueCount > 0}
+        detail={`${overview.cards} ${plural(overview.cards, 'card')} in ${overview.decks} ${plural(overview.decks, 'deck')}`} />
+      <Metric to="/progress" icon={Flame} label="Review streak" value={overview.streak} suffix={` ${plural(overview.streak, 'day')}`}
+        detail={`${reviews14} ${plural(reviews14, 'review')} in 14 days`} />
+      <Metric to="/progress" icon={Trophy} label="Quiz average" value={avg} decimals={avg != null && avg % 1 ? 1 : 0} suffix="%"
+        detail={`from ${overview.attempts} ${plural(overview.attempts, 'attempt')}`} />
+      <Metric to="/library" icon={FileText} label="Documents" value={overview.documents.total}
+        detail={`${overview.documents.ready} ready${overview.documents.processing ? ` · ${overview.documents.processing} processing` : ''}`} />
+    </section>
+  );
+}
+
+const REC_ICONS = {
+  REVIEW_DUE: Brain, RETRY_QUIZ: RotateCcw, SUMMARIZE: ScrollText, TAKE_QUIZ: ListChecks,
+  MAKE_FLASHCARDS: Layers, UPLOAD: Upload, TUTOR: MessageSquare,
 };
 
-export function RecentDocuments({ documents }) {
-  if (documents.length === 0) {
-    return (
-      <div className="flex flex-col items-center gap-2 py-6 text-center">
-        <span className="grid size-10 place-items-center rounded-full bg-slate-100 text-slate-400"><FileText aria-hidden className="size-5" /></span>
-        <p className="text-sm font-medium text-slate-900">No documents yet</p>
-        <p className="max-w-xs text-xs text-slate-500">Upload notes, slides or a textbook chapter to start generating study material.</p>
-        <Link to="/library" className="mt-1 text-xs font-medium text-indigo-600 hover:text-indigo-500">Go to Library</Link>
-      </div>
-    );
+const dueFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+
+/** Deterministic recommendations plus upcoming task deadlines. */
+export function UpNext({ recommendations, tasks }) {
+  const now = Date.now();
+  const soon = (tasks ?? [])
+    .filter((t) => t.status === 'PENDING' && t.dueAt && new Date(t.dueAt).getTime() < now + 7 * 86_400_000)
+    .sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt))
+    .slice(0, 4);
+
+  if (!recommendations) {
+    return <div className="space-y-2" aria-hidden>{[0, 1].map((i) => <div key={i} className="sfd-skeleton h-14 rounded-xl" />)}</div>;
   }
-  return (
-    <ul className="-mx-2 divide-y divide-slate-100">
-      {documents.map((doc) => {
-        const type = DOC_TYPE_META[doc.fileExt];
-        const status = STATUS_META[doc.status] ?? STATUS_META.PENDING;
-        return (
-          <li key={doc.id}>
-            <Link to={`/library/${doc.id}`} className="flex items-center gap-3 rounded-lg px-2 py-2.5 transition-colors hover:bg-slate-50">
-              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-slate-100">
-                <FileText aria-hidden className={clsx('size-4', type?.color ?? 'text-slate-500')} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium text-slate-900">{doc.title}</span>
-                <span className="block truncate text-xs text-slate-500">
-                  {type?.label ?? doc.fileExt?.toUpperCase()}
-                  {doc.subject?.name ? ` · ${doc.subject.name}` : ''} · {formatDate(doc.createdAt)}
-                </span>
-              </span>
-              <Badge tone={status.tone}>{status.label}</Badge>
-            </Link>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
 
-function scoreTone(score) {
-  if (score >= 80) return { ring: 'text-emerald-500', text: 'text-emerald-700' };
-  if (score >= 50) return { ring: 'text-amber-500', text: 'text-amber-700' };
-  return { ring: 'text-rose-500', text: 'text-rose-700' };
-}
-
-/** Small circular gauge for a 0–100 score. */
-function ScoreRing({ score }) {
-  const r = 15;
-  const c = 2 * Math.PI * r;
-  const tone = scoreTone(score);
   return (
-    <span className="relative grid size-10 shrink-0 place-items-center">
-      <svg viewBox="0 0 36 36" className="absolute inset-0 -rotate-90" aria-hidden>
-        <circle cx="18" cy="18" r={r} fill="none" strokeWidth="3" className="stroke-slate-100" />
-        <circle
-          cx="18" cy="18" r={r} fill="none" strokeWidth="3" strokeLinecap="round"
-          stroke="currentColor" className={tone.ring}
-          strokeDasharray={c} strokeDashoffset={c - (Math.max(0, Math.min(100, score)) / 100) * c}
-        />
-      </svg>
-      <span className={clsx('text-[11px] font-semibold tabular-nums', tone.text)}>{Math.round(score)}</span>
-    </span>
-  );
-}
+    <div className="space-y-5">
+      {recommendations.length === 0 ? (
+        <p className="flex items-center gap-2 text-xs text-slate-500"><Lightbulb aria-hidden className="size-4" /> You’re all caught up — nothing pressing right now.</p>
+      ) : (
+        <ul className="-mx-2 space-y-1">
+          {recommendations.map((r, i) => {
+            const Icon = REC_ICONS[r.kind] ?? Lightbulb;
+            return (
+              <li key={r.id} className="sfd-enter" style={{ '--sfd-delay': `${i * 60}ms` }}>
+                <Link to={r.href} className="group flex items-start gap-3 rounded-xl p-2 transition-colors hover:bg-slate-50">
+                  <span className={clsx('mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg', r.priority === 'HIGH' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600')}>
+                    <Icon aria-hidden className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-slate-900">{r.title}</span>
+                    <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">{r.reason}</span>
+                    <span className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 group-hover:text-indigo-500">
+                      {r.action} <ArrowRight aria-hidden className="size-3 transition-transform group-hover:translate-x-0.5" />
+                    </span>
+                  </span>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
-export function RecentQuizzes({ attempts }) {
-  if (attempts.length === 0) {
-    return (
-      <div className="flex flex-col items-center gap-2 py-6 text-center">
-        <span className="grid size-10 place-items-center rounded-full bg-slate-100 text-slate-400"><ListChecks aria-hidden className="size-5" /></span>
-        <p className="text-sm font-medium text-slate-900">No quiz attempts yet</p>
-        <p className="max-w-xs text-xs text-slate-500">Generate a quiz from any document — your scores will appear here.</p>
-      </div>
-    );
-  }
-  return (
-    <ul className="-mx-2 divide-y divide-slate-100">
-      {attempts.map((a) => {
-        const body = (
-          <>
-            <ScoreRing score={a.score} />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium text-slate-900">{a.quiz.title}</span>
-              <span className="block text-xs text-slate-500">
-                {a.correctCount}/{a.totalQuestions} correct · {formatDate(a.finishedAt)}
-              </span>
-            </span>
-          </>
-        );
-        return (
-          <li key={a.id}>
-            {a.quiz.documentId ? (
-              <Link
-                to={`/documents/${a.quiz.documentId}?tab=quiz&quiz=${a.quiz.id}&attempt=${a.id}`}
-                className="flex items-center gap-3 rounded-lg px-2 py-2.5 transition-colors hover:bg-slate-50"
-                aria-label={`Review quiz ${a.quiz.title}, score ${Math.round(a.score)}%`}
-              >
-                {body}
-              </Link>
-            ) : (
-              <div className="flex items-center gap-3 px-2 py-2.5">{body}</div>
-            )}
-          </li>
-        );
-      })}
-    </ul>
+      {soon.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-xs font-semibold text-slate-500">Upcoming deadlines</h3>
+          <ul className="space-y-1.5">
+            {soon.map((t) => {
+              const overdue = new Date(t.dueAt).getTime() < now;
+              return (
+                <li key={t.id} className="flex items-center gap-2 text-xs">
+                  <CalendarClock aria-hidden className={clsx('size-3.5 shrink-0', overdue ? 'text-rose-500' : 'text-slate-400')} />
+                  <span className="min-w-0 flex-1 truncate text-slate-700">{t.title}</span>
+                  {t.mode === 'AUTO' && <span className="tabular-nums text-slate-500">{t.progress}/{t.target}</span>}
+                  <span className={clsx('shrink-0 tabular-nums', overdue ? 'font-medium text-rose-600' : 'text-slate-500')}>
+                    {overdue ? 'Overdue' : dueFmt.format(new Date(t.dueAt))}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
