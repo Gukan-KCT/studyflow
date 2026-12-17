@@ -116,4 +116,32 @@ describe('quiz results', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
+
+  it('handles empty quiz questions safely without crashing', async () => {
+    const user = userEvent.setup();
+    api.get.mockImplementation(async (url) => {
+      if (url.startsWith('/quizzes?')) return { quizzes: [{ id: 'z1', title: 'Empty', _count: { questions: 0, attempts: 0 }, lastScore: null }] };
+      if (url === '/quizzes/z1') return { quiz: { id: 'z1', title: 'Empty', questionCount: 0, questions: [] } };
+      throw new Error(`unexpected ${url}`);
+    });
+    api.post.mockResolvedValue({ attempt: { id: 'a1' } });
+    open();
+    await user.click(await screen.findByRole('button', { name: 'Take quiz' }));
+    await user.click(await screen.findByRole('button', { name: 'Start quiz' }));
+    expect(await screen.findByText('This quiz has no questions.')).toBeInTheDocument();
+  });
+
+  it('shows an error state instead of "No attempts yet" when shared attempts fail to load', async () => {
+    const user = userEvent.setup();
+    api.get.mockImplementation(async (url) => {
+      if (url.startsWith('/quizzes?')) return { quizzes: [{ id: 'z1', title: 'Bio', _count: { questions: 1, attempts: 0 }, lastScore: null }] };
+      if (url === '/quizzes/z1/shared-attempts') throw new ApiError(500, 'Database unreachable');
+      throw new Error(`unexpected ${url}`);
+    });
+    open();
+    await user.click(await screen.findByRole('button', { name: 'Results' }));
+    await user.click(screen.getByRole('tab', { name: 'Shared link' }));
+    expect(await screen.findByText('Could not load shared attempts')).toBeInTheDocument();
+    expect(screen.queryByText('No attempts yet')).not.toBeInTheDocument();
+  });
 });

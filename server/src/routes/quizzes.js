@@ -3,6 +3,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { z } from 'zod';
 import { config } from '../config.js';
 import { prisma } from '../lib/prisma.js';
+import { resolveShareBaseUrl } from '../lib/network.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { AppError, notFound } from '../errors.js';
@@ -13,8 +14,12 @@ import { enqueueJob } from '../services/jobQueue.js';
 
 export const quizzesRouter = Router();
 
-export function formatShareUrl(token) {
-  const base = (config.appUrl || 'http://localhost:5173').replace(/\/+$/, '');
+export function formatShareUrl(token, req) {
+  const base = resolveShareBaseUrl({
+    req,
+    configuredAppUrl: config.appUrl,
+    isTest: config.isTest,
+  });
   return `${base}/shared/quiz/${token}`;
 }
 
@@ -325,7 +330,7 @@ quizzesRouter.get('/quizzes/:id/share', async (req, res, next) => {
     }
     res.json({
       share: activeShare,
-      shareUrl: formatShareUrl(activeShare.token),
+      shareUrl: formatShareUrl(activeShare.token, req),
       totalSharedAttempts,
     });
   } catch (err) {
@@ -348,7 +353,7 @@ quizzesRouter.post('/quizzes/:id/share', async (req, res, next) => {
     if (existing) {
       return res.json({
         share: existing,
-        shareUrl: formatShareUrl(existing.token),
+        shareUrl: formatShareUrl(existing.token, req),
         created: false,
       });
     }
@@ -366,7 +371,7 @@ quizzesRouter.post('/quizzes/:id/share', async (req, res, next) => {
     });
     res.status(201).json({
       share,
-      shareUrl: formatShareUrl(share.token),
+      shareUrl: formatShareUrl(share.token, req),
       created: true,
     });
   } catch (err) {
@@ -407,7 +412,7 @@ quizzesRouter.post('/quizzes/:id/share/regenerate', async (req, res, next) => {
     });
     res.status(201).json({
       share,
-      shareUrl: formatShareUrl(share.token),
+      shareUrl: formatShareUrl(share.token, req),
       created: true,
     });
   } catch (err) {

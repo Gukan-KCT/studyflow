@@ -3,6 +3,7 @@ import helmet from 'helmet';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
+import { isPrivateNetworkOrigin } from './lib/network.js';
 import { globalLimiter } from './middleware/rateLimit.js';
 import { notFoundHandler, errorHandler } from './middleware/error.js';
 import { healthRouter } from './routes/health.js';
@@ -39,8 +40,11 @@ export function createApp() {
   app.use(
     cors({
       origin(origin, cb) {
-        // allow same-origin/no-origin (proxied dev, curl, tests) and explicit allow-list
-        if (!origin || allow.includes(origin)) return cb(null, true);
+        // allow same-origin/no-origin (proxied dev, curl, tests), explicit allow-list,
+        // and private LAN origins in non-production so devices on the same Wi-Fi work
+        if (!origin || allow.includes(origin) || (!config.isProd && isPrivateNetworkOrigin(origin))) {
+          return cb(null, true);
+        }
         cb(null, false);
       },
       credentials: true,

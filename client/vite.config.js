@@ -16,6 +16,7 @@ export default defineConfig({
       '/api': {
         target: process.env.VITE_API_URL || `http://localhost:${process.env.PORT || 4000}`,
         changeOrigin: true,
+        xfwd: true,
       },
     },
   },

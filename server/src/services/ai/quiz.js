@@ -362,6 +362,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   }
 
   let completed = 0;
+  let lastTaskError = null;
   const activePartials = [...existingPartials];
   const providerConcurrency = effectiveProviderConcurrency(cfg);
   const concurrency = Math.min(2, providerConcurrency);
@@ -505,6 +506,10 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
         return resultQuestions;
       } catch (err) {
+        if (activeSignal?.aborted || err?.kind === 'auth' || err?.kind === 'cancelled') {
+          throw err;
+        }
+        lastTaskError = err;
         console.warn('quiz task failed', { taskIdx: task.taskIdx, error: err?.message });
         return [];
       }
@@ -519,7 +524,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
   const questions = pooled.slice(0, target);
   if (questions.length === 0) {
-    throw new Error('No valid quiz questions could be generated from this document — try again');
+    throw lastTaskError || new Error('No valid quiz questions could be generated from this document — try again');
   }
 
   const persistStart = Date.now();

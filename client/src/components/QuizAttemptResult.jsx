@@ -101,6 +101,7 @@ export default function QuizAttemptResult({ attempt, questions = [], message, on
       <ul className="space-y-3">
         {answers.map((a, i) => {
           const question = questions.find((q) => q.id === a.questionId);
+          const isPartial = !a.gradePending && !a.correct && typeof a.points === 'number' && a.points > 0;
           return (
             <li key={a.questionId} className="rounded-lg border border-slate-100 p-4">
               <div className="flex items-start gap-2">
@@ -108,6 +109,8 @@ export default function QuizAttemptResult({ attempt, questions = [], message, on
                   <Clock aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-500" />
                 ) : a.correct ? (
                   <CircleCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+                ) : isPartial ? (
+                  <CircleCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-500" />
                 ) : (
                   <CircleX aria-hidden className="mt-0.5 size-4 shrink-0 text-rose-400" />
                 )}
@@ -115,9 +118,10 @@ export default function QuizAttemptResult({ attempt, questions = [], message, on
                   <p className="text-sm font-medium text-slate-900">{i + 1}. {a.prompt}</p>
                   <p className="mt-1 text-sm text-slate-600">
                     Your answer:{' '}
-                    <span className={a.gradePending ? 'text-slate-800' : a.correct ? 'text-emerald-700' : 'text-rose-600'}>
+                    <span className={a.gradePending ? 'text-slate-800' : a.correct ? 'text-emerald-700' : isPartial ? 'text-amber-700' : 'text-rose-600'}>
                       {givenText(a, question)}
                     </span>
+                    {isPartial && <span className="ml-2 text-xs font-medium text-amber-600">(+{a.points} pt)</span>}
                   </p>
                   {!a.correct && a.correctIndex != null && (
                     <p className="mt-0.5 text-sm text-slate-500">

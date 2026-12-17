@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -11,6 +11,48 @@ import { useJobStream } from '../lib/useJobStream.js';
 import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, Spinner, Input, Tabs } from './ui.jsx';
 import QuizAttemptResult, { submitAttempt, useRefreshAttempts } from './QuizAttemptResult.jsx';
 import clsx from 'clsx';
+
+/* ── Helpers ─────────────────────────────────────────────────────────────── */
+
+async function copyTextToClipboard(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  if (typeof document === 'undefined') throw new Error('Clipboard unavailable');
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.select();
+    const ok = document.execCommand('copy');
+    if (!ok) throw new Error('Copy command failed');
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+function classifyShareHost(shareUrl) {
+  if (!shareUrl) return 'loopback';
+  try {
+    const host = new URL(shareUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host === '::1' || host.startsWith('127.')) return 'loopback';
+    if (
+      host.endsWith('.local') ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)
+    ) {
+      return 'lan';
+    }
+    return 'public';
+  } catch {
+    return shareUrl.includes('localhost') ? 'loopback' : 'public';
+  }
+}
 
 /* ── Quiz runner ─────────────────────────────────────────────────────────── */
 
@@ -77,15 +119,30 @@ function QuizRunner({ quiz, onExit, onShare }) {
     );
   }
 
-  const q = quiz.questions[index];
-  const isLast = index === quiz.questions.length - 1;
+  const questions = quiz.questions ?? [];
+  if (questions.length === 0) {
+    return (
+      <Card className="p-8 text-center">
+        <ListChecks aria-hidden className="mx-auto size-8 text-slate-400" />
+        <h3 className="mt-2 text-base font-semibold text-slate-900">{quiz.title}</h3>
+        <p className="mt-1 text-sm text-slate-500">This quiz has no questions.</p>
+        <div className="mt-5 flex justify-center">
+          <Button variant="secondary" onClick={onExit}><ChevronLeft aria-hidden className="size-4" /> Back</Button>
+        </div>
+      </Card>
+    );
+  }
+
+  const safeIndex = Math.min(index, questions.length - 1);
+  const q = questions[safeIndex];
+  const isLast = safeIndex === questions.length - 1;
   return (
     <Card className="p-6">
       <div className="mb-3 flex items-center justify-between text-xs text-slate-500">
-        <span>Question {index + 1} of {quiz.questions.length}</span>
+        <span>Question {safeIndex + 1} of {questions.length}</span>
         <Badge tone={q.type === 'MCQ' ? 'indigo' : 'violet'}>{q.type === 'MCQ' ? 'Multiple choice' : 'Short answer'}</Badge>
       </div>
-      <ProgressBar value={index} max={quiz.questions.length} className="mb-5" />
+      <ProgressBar value={safeIndex} max={questions.length} className="mb-5" />
       <p className="mb-4 text-base font-medium leading-relaxed text-slate-900">{q.prompt}</p>
 
       {q.type === 'MCQ' ? (
@@ -93,10 +150,12 @@ function QuizRunner({ quiz, onExit, onShare }) {
           {q.options.map((opt, i) => (
             <button
               key={i}
+              type="button"
+              disabled={submit.isPending}
               onClick={() => setAnswers((a) => ({ ...a, [q.id]: String(i) }))}
               aria-pressed={answers[q.id] === String(i)}
               className={clsx(
-                'flex w-full items-center gap-3 rounded-lg border px-4 py-3 text-left text-sm transition-colors',
+                'flex w-full items-center gap-3 rounded-lg border px-4 py-3 text-left text-sm transition-colors disabled:opacity-60',
                 answers[q.id] === String(i)
                   ? 'border-indigo-400 bg-indigo-50 text-indigo-900'
                   : 'border-slate-200 hover:border-indigo-200 hover:bg-slate-50'
@@ -117,8 +176,9 @@ function QuizRunner({ quiz, onExit, onShare }) {
       ) : (
         <textarea
           value={answers[q.id] ?? ''}
+          disabled={submit.isPending}
           onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
-          className="min-h-28 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+          className="min-h-28 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:bg-slate-50 disabled:opacity-60"
           placeholder="Type your answer…"
           maxLength={2000}
         />
@@ -127,7 +187,7 @@ function QuizRunner({ quiz, onExit, onShare }) {
       {error && <div role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
 
       <div className="mt-5 flex justify-between">
-        <Button variant="ghost" disabled={index === 0} onClick={() => setIndex((i) => i - 1)}>
+        <Button variant="ghost" disabled={safeIndex === 0 || submit.isPending} onClick={() => setIndex((i) => Math.max(0, i - 1))}>
           <ChevronLeft aria-hidden className="size-4" /> Previous
         </Button>
         {!isLast ? (
@@ -155,6 +215,12 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
   const [copyError, setCopyError] = useState(false);
   const [actionError, setActionError] = useState('');
 
+  useEffect(() => {
+    setActionError('');
+    setCopied(false);
+    setCopyError(false);
+  }, [open, quiz?.id]);
+
   const shareQuery = useQuery({
     queryKey: ['quiz-share', quiz?.id],
     queryFn: () => api.get(`/quizzes/${quiz.id}/share`),
@@ -163,13 +229,14 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
 
   const createMutation = useMutation({
     mutationFn: () => api.post(`/quizzes/${quiz.id}/share`),
+    onMutate: () => setActionError(''),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
-      // If copy is available right after creation, copy and show confirmation
       if (data?.shareUrl) {
-        navigator.clipboard?.writeText(data.shareUrl).then(
+        copyTextToClipboard(data.shareUrl).then(
           () => {
             setCopied(true);
+            setCopyError(false);
             setTimeout(() => setCopied(false), 2500);
           },
           () => {}
@@ -181,6 +248,7 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
 
   const revokeMutation = useMutation({
     mutationFn: () => api.post(`/quizzes/${quiz.id}/share/revoke`),
+    onMutate: () => setActionError(''),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
     },
@@ -189,12 +257,14 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
 
   const regenerateMutation = useMutation({
     mutationFn: () => api.post(`/quizzes/${quiz.id}/share/regenerate`),
+    onMutate: () => setActionError(''),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
       if (data?.shareUrl) {
-        navigator.clipboard?.writeText(data.shareUrl).then(
+        copyTextToClipboard(data.shareUrl).then(
           () => {
             setCopied(true);
+            setCopyError(false);
             setTimeout(() => setCopied(false), 2500);
           },
           () => {}
@@ -206,6 +276,7 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
 
   const settingsMutation = useMutation({
     mutationFn: (patch) => api.patch(`/quizzes/${quiz.id}/share/settings`, patch),
+    onMutate: () => setActionError(''),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['quiz-share', quiz?.id] });
     },
@@ -215,6 +286,7 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
   const shareData = shareQuery.data;
   const share = shareData?.share;
   const shareUrl = shareData?.shareUrl;
+  const reachability = classifyShareHost(shareUrl);
   const totalSharedAttempts = shareData?.totalSharedAttempts ?? 0;
   const isActive = share?.isActive ?? false;
   const allowRetry = share?.allowRetry ?? true;
@@ -223,7 +295,7 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
   async function handleCopy() {
     if (!shareUrl) return;
     try {
-      await navigator.clipboard.writeText(shareUrl);
+      await copyTextToClipboard(shareUrl);
       setCopied(true);
       setCopyError(false);
       setTimeout(() => setCopied(false), 2500);
@@ -341,11 +413,16 @@ function ShareQuizModal({ quiz, open, onClose, onViewAttempts }) {
             )}
 
             {/* Reachability notice: reflects where the link actually points */}
-            {shareUrl && shareUrl.includes('localhost') ? (
+            {reachability === 'loopback' ? (
               <div className="rounded-lg bg-amber-50/70 p-3 text-xs text-amber-800 border border-amber-200/60 leading-relaxed">
                 <strong>Local testing notice:</strong> This link points to localhost — it only works on this machine.
                 To share with people on other devices, set <code>APP_URL</code> in your <code>.env</code> to an externally
                 reachable URL (deployed domain or an HTTPS tunnel) and restart the server, then regenerate the link.
+              </div>
+            ) : reachability === 'lan' ? (
+              <div className="rounded-lg bg-emerald-50/70 p-3 text-xs text-emerald-800 border border-emerald-200/60 leading-relaxed">
+                <strong>Local network link:</strong> Devices on your Wi-Fi / LAN can open this link without an account.
+                For external internet sharing, set <code>APP_URL</code> in <code>.env</code> to a public domain or HTTPS tunnel.
               </div>
             ) : (
               <div className="rounded-lg bg-emerald-50/70 p-3 text-xs text-emerald-800 border border-emerald-200/60 leading-relaxed">
@@ -440,7 +517,7 @@ function OwnAttempts({ quiz, initialAttemptId }) {
             message={message}
             onUpdated={(data) => {
               setMessage(data.message ?? '');
-              queryClient.setQueryData(['quiz-attempt', openId], (old) => ({ ...old, attempt: data.attempt }));
+              queryClient.setQueryData(['quiz-attempt', openId], (old) => (old ? { ...old, attempt: data.attempt } : old));
             }}
           />
         )}
@@ -510,6 +587,12 @@ function SharedAttempts({ quiz }) {
       <div className="space-y-4">
         {attemptsQuery.isLoading ? (
           <div className="py-8 text-center"><Spinner label="Loading participant attempts…" /></div>
+        ) : attemptsQuery.isError ? (
+          <ErrorState
+            error={attemptsQuery.error}
+            onRetry={attemptsQuery.refetch}
+            title="Could not load shared attempts"
+          />
         ) : attempts.length === 0 ? (
           <div className="py-8 text-center text-sm text-slate-500">
             <Users className="mx-auto size-8 text-slate-300 mb-2" />
@@ -528,8 +611,13 @@ function SharedAttempts({ quiz }) {
             <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
               {attempts.map((att) => {
                 const isExpanded = expandedAttemptId === att.id;
+                const isCompleted = att.status === 'COMPLETED';
                 const score = att.score ?? 0;
-                const answers = Array.isArray(att.answers) ? att.answers : [];
+                const answers = Array.isArray(att.answers)
+                  ? att.answers
+                  : Array.isArray(att.answers?.graded)
+                    ? att.answers.graded
+                    : [];
 
                 return (
                   <div
@@ -552,15 +640,21 @@ function SharedAttempts({ quiz }) {
                           <p className="text-xs text-slate-400">
                             {att.finishedAt
                               ? new Date(att.finishedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
-                              : 'In progress'}
+                              : answers.length > 0
+                                ? 'Grading not finished'
+                                : 'In progress'}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-3">
-                        <Badge tone={score >= 80 ? 'green' : score >= 50 ? 'amber' : 'red'}>
-                          {Math.round(score)}% ({att.correctCount}/{att.totalQuestions})
-                        </Badge>
+                        {isCompleted ? (
+                          <Badge tone={score >= 80 ? 'green' : score >= 50 ? 'amber' : 'red'}>
+                            {Math.round(score)}% ({att.correctCount}/{att.totalQuestions})
+                          </Badge>
+                        ) : (
+                          <Badge tone="amber">{answers.length > 0 ? 'Grading not finished' : 'In progress'}</Badge>
+                        )}
                         <ChevronDown className={clsx('size-4 text-slate-400 transition-transform', isExpanded && 'rotate-180')} />
                       </div>
                     </button>
@@ -574,18 +668,35 @@ function SharedAttempts({ quiz }) {
                           <p className="text-xs text-slate-400">No question details available.</p>
                         ) : (
                           <div className="space-y-2.5">
-                            {answers.map((a, idx) => (
+                            {answers.map((a, idx) => {
+                              const isPartial = !a.correct && typeof a.points === 'number' && a.points > 0;
+                              return (
                               <div
                                 key={idx}
                                 className={clsx(
                                   'rounded-lg border p-3 text-xs bg-white space-y-1',
-                                  a.correct ? 'border-emerald-200' : 'border-rose-200'
+                                  a.gradePending || isPartial
+                                    ? 'border-amber-200'
+                                    : a.correct ? 'border-emerald-200' : 'border-rose-200'
                                 )}
                               >
                                 <div className="flex items-center justify-between font-medium">
                                   <span className="text-slate-800">Q{idx + 1}: {a.prompt}</span>
-                                  <span className={clsx(a.correct ? 'text-emerald-700' : 'text-rose-600', 'shrink-0 ml-2')}>
-                                    {a.correct ? 'Correct (+1)' : 'Incorrect (0)'}
+                                  <span
+                                    className={clsx(
+                                      a.gradePending || isPartial
+                                        ? 'text-amber-700'
+                                        : a.correct ? 'text-emerald-700' : 'text-rose-600',
+                                      'shrink-0 ml-2'
+                                    )}
+                                  >
+                                    {a.gradePending
+                                      ? 'Pending'
+                                      : a.correct
+                                        ? 'Correct (+1)'
+                                        : isPartial
+                                          ? `Partial (+${a.points})`
+                                          : 'Incorrect (0)'}
                                   </span>
                                 </div>
                                 <div className="text-slate-600 pt-0.5">
@@ -608,7 +719,8 @@ function SharedAttempts({ quiz }) {
                                   </div>
                                 )}
                               </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -626,7 +738,7 @@ function SharedAttempts({ quiz }) {
 /* ── Tab ─────────────────────────────────────────────────────────────────── */
 
 function ActiveQuizJobCard({ job, onCancel, cancelling, onComplete }) {
-  const stream = useJobStream(job.id, { onComplete });
+  const stream = useJobStream(job.id, { onComplete, onError: onComplete, onCancel: onComplete });
   const percent = stream.progress?.percent || job.progress?.percent || (job.status === 'QUEUED' ? 5 : 30);
   const stage = stream.progress?.stage || job.progress?.stage || (job.status === 'QUEUED' ? 'Queued for processing…' : 'Generating quiz questions…');
 
@@ -716,9 +828,14 @@ export default function QuizzesTab({ document }) {
     queryFn: () => api.get(`/quizzes?documentId=${document.id}`),
   });
 
+  const prevJobStatusRef = useRef(activeJob?.status);
   useEffect(() => {
-    queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
-  }, [activeJob?.status]);
+    const prev = prevJobStatusRef.current;
+    prevJobStatusRef.current = activeJob?.status;
+    if (prev && !activeJob?.status) {
+      queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
+    }
+  }, [activeJob?.status, document.id, queryClient]);
 
   const generate = useMutation({
     mutationFn: () =>
@@ -799,6 +916,8 @@ export default function QuizzesTab({ document }) {
           cancelling={isCancelling}
           onComplete={() => {
             queryClient.invalidateQueries({ queryKey: ['document-quizzes', document.id] });
+            queryClient.invalidateQueries({ queryKey: ['document-jobs', document.id] });
+            queryClient.invalidateQueries({ queryKey: ['active-jobs'] });
           }}
         />
       )}
