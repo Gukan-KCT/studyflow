@@ -134,3 +134,5 @@ graph TD
 ## 7. Exact Recommended Next Step
 
 **Action:** Execute **Priority 1 Verification** (inspect and verify retry classification, cancellation propagation, and job worker ownership in isolation). Confirm that unit tests in `server/tests/performance-reconciliation.test.js` completely cover edge cases before initiating any live AI benchmark.
+
+<!-- -->

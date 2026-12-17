@@ -307,3 +307,5 @@ docker compose up --build -d
 | **Worker Ownership Fencing** | **Verified Fact** | `server/src/services/jobQueue.js` executes conditional state update (`updateMany({ where: { id, status: 'RUNNING' } })`), preventing orphaned completions. |
 | **Darkbloom Endpoint 8192 max_tokens Acceptance** | **Unverified Live Assumption** | Code configured and verified in test mocks; needs live gateway verification during controlled execution to confirm provider accepts `max_tokens: 8192`. |
 
+
+<!-- -->

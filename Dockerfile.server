@@ -30,3 +30,5 @@ EXPOSE 4000
 # Apply migrations, then start. DATABASE_URL, JWT_SECRET and APP_ENCRYPTION_KEY
 # must be provided via the environment (compose file / orchestrator secrets).
 CMD ["sh", "-c", "cd server && npx prisma migrate deploy && node src/index.js"]
+
+#

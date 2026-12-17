@@ -132,3 +132,5 @@ docker compose up --build -d
 `npm test` (67 tests) covers the pure logic that carries the most risk: overlapping chunking with page metadata, SM-2-lite scheduling for every rating, AES-GCM round-trip + tamper rejection, content sniffing/mismatch rejection, PPTX/TXT extraction, the flashcard/quiz Zod schemas, the Gemini adapter (role mapping, JSON mode, baseUrl passthrough, error normalization for auth/quota/model/timeout/safety, and no-key-leak guarantees), and the Groq branch (official endpoint targeting, JSON mode, per-provider error mapping, retry semantics, network-cause reporting, and a guarantee that Groq keys are never sent to Google endpoints). API flows (upload → extraction → summaries → decks → review → quizzes → chat → progress) and the full UI were verified end-to-end with real HTTP calls and browser automation during development.
 
 **Known gaps / future work:** automated end-to-end browser test suite (manual verification only so far), password-change UI (endpoint exists), background job queue for very large uploads (currently processed inline per upload), multi-user hardening pass, i18n.
+
+<!-- -->

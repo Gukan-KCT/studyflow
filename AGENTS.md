@@ -80,3 +80,5 @@ Do NOT execute the following without explicit user permission:
 3. Switching the active AI provider or replacing saved API keys in `Settings`.
 4. Launching unconstrained background benchmarks or expensive batch generation runs.
 5. Modifying core database schema migrations that alter column nullability or foreign key constraints.
+
+<!-- -->
