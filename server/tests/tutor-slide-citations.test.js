@@ -43,6 +43,7 @@ describe('tutor citations for presentations', () => {
       { ref: 'S1', page: 9, pageEnd: 9 },
       { ref: 'S2', page: 12, pageEnd: 12 },
     ]);
+    expect(chatCompletion.mock.calls[0][0].maxTokens).toBe(8192);
     const prompt = chatCompletion.mock.calls[0][0].messages.at(-1).content;
     expect(prompt).toContain('[S1] [slide 9]');
     expect(prompt).not.toContain('slides 9-10');
