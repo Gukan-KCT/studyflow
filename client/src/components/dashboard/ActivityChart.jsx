@@ -106,8 +106,10 @@ export default function ActivityChart({ activity }) {
         </div>
       </div>
 
-      {/* Screen-reader version of the chart */}
-      <table className="sr-only">
+      {/* Screen-reader version of the chart. sr-only sits on a wrapper div because
+          tables ignore the 1px height / overflow clip that sr-only relies on. */}
+      <div className="sr-only">
+      <table>
         <caption>Flashcard reviews per day, last {activity.length} days</caption>
         <thead><tr><th scope="col">Date</th><th scope="col">Reviews</th></tr></thead>
         <tbody>
@@ -116,6 +118,7 @@ export default function ActivityChart({ activity }) {
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

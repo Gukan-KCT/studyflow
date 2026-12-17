@@ -87,8 +87,14 @@ export default function TutorTab({ document, onJumpToPage }) {
     },
   });
 
-  const messages = sessionQuery.data?.session?.messages ?? [];
   const isSending = Boolean(streamingState);
+  // The server saves the question before it streams the answer, so a session
+  // fetched mid-stream already contains it. While streaming, the question is
+  // shown by the temporary bubble below; hide the saved copy until the stream
+  // ends so it never appears twice.
+  const messages = (sessionQuery.data?.session?.messages ?? []).filter(
+    (m) => !(streamingState?.userMessageId && m.id === streamingState.userMessageId)
+  );
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
@@ -166,6 +172,9 @@ export default function TutorTab({ document, onJumpToPage }) {
             try {
               const data = JSON.parse(raw);
               if (currentEvent === 'session_info') {
+                if (data.userMessage?.id) {
+                  setStreamingState((prev) => (prev ? { ...prev, userMessageId: data.userMessage.id } : prev));
+                }
                 if (data.sessionId) {
                   currentSessionId = data.sessionId;
                   setSessionId(data.sessionId);

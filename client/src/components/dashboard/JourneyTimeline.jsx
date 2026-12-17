@@ -273,15 +273,26 @@ export default function JourneyTimeline({ events, windowDays }) {
         </div>
       )}
 
-      {filtered.length > limit && (
-        <div className="mt-4 pl-11">
-          <button
-            type="button"
-            onClick={() => setLimit((l) => l + PAGE)}
-            className="text-xs font-medium text-indigo-600 hover:text-indigo-500"
-          >
-            Show earlier activity ({filtered.length - limit} more)
-          </button>
+      {(filtered.length > limit || limit > PAGE) && (
+        <div className="mt-4 flex gap-4 pl-11">
+          {filtered.length > limit && (
+            <button
+              type="button"
+              onClick={() => setLimit((l) => l + PAGE)}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-500"
+            >
+              Show earlier activity ({filtered.length - limit} more)
+            </button>
+          )}
+          {limit > PAGE && (
+            <button
+              type="button"
+              onClick={() => setLimit(PAGE)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-700"
+            >
+              Show less
+            </button>
+          )}
         </div>
       )}
     </div>
