@@ -14,6 +14,7 @@ vi.mock('../src/lib/prisma.js', () => ({
   prisma: {
     documentMarkdown: { findUnique: vi.fn() },
     documentChunk: { findMany: vi.fn() },
+    document: { findUnique: vi.fn() },
     studyGuide: {
       findUnique: vi.fn(),
       update: vi.fn(async ({ where, data }) => Object.assign(store.guide ?? {}, data)),
@@ -47,14 +48,14 @@ vi.mock('../src/lib/prisma.js', () => ({
   waitForDatabase: vi.fn(),
 }));
 
-// Mock the AI: first call (big-idea) returns ungrounded garbage once, then
+// Mock the AI: first call (overview) returns ungrounded garbage once, then
 // grounded markdown; other calls return grounded content / questions.
 const chatMock = vi.fn();
 vi.mock('../src/services/ai/provider.js', () => ({
   chatCompletion: (...args) => chatMock(...args),
 }));
 
-const { runStudyGuideGeneration } = await import('../src/services/studyGuide.js');
+const { runStudyGuideGeneration, hasFormulaOrCode, STUDY_GUIDE_SYSTEM } = await import('../src/services/studyGuide.js');
 const { prisma } = await import('../src/lib/prisma.js');
 
 const GUIDE = {
@@ -84,6 +85,7 @@ function resetStore() {
     status: 'READY', contentHash: 'hash-1', converterVersion: 'md-v1',
   });
   prisma.documentChunk.findMany.mockResolvedValue(CHUNKS);
+  prisma.document.findUnique.mockResolvedValue({ fileExt: 'pdf' });
   prisma.studyGuide.findUnique.mockImplementation(async () => ({ ...store.guide }));
 }
 
@@ -121,20 +123,22 @@ describe('runStudyGuideGeneration', () => {
     });
 
     expect(result.status).toBe('COMPLETED');
-    const required = ['big-idea', 'must-remember', 'compare', 'traps', 'test-yourself'];
+    const required = ['overview', 'core-concepts', 'definitions', 'compare', 'exam-focus', 'quick-revision', 'test-yourself'];
     for (const key of required) {
       const row = store.sections.get(key);
       expect(row?.status).toBe('COMPLETED');
     }
+    // no formulas, code or queries in this source → no Formulas & Syntax call at all
+    expect(store.sections.has('formulas')).toBe(false);
     // optional sections can be N/A but must still be COMPLETED rows
     expect(store.questions.length).toBe(2);
     expect(progress.some((p) => p.stage === 'Complete')).toBe(true);
   });
 
   it('skips COMPLETED sections on resume (no provider call for them)', async () => {
-    // Pre-complete big-idea and must-remember
-    store.sections.set('big-idea', { key: 'big-idea', status: 'COMPLETED', content: groundedReply('big-idea') });
-    store.sections.set('must-remember', { key: 'must-remember', status: 'COMPLETED', content: groundedReply('must-remember') });
+    // Pre-complete overview and core-concepts
+    store.sections.set('overview', { key: 'overview', status: 'COMPLETED', content: groundedReply('overview') });
+    store.sections.set('core-concepts', { key: 'core-concepts', status: 'COMPLETED', content: groundedReply('core-concepts') });
     chatMock.mockImplementation(async ({ messages }) => {
       if (messages[0].content.includes('retrieval-practice questions')) {
         return { text: JSON.stringify({ questions: [{ question: 'Paging vs segmentation via page table?', answer: 'Paging uses fixed pages; segmentation uses variable segments.' }] }) };
@@ -148,11 +152,12 @@ describe('runStudyGuideGeneration', () => {
       onProgress: () => {},
     });
 
-    // big-idea/must-remember content unchanged (not regenerated)
-    expect(store.sections.get('big-idea').content).toBe(groundedReply('big-idea'));
+    // overview/core-concepts content unchanged (not regenerated)
+    expect(store.sections.get('overview').content).toBe(groundedReply('overview'));
+    expect(store.sections.get('core-concepts').content).toBe(groundedReply('core-concepts'));
     // remaining sections were written
     expect(store.sections.get('compare')?.status).toBe('COMPLETED');
-    expect(store.sections.get('traps')?.status).toBe('COMPLETED');
+    expect(store.sections.get('exam-focus')?.status).toBe('COMPLETED');
     expect(store.questions.length).toBe(1);
   });
 
@@ -161,7 +166,7 @@ describe('runStudyGuideGeneration', () => {
       if (messages[0].content.includes('retrieval-practice questions')) {
         return { text: JSON.stringify({ questions: [{ question: 'What is a page fault in demand paging?', answer: 'It triggers loading a page on demand.' }] }) };
       }
-      if (messages[0].content.includes('Compare & Contrast') || messages[0].content.includes('Traps')) {
+      if (messages[0].content.includes('Write the "Comparisons" section') || messages[0].content.includes('Write the "Key Definitions" section')) {
         return { text: 'NOT_APPLICABLE' };
       }
       return { text: groundedReply('section') };
@@ -173,10 +178,11 @@ describe('runStudyGuideGeneration', () => {
       onProgress: () => {},
     });
 
-    // compare/traps prompts contain their titles
+    // optional sections answer NOT_APPLICABLE and are stored as COMPLETED with no content
     expect(store.sections.get('compare')?.status).toBe('COMPLETED');
     expect(store.sections.get('compare')?.content).toBeNull();
-    expect(store.sections.get('traps')?.content).toBeNull();
+    expect(store.sections.get('definitions')?.status).toBe('COMPLETED');
+    expect(store.sections.get('definitions')?.content).toBeNull();
   });
 
   it('rejects ungrounded section content and marks the section FAILED', async () => {
@@ -185,7 +191,7 @@ describe('runStudyGuideGeneration', () => {
         return { text: JSON.stringify({ questions: [{ question: 'q from paging content about page table faults', answer: 'a paging segmentation virtual memory demand' }] }) };
       }
       // First section call returns ungrounded fluff every time (retries exhausted)
-      return { text: '## Big Idea\n\nThis document covers broad conceptual foundations across several thematic areas in a structured fashion.' };
+      return { text: '## Topic Overview\n\nThis document covers broad conceptual foundations across several thematic areas in a structured fashion.' };
     });
 
     await expect(
@@ -196,7 +202,7 @@ describe('runStudyGuideGeneration', () => {
       })
     ).rejects.toThrow();
 
-    expect(store.sections.get('big-idea')?.status).toBe('FAILED');
+    expect(store.sections.get('overview')?.status).toBe('FAILED');
     expect(store.guide.status).toBe('FAILED'); // terminal state, completed sections kept
   });
 
@@ -267,5 +273,54 @@ describe('runStudyGuideGeneration', () => {
       onProgress: () => {},
     });
     expect(store.questions.length).toBe(1);
+  });
+
+  it('plans Formulas & Syntax only for sources with code, and labels presentation excerpts by slide', async () => {
+    prisma.document.findUnique.mockResolvedValue({ fileExt: 'pptx' });
+    prisma.documentChunk.findMany.mockResolvedValue([
+      ...CHUNKS,
+      { idx: 2, heading: 'Page replacement', content: 'Page replacement in code:\n```python\ndef evict(page_table):\n    return page_table.pop(0)\n```', pageStart: 5, pageEnd: 5, charCount: 90 },
+    ]);
+    const calls = [];
+    chatMock.mockImplementation(async ({ system, messages }) => {
+      calls.push({ system, content: messages[0].content });
+      if (messages[0].content.includes('retrieval-practice questions')) {
+        return { text: JSON.stringify({ questions: [{ question: 'How does paging use the page table?', answer: 'Pages map through the page table; faults trigger demand paging.' }] }) };
+      }
+      if (messages[0].content.includes('Write the "Formulas & Syntax" section')) {
+        return { text: '```python\ndef evict(page_table):\n    return page_table.pop(0)\n```\n\n**Page replacement**: `evict` removes the oldest page from the page_table.' };
+      }
+      return { text: groundedReply('section') };
+    });
+
+    await runStudyGuideGeneration({
+      guide: { ...GUIDE },
+      cfg: { provider: 'openai-compatible', model: 'test-model', apiKey: 'k' },
+      onProgress: () => {},
+    });
+
+    expect(store.sections.get('formulas')?.status).toBe('COMPLETED');
+    const formulaCall = calls.find((c) => c.content.includes('Write the "Formulas & Syntax" section'));
+    expect(formulaCall.content).toContain('def evict(page_table)');
+    expect(formulaCall.content).toContain('[slide 5]');
+    // every written section shares the grounded, subject-aware author instructions
+    const sectionCalls = calls.filter((c) => !c.content.includes('retrieval-practice questions'));
+    expect(sectionCalls.length).toBe(7);
+    for (const c of sectionCalls) expect(c.system).toBe(STUDY_GUIDE_SYSTEM);
+  });
+});
+
+describe('study guide prompt rules', () => {
+  it('requires source fidelity and labels any added example as not from the document', () => {
+    expect(STUDY_GUIDE_SYSTEM).toMatch(/Never invent facts/);
+    expect(STUDY_GUIDE_SYSTEM).toContain('Illustrative example (not from the document)');
+    expect(STUDY_GUIDE_SYSTEM).toMatch(/Never force code or formulas into subjects that do not use them/);
+  });
+
+  it('detects formulas, code and queries but not plain prose', () => {
+    expect(hasFormulaOrCode({ content: 'SELECT name FROM students WHERE id = 4;' })).toBe(true);
+    expect(hasFormulaOrCode({ content: 'Newton\'s second law: F = ma relates force and acceleration.' })).toBe(true);
+    expect(hasFormulaOrCode({ content: '```js\nconsole.log(1)\n```' })).toBe(true);
+    expect(hasFormulaOrCode({ content: 'The French Revolution began in 1789 and reshaped European politics.' })).toBe(false);
   });
 });

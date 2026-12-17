@@ -2,7 +2,7 @@ import { Fragment } from 'react';
 
 /**
  * Tiny safe Markdown renderer for AI output: supports ##/### headings, bullet
- * and numbered lists, **bold**, and paragraphs. Builds React elements only —
+ * and numbered lists, **bold**, tables, ``` fenced code blocks and paragraphs. Builds React elements only —
  * no dangerouslySetInnerHTML, so model output can never inject HTML.
  */
 function renderInline(text, keyBase) {
@@ -30,6 +30,22 @@ export default function MarkdownLite({ content, className = '' }) {
   let list = null; // { type: 'ul'|'ol', items: [] }
 
   let table = null; // {rows: [[cells]]}
+  let code = null; // { lang, lines: [] } while inside a ``` fence
+
+  const flushCode = () => {
+    if (!code) return;
+    blocks.push(
+      <div key={`code-${blocks.length}`} className="my-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+        {code.lang && (
+          <div className="border-b border-slate-800 px-3 py-1 font-mono text-[11px] uppercase tracking-wide text-slate-400">{code.lang}</div>
+        )}
+        <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-200">
+          <code>{code.lines.join('\n')}</code>
+        </pre>
+      </div>
+    );
+    code = null;
+  };
 
   const flushTable = () => {
     if (table && table.rows.length) {
@@ -82,6 +98,18 @@ export default function MarkdownLite({ content, className = '' }) {
 
   lines.forEach((raw, idx) => {
     const line = raw.trimEnd();
+    const fence = line.match(/^\s*```\s*([\w+#.-]*)\s*$/);
+    if (code) {
+      if (fence) flushCode();
+      else code.lines.push(raw);
+      return;
+    }
+    if (fence) {
+      flushTable();
+      flushList();
+      code = { lang: fence[1], lines: [] };
+      return;
+    }
     // Markdown pipe-table rows: | a | b |  (separator |---| skipped)
     if (/^\s*\|.*\|\s*$/.test(line)) {
       const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
@@ -133,6 +161,7 @@ export default function MarkdownLite({ content, className = '' }) {
   });
   flushList();
   flushTable();
+  flushCode(); // an unclosed fence (e.g. while streaming) still renders as code
 
   return <div className={className}>{blocks}</div>;
 }

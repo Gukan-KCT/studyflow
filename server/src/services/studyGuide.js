@@ -20,42 +20,111 @@ import { publishJobEvent } from './jobStream.js';
  * longer RUNNING (cancelled / reconciled) aborts the worker, preventing stale
  * workers from overwriting newer attempts.
  */
-export const PROMPT_VERSION = 'sg-v1';
+export const PROMPT_VERSION = 'sg-v2';
+
+// Formulas & Syntax is only planned when the source shows formulas, code,
+// queries or commands, so theory documents don't pay for an empty call.
+const FORMULA_SIGNALS = [
+  /```/,
+  /\b(formula|equation|theorem|syntax|expression|derivation)s?\b/i,
+  /\b(SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE TABLE|ALTER TABLE)\b/,
+  /\b(def|function|return|class|import|public static|#include)\b.*[({:;]/,
+  /[=≤≥≠±√∑∫∂π]\s*[\w(]/,
+];
+export function hasFormulaOrCode(chunk) {
+  const text = String(chunk?.content ?? '');
+  return FORMULA_SIGNALS.some((re) => re.test(text));
+}
 
 const REQUIRED_SECTIONS = [
-  { key: 'big-idea', title: 'The Big Idea' },
-  { key: 'must-remember', title: 'Must Remember' },
-  { key: 'compare', title: 'Compare & Contrast', optional: true },
-  { key: 'traps', title: 'Traps', optional: true },
+  { key: 'overview', title: 'Topic Overview' },
+  { key: 'core-concepts', title: 'Core Concepts' },
+  { key: 'definitions', title: 'Key Definitions', optional: true },
+  { key: 'formulas', title: 'Formulas & Syntax', optional: true, when: (chunks) => chunks.some(hasFormulaOrCode) },
+  { key: 'compare', title: 'Comparisons', optional: true },
+  { key: 'exam-focus', title: 'Exam Focus & Common Mistakes' },
+  { key: 'quick-revision', title: 'Quick Revision' },
 ];
 
+/** What every section is for, so each one stays in its lane and nothing repeats. */
+const GUIDE_LAYOUT =
+  'This study guide is written section by section: Topic Overview (scope and learning objectives), ' +
+  'Core Concepts (detailed explanations, step-by-step processes, the document\'s examples), Key Definitions, ' +
+  'Formulas & Syntax (only for subjects that have them), Comparisons, Exam Focus & Common Mistakes, ' +
+  'Quick Revision (last-minute bullets) and Practice Questions. Write ONLY the section requested below and ' +
+  'leave the other sections\' material to them.';
+
+/** Shared author instructions for every written section. */
+export const STUDY_GUIDE_SYSTEM =
+  'You are an experienced university lecturer turning a student\'s own course material into study notes ' +
+  'that help them understand, revise and prepare for exams.\n\n' +
+  'Source rules:\n' +
+  '- The document excerpts are the source of truth. Keep their meaning and terminology. Never invent facts, ' +
+  'definitions, formulas, code, figures, dates or citations, and never add topics the document does not cover.\n' +
+  '- If an example of your own would genuinely help, keep it short and consistent with the document and label it ' +
+  '"**Illustrative example (not from the document):**" so students can tell it apart. Prefer the document\'s own examples.\n' +
+  '- If the excerpts do not support something, leave it out rather than guess.\n\n' +
+  'Adapt to the subject: first infer the subject and kind of material from the excerpts. Programming: explain ' +
+  'code, syntax, algorithms and common errors, showing only code the document contains, in fenced code blocks ' +
+  'with a language tag. Databases: definitions, keys, normalisation steps, SQL from the document. Mathematics and ' +
+  'sciences: formulas with what each symbol means and step-by-step worked solutions. Theory subjects: precise ' +
+  'definitions, conceptual explanations, comparisons and revision points. Never force code or formulas into ' +
+  'subjects that do not use them.\n\n' +
+  'Writing: beginner-friendly but technically precise. No filler, no generic openings, no repeating the same point. ' +
+  'Use clean Markdown: ### subheadings, short paragraphs, bullet lists, numbered steps for processes, tables for ' +
+  'comparisons, **bold** for key terms. Do not start with a heading that repeats the section title.';
+
 export const SECTION_PROMPTS = {
-  'big-idea':
-    'Write "The Big Idea" section: a concise overview of the central topic of the document ' +
-    'and why it matters. Write 2-3 focused readable paragraphs (approx 200-350 words total). ' +
-    'Use **bold** for key terms. Only use the provided document content.',
-  'must-remember':
-    'Write a "Must Remember" section: the 6-8 highest-value definitions, facts, principles, ' +
-    'formulas and relationships from the document. Use a numbered list where sequence matters. ' +
-    '**Bold** important terms. Keep each item to 1-2 concise sentences (approx 250-400 words total). ' +
-    'Focus on core essentials over exhaustive detail.',
+  overview:
+    'Write the "Topic Overview" section: one short paragraph naming the subject and what this material covers; ' +
+    'then "**By the end you should be able to:**" with 3-6 bullet learning objectives drawn from the material; ' +
+    'then "**How the topics connect:**" with 2-5 bullets showing how the main topics build on or relate to each ' +
+    'other (use the outline). About 120-250 words. No detailed explanations or definitions here.',
+  'core-concepts':
+    'Write the "Core Concepts" section, the main teaching part of the guide. Give each major concept or topic in ' +
+    'the excerpts its own ### subheading, in the document\'s order. For each one explain what it is, how it works ' +
+    'or why it matters, and how it relates to the other concepts. When the document describes a process, algorithm ' +
+    'or workflow, present it as numbered steps. Include the document\'s examples (code, SQL, worked calculations, ' +
+    'diagrams described in words) where they make the idea clearer. Cover every major topic present in the ' +
+    'excerpts; do not silently drop one. Mention definitions only briefly (Key Definitions lists them). ' +
+    'Length should follow the material: roughly 450-1100 words.',
+  definitions:
+    'Write the "Key Definitions" section: the 6-12 most important terms the document defines or clearly explains, ' +
+    'as a Markdown table | Term | Definition |, one or two precise sentences each, keeping the document\'s meaning ' +
+    'and wording. Order them as they appear in the document. Only terms from the document. ' +
+    'If the excerpts define no terms, reply with exactly: NOT_APPLICABLE',
+  formulas:
+    'Write the "Formulas & Syntax" section: every formula, equation, rule, query, command or syntax pattern in the ' +
+    'excerpts. For each: show it (fenced code block for code, SQL or commands; plain text for maths), explain what ' +
+    'each part or symbol means, and say when to use it. Add a short worked example only if the document gives one ' +
+    'or it follows directly from the document. Never invent or "complete" formulas. ' +
+    'If the excerpts contain none, reply with exactly: NOT_APPLICABLE',
   compare:
-    'Write a "Compare & Contrast" section: meaningful comparisons between concepts that the document ' +
-    'actually supports. If genuine comparable concepts exist, prefer a concise Markdown table (4-6 rows: ' +
-    '| Concept A | Concept B | Key Difference |). Otherwise, write 1-2 focused paragraphs (approx 150-300 words). ' +
-    'Do NOT invent comparisons that are not in the content. ' +
+    'Write the "Comparisons" section: concepts from the document that students easily confuse, compared side by ' +
+    'side in Markdown tables (| Aspect | A | B |, 3-6 rows each), each table followed by a one-line takeaway. ' +
+    'Only comparisons the document actually supports. ' +
     'If the content supports no useful comparison, reply with exactly: NOT_APPLICABLE',
-  traps:
-    'Write a "Traps" section: 3-5 common misconceptions, easily confused concepts, exceptions and typical mistakes ' +
-    'supported by the document content. Keep each item to 1-2 sentences (approx 150-250 words total). ' +
-    'Clearly distinguish a source-supported fact from a study tip. ' +
-    'If the content supports no traps, reply with exactly: NOT_APPLICABLE',
+  'exam-focus':
+    'Write the "Exam Focus & Common Mistakes" section with two parts. "### Prioritise these": 4-7 bullets naming ' +
+    'the concepts most worth revising and why (what the document emphasises: definitions, processes, comparisons, ' +
+    'formulas, repeated ideas). "### Common mistakes": 3-5 misconceptions or easily confused points the document ' +
+    'supports, each with the correct understanding. Present study tips as tips, not as facts from the document. ' +
+    'About 200-400 words.',
+  'quick-revision':
+    'Write the "Quick Revision" section: 10-15 terse bullets for last-minute revision, one fact per bullet, key ' +
+    'terms in **bold**, covering the whole document in its order. No explanations or examples (other sections ' +
+    'have them).',
 };
 
+/** Sections that may answer NOT_APPLICABLE instead of content. */
+const OPTIONAL_SECTION_KEYS = new Set(REQUIRED_SECTIONS.filter((s) => s.optional).map((s) => s.key));
+
 export const QUESTIONS_INSTRUCTION =
-  'Create retrieval-practice questions that a student can answer directly from the provided document content. ' +
-  'Cover the main concepts with minimal overlap between questions; mix definitions, comparisons and applications. ' +
-  'Keep answers concise (1-3 sentences or a short list). ' +
+  'Create exam-style practice questions that a student can answer from the provided document content. ' +
+  'Mix about half conceptual questions (define, explain, why) with half application questions (apply, trace, ' +
+  'calculate, compare, predict the outcome), each on a different topic with no overlap. ' +
+  'Each answer gives the correct answer followed by a one- or two-sentence explanation grounded in the document. ' +
+  'Never ask about anything the document does not contain. ' +
   'Respond with ONLY a JSON object of shape {"questions":[{"question":"...","answer":"..."}]} — no fences, no commentary.';
 
 export function parseOrRecoverQuestions(raw, finishReason) {
@@ -219,6 +288,17 @@ function selectBoundedChunks(preferred, allChunks, maxChars = 10_000) {
   return chosen.length > 0 ? chosen : [allChunks[0]];
 }
 
+/** Evenly spaced chunks across the whole document within a character budget, in document order. */
+function spreadChunks(chunks, maxChars) {
+  const total = chunks.reduce((n, c) => n + (c.charCount || c.content?.length || 0), 0);
+  if (total <= maxChars) return chunks;
+  const avg = total / chunks.length || 1;
+  const count = Math.max(1, Math.min(chunks.length, Math.floor(maxChars / avg)));
+  const step = chunks.length / count;
+  const picked = Array.from({ length: count }, (_, i) => chunks[Math.floor(i * step)]);
+  return selectBoundedChunks(picked, chunks, maxChars);
+}
+
 function selectMustRememberChunks(chunks) {
   const scored = chunks.map((c) => {
     let score = 0;
@@ -257,28 +337,35 @@ export function buildDocumentContentMap(chunks, outline = []) {
   // 2. Section chunks
   const sectionChunks = {};
 
-  // 'big-idea': Opening overview chunks, closing summary chunks, and introductory headings
+  // 'overview': opening and closing chunks (scope, aims, summary) — the outline supplies the structure
   const introChunks = chunks.slice(0, Math.max(2, Math.ceil(chunks.length * 0.15)));
   const outroChunks = chunks.slice(Math.max(0, chunks.length - Math.max(1, Math.ceil(chunks.length * 0.1))));
-  const bigIdeaCandidates = [...introChunks, ...outroChunks];
-  const uniqueBigIdea = Array.from(new Set(bigIdeaCandidates)).sort((a, b) => (a.idx ?? 0) - (b.idx ?? 0));
-  sectionChunks['big-idea'] = selectBoundedChunks(uniqueBigIdea, chunks, 10_000);
+  const overviewCandidates = Array.from(new Set([...introChunks, ...outroChunks])).sort((a, b) => (a.idx ?? 0) - (b.idx ?? 0));
+  sectionChunks['overview'] = selectBoundedChunks(overviewCandidates, chunks, 10_000);
 
-  // 'must-remember': Densely informative chunks with terms, definitions, formulas, principles
-  const mustRememberCandidates = selectMustRememberChunks(chunks);
-  sectionChunks['must-remember'] = selectBoundedChunks(mustRememberCandidates, chunks, 12_000);
+  // 'core-concepts': the whole document when it fits, otherwise an even spread so no topic is skipped
+  sectionChunks['core-concepts'] = spreadChunks(chunks, 12_000);
 
-  // 'compare': Chunks containing comparison indicators, differences, contrasts
+  // 'definitions': densely informative chunks (definitions, bold terms, lists)
+  sectionChunks['definitions'] = selectBoundedChunks(selectMustRememberChunks(chunks), chunks, 12_000);
+
+  // 'formulas': chunks that actually show formulas, code, queries or syntax
+  const formulaChunks = chunks.filter(hasFormulaOrCode);
+  sectionChunks['formulas'] = selectBoundedChunks(formulaChunks.length ? formulaChunks : chunks, chunks, 10_000);
+
+  // 'compare': chunks containing comparison indicators
   const compareCandidates = selectContextChunks(chunks, 'compare', Math.min(6, chunks.length));
   sectionChunks['compare'] = selectBoundedChunks(compareCandidates, chunks, 10_000);
 
-  // 'traps': Chunks containing errors, pitfalls, misconceptions, limitations, warnings
-  const trapsCandidates = selectContextChunks(chunks, 'traps', Math.min(6, chunks.length));
-  sectionChunks['traps'] = selectBoundedChunks(trapsCandidates, chunks, 10_000);
+  // 'exam-focus': emphasised essentials plus pitfalls, limitations and warnings
+  const examCandidates = Array.from(
+    new Set([...selectMustRememberChunks(chunks).slice(0, 4), ...selectContextChunks(chunks, 'traps', Math.min(4, chunks.length))])
+  ).sort((a, b) => (a.idx ?? 0) - (b.idx ?? 0));
+  sectionChunks['exam-focus'] = selectBoundedChunks(examCandidates, chunks, 12_000);
 
-  // 'test-yourself': Broadly distributed chunks across all document sections
-  const questionsCandidates = selectContextChunks(chunks, 'questions', Math.min(6, chunks.length));
-  sectionChunks['test-yourself'] = selectBoundedChunks(questionsCandidates, chunks, 10_000);
+  // 'quick-revision' and 'test-yourself': spread across the whole document
+  sectionChunks['quick-revision'] = spreadChunks(chunks, 12_000);
+  sectionChunks['test-yourself'] = spreadChunks(chunks, 10_000);
 
   return { headingsSummary, sectionChunks };
 }
@@ -355,8 +442,8 @@ async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextCh
     .join('\n\n---\n\n');
 
   let prompt = SECTION_PROMPTS[sectionKey];
-  if (itemCap && sectionKey === 'must-remember') {
-    prompt += ` Include at most ${itemCap} items — choose the highest-value ones.`;
+  if (itemCap && (sectionKey === 'definitions' || sectionKey === 'quick-revision' || sectionKey === 'core-concepts')) {
+    prompt += ` Include at most ${itemCap} ${sectionKey === 'core-concepts' ? 'subsections' : 'items'} — choose the highest-value ones.`;
   }
 
   const orientation =
@@ -368,13 +455,14 @@ async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextCh
     () =>
       chatCompletion({
         ...cfg,
-        system:
-          'You are an expert study-guide author. Use ONLY the provided document content — ' +
-          'never invent facts, definitions or citations. Write clean Markdown.',
+        system: STUDY_GUIDE_SYSTEM,
         messages: [
           {
             role: 'user',
-            content: `${prompt}\n\nDocument section headings (for orientation): ${orientation}\n\n<document>\n${labeled}\n</document>`,
+            content:
+              `${GUIDE_LAYOUT}\n\n${prompt}\n\n` +
+              `Document outline (for orientation only; explain only what the excerpts below contain): ${orientation}\n\n` +
+              `Document excerpts (labels show the ${unit} each excerpt comes from):\n<document>\n${labeled}\n</document>`,
           },
         ],
         maxTokens,
@@ -403,7 +491,7 @@ async function generateSectionAttempt({ cfg, sectionKey, sectionTitle, contextCh
 
   const text = res?.text ?? '';
   const trimmed = text.trim();
-  if (trimmed.toUpperCase() === 'NOT_APPLICABLE' && (sectionKey === 'compare' || sectionKey === 'traps')) {
+  if (trimmed.toUpperCase().replace(/[.\s]+$/, '') === 'NOT_APPLICABLE' && OPTIONAL_SECTION_KEYS.has(sectionKey)) {
     return { content: null, notApplicable: true, queueWaitMs: res?.queueWaitMs || 0 };
   }
   assertGrounded(trimmed, `study-guide section "${sectionTitle}"`);
@@ -658,7 +746,10 @@ export async function generateTestYourself({
 export const generateQuestions = generateTestYourself;
 
 function sectionPlan(chunks) {
-  return [...REQUIRED_SECTIONS.map((s) => ({ ...s, required: !s.optional })), { key: 'test-yourself', title: 'Test Yourself', required: true }];
+  return [
+    ...REQUIRED_SECTIONS.filter((s) => !s.when || s.when(chunks)).map(({ when, ...s }) => ({ ...s, required: !s.optional })),
+    { key: 'test-yourself', title: 'Practice Questions', required: true },
+  ];
 }
 
 /**
@@ -691,7 +782,14 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal, 
   });
   if (chunks.length === 0) throw new Error('Document has no markdown chunks to build a study guide from');
 
-  const unit = 'page';
+  // Excerpt labels say "slide" for presentations so references read naturally
+  let docMeta = null;
+  try {
+    docMeta = await prisma.document.findUnique({ where: { id: documentId }, select: { fileExt: true } });
+  } catch {
+    docMeta = null; // label falls back to "page"
+  }
+  const unit = docMeta?.fileExt === 'pptx' || docMeta?.fileExt === 'ppt' ? 'slide' : 'page';
   const cfgWithUser = { ...cfg, userId };
 
   // Persist outline once (deterministic, no AI)
@@ -769,7 +867,7 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal, 
           chunks: sectionChunks,
           headingsSummary: contentMap.headingsSummary,
           signal,
-          count: 5,
+          count: 8,
           jobId,
         });
         const questions = Array.isArray(questionsRes) ? questionsRes : questionsRes.questions;

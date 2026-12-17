@@ -4,7 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, BookOpenCheck, RefreshCw, Lightbulb, ListChecks, GitCompareArrows,
   AlertTriangle, HelpCircle, CheckCircle2, Circle, Loader2, XCircle, ChevronDown,
-  ChevronRight, Sparkles, Ban, Eye, EyeOff,
+  ChevronRight, Sparkles, Ban, Eye, EyeOff, Compass, BookOpen, BookA, Sigma, Target, Zap,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useJobStream } from '../lib/useJobStream.js';
@@ -13,11 +13,18 @@ import MarkdownLite from './MarkdownLite.jsx';
 import clsx from 'clsx';
 
 const SECTION_ICONS = {
+  overview: Compass,
+  'core-concepts': BookOpen,
+  definitions: BookA,
+  formulas: Sigma,
+  compare: GitCompareArrows,
+  'exam-focus': Target,
+  'quick-revision': Zap,
+  'test-yourself': HelpCircle,
+  // guides generated before sg-v2
   'big-idea': Lightbulb,
   'must-remember': ListChecks,
-  compare: GitCompareArrows,
   traps: AlertTriangle,
-  'test-yourself': HelpCircle,
 };
 
 function isTerminalJob(status) {
@@ -42,7 +49,7 @@ function ContentsPanel({ sections, activeKey, onJump, jobActive, activeSectionKe
   const visible = sections.filter((s) => {
     const isLive = s.key === activeSectionKey;
     const st = sectionState(s);
-    return isLive || st === 'completed' || st === 'not-applicable' || st === 'generating' || st === 'failed';
+    return isLive || st === 'completed' || st === 'generating' || st === 'failed';
   });
   return (
     <nav aria-label="Study guide contents" className="space-y-1">
@@ -406,9 +413,9 @@ export default function StudyGuideTab({ document }) {
               </div>
             )}
 
-            {/* Sections in canonical order */}
+            {/* Sections in canonical order; optional sections the document doesn't support are left out */}
             <div className="space-y-8">
-              {sections.map((s) => {
+              {sections.filter((s) => s.key === stream.activeSection || sectionState(s) !== 'not-applicable').map((s) => {
                 const isCurrentStreamSection = s.key === stream.activeSection && s.status !== 'COMPLETED';
                 return (
                   <SectionBlock key={s.key} section={s}>

@@ -36,7 +36,21 @@ function SummaryCard({ summary, onRegenerate, regenerating }) {
           {!regenerating && <RefreshCw aria-hidden className="size-4" />} Regenerate
         </Button>
       </div>
-      <MarkdownLite content={summary.content} />
+      {summary.kind === 'DETAILED' ? (
+        // The detailed summary can run to many screens: it scrolls inside the
+        // card (header and Regenerate stay put) instead of stretching the page.
+        // Height follows the viewport so small screens are never clipped.
+        <div
+          role="region"
+          aria-label="Detailed summary"
+          tabIndex={0}
+          className="max-h-[60vh] overflow-y-auto overscroll-contain rounded-lg border border-slate-100 py-1 pl-4 pr-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 sm:max-h-[min(70vh,48rem)]"
+        >
+          <MarkdownLite content={summary.content} />
+        </div>
+      ) : (
+        <MarkdownLite content={summary.content} />
+      )}
       <p className="mt-4 text-xs text-slate-400">
         Generated {new Date(summary.updatedAt).toLocaleString()} · saved automatically
       </p>
@@ -284,7 +298,7 @@ export default function SummariesTab({ document }) {
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
         {KINDS.map((meta) => {
           const activeJob = meta.kind === 'COMPACT' ? activeCompact : activeDetailed;
           if (activeJob) {

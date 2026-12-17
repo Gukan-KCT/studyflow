@@ -126,12 +126,12 @@ describe('study-guide recovery ladder', () => {
     const budgets = [];
     chatMock.mockImplementation(async ({ messages, maxTokens }) => {
       budgets.push({ maxTokens, prompt: messages[0].content });
-      // attempt 1 (big-idea, 16384): succeeds
-      if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
-      // must-remember: attempt 1 (16384) exhausted → attempt 2 (32768) succeeds
-      if (messages[0].content.includes('Must Remember')) {
+      // attempt 1 (overview, 16384): succeeds
+      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
+      // core-concepts: attempt 1 (16384) exhausted → attempt 2 (32768) succeeds
+      if (messages[0].content.includes('Write the "Core Concepts" section')) {
         if (maxTokens === 16_384) throw exhaustedReasoningError();
-        return { text: GROUNDED('must-remember') };
+        return { text: GROUNDED('core-concepts') };
       }
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
@@ -139,11 +139,11 @@ describe('study-guide recovery ladder', () => {
 
     const result = await callGuide(null);
     expect(result.status).toBe('COMPLETED');
-    expect(store.sections.get('must-remember')?.status).toBe('COMPLETED');
+    expect(store.sections.get('core-concepts')?.status).toBe('COMPLETED');
 
-    // first must-remember attempt used the base Darkbloom budget (16384),
+    // first core-concepts attempt used the base Darkbloom budget (16384),
     // the recovery attempt used a strictly larger budget (32768)
-    const mr = budgets.filter((b) => b.prompt.includes('Must Remember'));
+    const mr = budgets.filter((b) => b.prompt.includes('Write the "Core Concepts" section'));
     expect(mr.length).toBe(2);
     expect(mr[0].maxTokens).toBe(16_384);
     expect(mr[1].maxTokens).toBe(32_768);
@@ -155,12 +155,12 @@ describe('study-guide recovery ladder', () => {
     let mustRememberAttempts = 0;
     const itemCaps = [];
     chatMock.mockImplementation(async ({ messages, maxTokens }) => {
-      if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
-      if (messages[0].content.includes('Must Remember')) {
+      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
+      if (messages[0].content.includes('Write the "Core Concepts" section')) {
         mustRememberAttempts += 1;
         itemCaps.push(messages[0].content.includes('Include at most'));
         if (mustRememberAttempts < 3) throw exhaustedReasoningError();
-        return { text: GROUNDED('must-remember') };
+        return { text: GROUNDED('core-concepts') };
       }
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
@@ -174,51 +174,51 @@ describe('study-guide recovery ladder', () => {
 
   it('stops after bounded attempts and marks the section FAILED without a fake result', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
-      if (messages[0].content.includes('Must Remember')) throw exhaustedReasoningError();
+      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
+      if (messages[0].content.includes('Write the "Core Concepts" section')) throw exhaustedReasoningError();
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });
 
     await expect(callGuide(null)).rejects.toThrow();
 
-    expect(store.sections.get('must-remember')?.status).toBe('FAILED');
-    expect(store.sections.get('must-remember')?.content ?? null).toBeNull();
+    expect(store.sections.get('core-concepts')?.status).toBe('FAILED');
+    expect(store.sections.get('core-concepts')?.content ?? null).toBeNull();
     // completed section preserved
-    expect(store.sections.get('big-idea')?.status).toBe('COMPLETED');
+    expect(store.sections.get('overview')?.status).toBe('COMPLETED');
     expect(store.guide.status).toBe('FAILED');
   });
 
   it('fails promptly on permanent auth errors (no recovery attempts)', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
+      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
       const err = new Error('Invalid API key or insufficient permissions — check the key in Settings');
       err.kind = 'auth';
       throw err;
     });
 
     await expect(callGuide(null)).rejects.toThrow(/Invalid API key/);
-    const mustRememberCalls = chatMock.mock.calls.filter((c) => c[0].messages[0].content.includes('Must Remember'));
+    const mustRememberCalls = chatMock.mock.calls.filter((c) => c[0].messages[0].content.includes('Write the "Core Concepts" section'));
     expect(mustRememberCalls.length).toBe(1); // no recovery ladder for auth
   });
 
   it('preserves the completed section while another section fails, then resume completes the rest', async () => {
-    // Run 1: must-remember fails permanently
+    // Run 1: core-concepts fails permanently
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('The Big Idea')) return { text: GROUNDED('big-idea') };
-      if (messages[0].content.includes('Must Remember')) throw exhaustedReasoningError();
+      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
+      if (messages[0].content.includes('Write the "Core Concepts" section')) throw exhaustedReasoningError();
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });
     await expect(callGuide(null)).rejects.toThrow();
-    const bigIdeaAfterRun1 = store.sections.get('big-idea');
+    const bigIdeaAfterRun1 = store.sections.get('overview');
     expect(bigIdeaAfterRun1.status).toBe('COMPLETED');
 
     // Run 2 (resume): only non-completed sections are requested
     const requestedSections = [];
     chatMock.mockImplementation(async ({ messages }) => {
       const c = messages[0].content;
-      for (const title of ['The Big Idea', 'Must Remember', 'Compare & Contrast', 'Traps']) {
+      for (const title of ['Write the "Topic Overview" section', 'Write the "Core Concepts" section', 'Write the "Comparisons" section', 'Write the "Key Definitions" section']) {
         if (c.includes(title)) requestedSections.push(title);
       }
       if (c.includes('retrieval-practice questions')) return questionsReply();
@@ -233,16 +233,16 @@ describe('study-guide recovery ladder', () => {
     });
 
     expect(result.status).toBe('COMPLETED');
-    expect(requestedSections).not.toContain('The Big Idea'); // reused, not regenerated
-    expect(requestedSections).toContain('Must Remember');
-    expect(store.sections.get('big-idea')).toBe(bigIdeaAfterRun1); // identical object → untouched
+    expect(requestedSections).not.toContain('Write the "Topic Overview" section'); // reused, not regenerated
+    expect(requestedSections).toContain('Write the "Core Concepts" section');
+    expect(store.sections.get('overview')).toBe(bigIdeaAfterRun1); // identical object → untouched
   });
 
   it('optional section failure does not fail the guide (omitted cleanly)', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
       const c = messages[0].content;
-      if (c.includes('The Big Idea') || c.includes('Must Remember')) return { text: GROUNDED('req') };
-      if (c.includes('Compare & Contrast') || c.includes('Traps')) throw exhaustedReasoningError();
+      if (c.includes('Write the "Topic Overview" section') || c.includes('Write the "Core Concepts" section')) return { text: GROUNDED('req') };
+      if (c.includes('Write the "Comparisons" section') || c.includes('Write the "Key Definitions" section')) throw exhaustedReasoningError();
       if (c.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });
@@ -251,9 +251,9 @@ describe('study-guide recovery ladder', () => {
     // guide COMPLETES despite optional sections failing
     expect(result.status).toBe('COMPLETED');
     expect(store.sections.get('compare')?.status).toBe('FAILED');
-    expect(store.sections.get('traps')?.status).toBe('FAILED');
-    expect(store.sections.get('big-idea')?.status).toBe('COMPLETED');
-    expect(store.sections.get('must-remember')?.status).toBe('COMPLETED');
+    expect(store.sections.get('definitions')?.status).toBe('FAILED');
+    expect(store.sections.get('overview')?.status).toBe('COMPLETED');
+    expect(store.sections.get('core-concepts')?.status).toBe('COMPLETED');
   });
 });
 
