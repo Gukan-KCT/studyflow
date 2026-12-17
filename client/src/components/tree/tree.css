@@ -1,0 +1,46 @@
+/* Motion for the My Tree page. All of it is off under reduced motion. */
+.tr-sway, .tr-leaf, .tr-companion, .tr-burst, .tr-swing, .tr-blink { transform-box: fill-box; }
+.tr-sway { transform-origin: 50% 100%; animation: tr-sway 7s ease-in-out infinite; }
+.tr-leaf { transform-origin: 50% 80%; animation: tr-unfold 700ms cubic-bezier(0.2, 0.8, 0.3, 1.2) backwards; animation-delay: var(--tr-delay, 0ms); }
+.tr-branch { stroke-dasharray: 1; animation: tr-draw 600ms ease-out backwards; animation-delay: var(--tr-delay, 0ms); }
+.tr-twinkle { animation: tr-twinkle 3.4s ease-in-out infinite; }
+.tr-cloud { animation: tr-cloud 60s ease-in-out infinite alternate; }
+.tr-cloud-slow { animation-duration: 90s; animation-direction: alternate-reverse; }
+.tr-swing { transform-origin: 50% 0; animation: tr-swing 4s ease-in-out infinite; }
+.tr-fall { opacity: 0; animation: tr-fall 9s linear infinite; }
+.tr-firefly { animation: tr-firefly 8s ease-in-out infinite; }
+.tr-aurora { animation: tr-aurora 12s ease-in-out infinite alternate; }
+.tr-companion { transform-origin: 50% 100%; animation: tr-breathe 3.6s ease-in-out infinite; }
+.tr-companion.tr-jump { animation: tr-jump 620ms ease-in-out 3; }
+.tr-blink { transform-origin: 50% 50%; animation: tr-blink 5s infinite; }
+.tr-burst { animation: tr-burst 1.6s cubic-bezier(0.15, 0.7, 0.3, 1) forwards; }
+.tr-toast { animation: tr-toast 320ms cubic-bezier(0.2, 0.8, 0.3, 1.1) backwards; }
+
+@keyframes tr-sway { 0%, 100% { transform: rotate(-0.7deg); } 50% { transform: rotate(0.7deg); } }
+@keyframes tr-unfold { from { transform: scale(0); opacity: 0; } }
+@keyframes tr-draw { from { stroke-dashoffset: 1; opacity: 0; } }
+@keyframes tr-twinkle { 50% { opacity: 0.35; } }
+@keyframes tr-cloud { to { transform: translateX(46px); } }
+@keyframes tr-swing { 0%, 100% { transform: rotate(-5deg); } 50% { transform: rotate(5deg); } }
+@keyframes tr-fall { 0% { opacity: 0; transform: translate(0, 0); } 10%, 85% { opacity: 0.95; } 100% { opacity: 0; transform: translate(34px, 290px); } }
+@keyframes tr-firefly { 0%, 100% { opacity: 0.15; transform: translate(0, 0); } 35% { opacity: 1; } 50% { transform: translate(16px, -20px); } 75% { opacity: 0.4; } }
+@keyframes tr-aurora { from { transform: translateX(-12px); } to { transform: translateX(12px); opacity: 0.35; } }
+@keyframes tr-breathe { 50% { transform: scale(1.03, 0.97); } }
+@keyframes tr-jump { 40% { transform: translateY(-15px) scale(0.97, 1.05); } }
+@keyframes tr-blink { 0%, 95%, 100% { transform: scaleY(1); } 97% { transform: scaleY(0.1); } }
+@keyframes tr-burst { to { transform: translate(var(--tx), var(--ty)) scale(0.2); opacity: 0; } }
+@keyframes tr-toast { from { opacity: 0; transform: translateY(12px); } }
+
+/* Activity heatmap: one hue from the surface colour to full strength. */
+.tr-heat { fill: var(--color-slate-100); }
+.tr-heat[data-level='1'] { fill: color-mix(in oklab, var(--color-emerald-500) 30%, var(--color-slate-100)); }
+.tr-heat[data-level='2'] { fill: color-mix(in oklab, var(--color-emerald-500) 55%, var(--color-slate-100)); }
+.tr-heat[data-level='3'] { fill: color-mix(in oklab, var(--color-emerald-500) 78%, var(--color-slate-100)); }
+.tr-heat[data-level='4'] { fill: var(--color-emerald-500); }
+.tr-heat[data-active='true'] { stroke: var(--color-slate-900); stroke-width: 1.5; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tr-sway, .tr-leaf, .tr-branch, .tr-twinkle, .tr-cloud, .tr-swing, .tr-fall, .tr-firefly, .tr-aurora,
+  .tr-companion, .tr-companion.tr-jump, .tr-blink, .tr-burst, .tr-toast { animation: none !important; }
+  .tr-burst { display: none; }
+}

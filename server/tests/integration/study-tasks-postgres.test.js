@@ -87,7 +87,7 @@ describe('Integration — Dashboard study tasks', () => {
     expect(await getTask(users.alice, id)).toBeUndefined();
   });
 
-  it('auto-completes "Complete 5 quizzes" from real quiz submissions, counting each attempt once', async () => {
+  it('counts real quiz submissions once each, but leaves completing the task to the user', async () => {
     if (!ready) return;
     const alice = users.alice;
     // Activity before the task exists does not count by default
@@ -108,22 +108,29 @@ describe('Integration — Dashboard study tasks', () => {
     await alice.call('post', `/quizzes/${alice.quiz.id}/attempts`);
     expect((await getTask(alice, task.id)).progress).toBe(1);
 
-    // Automatic tasks cannot be ticked off by hand
-    expect((await alice.call('patch', `/tasks/${task.id}`, { completed: true })).status).toBe(400);
-
     for (let i = 0; i < 3; i++) await completeQuiz(alice);
     expect((await getTask(alice, task.id))).toMatchObject({ progress: 4, status: 'PENDING' });
 
     await completeQuiz(alice);
-    const done = await getTask(alice, task.id);
-    expect(done).toMatchObject({ progress: 5, status: 'COMPLETED' });
-    expect(done.completedAt).toBeTruthy();
-
-    // Persisted in the database, and stays complete afterwards
-    const row = await db.studyTask.findUnique({ where: { id: task.id } });
-    expect(row).toMatchObject({ status: 'COMPLETED', progress: 5 });
+    // Target reached and passed: still open, on every page that reads tasks
     await completeQuiz(alice);
-    expect(await getTask(alice, task.id)).toMatchObject({ progress: 5, status: 'COMPLETED', completedAt: done.completedAt });
+    await alice.call('get', '/game/overview');
+    expect(await getTask(alice, task.id)).toMatchObject({ progress: 5, status: 'PENDING', completedAt: null });
+    expect((await alice.call('patch', `/tasks/${task.id}`, { target: 2 })).body.task.status).toBe('PENDING');
+
+    // Only the checkbox completes it, and the choice is saved
+    const done = (await alice.call('patch', `/tasks/${task.id}`, { completed: true })).body.task;
+    expect(done.status).toBe('COMPLETED');
+    expect(done.completedAt).toBeTruthy();
+    expect(await db.studyTask.findUnique({ where: { id: task.id } })).toMatchObject({ status: 'COMPLETED' });
+    await completeQuiz(alice);
+    expect(await getTask(alice, task.id)).toMatchObject({ status: 'COMPLETED', completedAt: done.completedAt });
+
+    // Unticked, it stays unticked although the target is reached
+    expect((await alice.call('patch', `/tasks/${task.id}`, { completed: false })).body.task).toMatchObject({ status: 'PENDING', completedAt: null });
+    await completeQuiz(alice);
+    expect(await getTask(alice, task.id)).toMatchObject({ progress: 2, status: 'PENDING' });
+    expect((await alice.call('patch', `/tasks/${task.id}`, { completed: true })).body.task.status).toBe('COMPLETED');
   });
 
   it("is not affected by another user's activity, and hides tasks from other users", async () => {
@@ -159,7 +166,7 @@ describe('Integration — Dashboard study tasks', () => {
     const { task } = (await bob.call('post', '/tasks', {
       title: 'Two quizzes today', mode: 'AUTO', metric: 'QUIZZES_COMPLETED', target: 2, trackFrom: startOfToday.toISOString(),
     })).body;
-    expect(task).toMatchObject({ status: 'COMPLETED', progress: 2 });
+    expect(task).toMatchObject({ status: 'PENDING', progress: 2 });
 
     const future = new Date(Date.now() + 3600_000).toISOString();
     expect((await bob.call('post', '/tasks', { title: 'x', mode: 'AUTO', metric: 'QUIZZES_COMPLETED', target: 1, trackFrom: future })).status).toBe(400);
@@ -190,7 +197,7 @@ describe('Integration — Dashboard study tasks', () => {
       const res = await alice.call('post', '/review/answer', { cardId: card.id, rating: 'GOOD' });
       expect(res.status).toBeLessThan(300);
     }
-    expect(await getTask(alice, task.id)).toMatchObject({ status: 'COMPLETED', progress: 3 });
+    expect(await getTask(alice, task.id)).toMatchObject({ status: 'PENDING', progress: 3 });
   });
 
   it('builds the learning journey only from the signed-in user’s records', async () => {

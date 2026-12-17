@@ -32,7 +32,7 @@ test.describe('E2E Smoke Suite — Application Health & Navigation', () => {
   });
 
   test('protected application routes redirect to /login', async ({ page }) => {
-    const protectedRoutes = ['/library', '/review', '/progress', '/usage', '/settings'];
+    const protectedRoutes = ['/tree', '/library', '/review', '/progress', '/usage', '/settings'];
     for (const route of protectedRoutes) {
       await page.goto(route);
       await expect(page).toHaveURL(/.*\/login/);

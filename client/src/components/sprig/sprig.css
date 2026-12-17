@@ -1,0 +1,89 @@
+/* Sprig, the companion. Only transforms and opacity move, so it stays off the main thread. */
+.sg-layer { position: absolute; inset: 0; z-index: 20; overflow: hidden; contain: strict; pointer-events: none; user-select: none; }
+/* Two easings, one per direction, bend each flight into a soft curve. */
+.sg-x, .sg-y { position: absolute; left: 0; top: 0; }
+.sg-x { transition: transform var(--sg-ms, 0ms) cubic-bezier(0.45, 0.05, 0.3, 1); }
+.sg-y { transition: transform var(--sg-ms, 0ms) cubic-bezier(0.3, -0.25, 0.4, 1.12); }
+.sg-sprite { position: relative; color: var(--color-slate-500); transition: opacity 400ms ease, scale 400ms cubic-bezier(0.3, 0.8, 0.3, 1.2); }
+.sg-away { opacity: 0; scale: 0.3; }
+.sg-away .sg-float, .sg-away .tr-companion, .sg-away .sg-leaf { animation-play-state: paused; }
+.sg-tilt { transition: transform 500ms ease; }
+.sg-float { display: block; overflow: visible; animation: sg-float 4.3s ease-in-out infinite; }
+.sg-flying .sg-float { animation: sg-fly 620ms ease-in-out infinite; }
+.sg-flying .sg-shadow { opacity: 0; }
+.sg-poke { cursor: pointer; }
+
+.sg-body, .sg-leaf, .sg-snore, .sg-arm-left, .sg-arm-right, .sg-arm-wave, .sg-arm-point { transform-box: fill-box; }
+.sg-body { transform-origin: 50% 100%; animation-fill-mode: both; animation-timing-function: ease-in-out; }
+.sg-face { transform: translate(var(--look-x, 0), var(--look-y, 0)); transition: transform 160ms ease-out; }
+.sg-leaf { transform-origin: 80% 100%; animation: sg-leaf 3.1s ease-in-out infinite; }
+.sg-snore { transform-origin: 50% 50%; animation: sg-snore 3.6s ease-in-out infinite; }
+.sg-zzz text { animation: sg-zzz 3.6s ease-in-out infinite; }
+.sg-zzz text + text { animation-delay: 700ms; }
+.sg-arm-wave { transform-origin: 0 100%; animation: sg-arm-wave 480ms ease-in-out infinite alternate; }
+.sg-arm-left { transform-origin: 100% 100%; animation: sg-arm-up 300ms ease-in-out infinite alternate; }
+.sg-arm-right { transform-origin: 0 100%; animation: sg-arm-up 300ms ease-in-out 120ms infinite alternate; }
+.sg-arm-point { transform-origin: 0 50%; animation: sg-arm-point 620ms ease-in-out infinite alternate; }
+.sg-bit { opacity: 0; animation: sg-bit 1.5s cubic-bezier(0.15, 0.7, 0.3, 1) both; }
+
+.sg-a-jump { animation-name: sg-jump; }
+.sg-a-hop { animation-name: sg-hop; }
+.sg-a-spin { animation-name: sg-spin; }
+.sg-a-wave { animation-name: sg-sway; }
+.sg-a-point { animation-name: sg-sway; }
+.sg-a-wobble { animation-name: sg-wobble; }
+.sg-a-stretch { animation-name: sg-stretch; }
+.sg-a-look { animation-name: sg-look; }
+.sg-a-cheer { animation-name: sg-cheer; }
+.sg-a-celebrate { animation-name: sg-celebrate; }
+.sg-a-evolve { animation-name: sg-evolve; }
+
+.sg-bubble {
+  position: absolute; width: max-content; max-width: 190px; padding: 6px 10px; border-radius: 12px;
+  border: 1px solid var(--color-slate-200); background: var(--color-white); color: var(--color-slate-800);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.18); font-size: 12px; line-height: 1.35; font-weight: 500;
+  animation: sg-bubble 260ms cubic-bezier(0.2, 0.8, 0.3, 1.25) both;
+}
+.sg-above { bottom: calc(100% + 2px); }
+.sg-below { top: calc(100% + 2px); }
+.sg-start { left: 0; }
+.sg-end { right: 0; }
+.sg-mid { left: 50%; translate: -50% 0; }
+.sg-ring { position: absolute; border-radius: 12px; border: 2px solid var(--color-emerald-500); animation: sg-ring 1.4s ease-in-out 3 both; }
+
+@keyframes sg-float { 50% { transform: translateY(-5%); } }
+@keyframes sg-fly { 0%, 100% { transform: rotate(calc(var(--sg-lean, 0) * 7deg)) translateY(0); } 50% { transform: rotate(calc(var(--sg-lean, 0) * 12deg)) translateY(-7%); } }
+@keyframes sg-leaf { 0%, 100% { transform: rotate(-5deg); } 50% { transform: rotate(7deg); } }
+@keyframes sg-snore { 50% { transform: scale(1.5); } }
+@keyframes sg-zzz { 0% { opacity: 0; transform: translate(0, 4px); } 40% { opacity: 0.9; } 100% { opacity: 0; transform: translate(5px, -9px); } }
+@keyframes sg-arm-wave { from { transform: rotate(-16deg); } to { transform: rotate(26deg); } }
+@keyframes sg-arm-up { from { transform: rotate(-8deg); } to { transform: rotate(10deg); } }
+@keyframes sg-arm-point { to { transform: translateX(2.5px); } }
+@keyframes sg-bit { 0% { opacity: 1; transform: translate(0, 0) scale(0.3); } 70% { opacity: 1; } 100% { opacity: 0; transform: translate(var(--tx), var(--ty)) rotate(120deg); } }
+@keyframes sg-bubble { from { opacity: 0; transform: translateY(6px) scale(0.9); } }
+@keyframes sg-ring { 0%, 100% { opacity: 0; } 30%, 70% { opacity: 1; } }
+
+@keyframes sg-jump { 0%, 100% { transform: none; } 15% { transform: scale(1.1, 0.86); } 45% { transform: translateY(-15px) scale(0.94, 1.08); } 75% { transform: scale(1.08, 0.9); } }
+@keyframes sg-hop { 0%, 50%, 100% { transform: none; } 25% { transform: translate(-3px, -6px) rotate(-5deg); } 75% { transform: translate(3px, -6px) rotate(5deg); } }
+@keyframes sg-spin { 0%, 100% { transform: none; } 15% { transform: scale(1.08, 0.88); } 35% { transform: translateY(-11px) scaleX(-1); } 55% { transform: translateY(-13px) scaleX(1); } 72% { transform: translateY(-7px) scaleX(-1); } 88% { transform: scaleX(1); } }
+@keyframes sg-sway { 0%, 100% { transform: none; } 25%, 70% { transform: rotate(-5deg); } 48% { transform: rotate(3deg); } }
+@keyframes sg-wobble { 0%, 100% { transform: none; } 15%, 55% { transform: rotate(-10deg) scale(1.04, 0.97); } 35%, 75% { transform: rotate(10deg) scale(0.97, 1.04); } }
+@keyframes sg-stretch { 0%, 100% { transform: none; } 30% { transform: scale(1.12, 0.84); } 55%, 75% { transform: scale(0.9, 1.16); } }
+@keyframes sg-look { 0%, 100% { transform: none; } 20%, 40% { transform: rotate(-9deg) translateX(-2px); } 60%, 80% { transform: rotate(9deg) translateX(2px); } }
+@keyframes sg-cheer { 0%, 33%, 66%, 100% { transform: scale(1.07, 0.92); } 16% { transform: translateY(-13px) rotate(-8deg); } 50% { transform: translateY(-15px) rotate(8deg); } 83% { transform: translateY(-10px); } }
+@keyframes sg-celebrate {
+  0%, 100% { transform: none; } 10% { transform: scale(1.12, 0.84); } 22% { transform: translateY(-17px) scaleX(-1); } 32% { transform: translateY(-17px) scaleX(1); }
+  44% { transform: scale(1.1, 0.88); } 56% { transform: translateY(-13px) rotate(-12deg); } 68% { transform: scale(1.06, 0.94); } 80% { transform: translateY(-13px) rotate(12deg); } 92% { transform: scale(1.05, 0.94); }
+}
+@keyframes sg-evolve {
+  0% { transform: none; filter: none; } 10%, 22%, 34% { transform: rotate(-5deg) scale(0.96); } 16%, 28%, 40% { transform: rotate(5deg) scale(0.92); }
+  50% { transform: scale(0.45); filter: brightness(3) saturate(0.2); } 64% { transform: translateY(-9px) scale(1.4); filter: brightness(1.5); }
+  76% { transform: scale(1.18, 0.9); filter: none; } 88% { transform: scale(0.96, 1.08); } 100% { transform: none; filter: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-x, .sg-y, .sg-tilt, .sg-face, .sg-sprite { transition: none !important; }
+  .sg-float, .sg-flying .sg-float, .sg-body, .sg-leaf, .sg-snore, .sg-zzz text, .sg-arm-wave, .sg-arm-left, .sg-arm-right, .sg-arm-point, .sg-bubble { animation: none !important; }
+  .sg-ring { animation: none !important; }
+  .sg-bit { display: none; }
+}

@@ -24,6 +24,8 @@ import { samplePapersRouter } from './routes/samplePapers.js';
 import { modelPapersRouter } from './routes/modelPapers.js';
 import { studyTasksRouter } from './routes/studyTasks.js';
 import { journeyRouter } from './routes/journey.js';
+import { gameRouter } from './routes/game.js';
+import { rewardSyncHook } from './services/game/activity.js';
 
 export function createApp() {
   const app = express();
@@ -61,6 +63,7 @@ export function createApp() {
     next();
   });
   app.use(globalLimiter);
+  app.use('/api', rewardSyncHook());
 
   app.use('/', healthRouter);
   app.use('/api', healthRouter);
@@ -81,6 +84,7 @@ export function createApp() {
   app.use('/api', modelPapersRouter);
   app.use('/api', studyTasksRouter);
   app.use('/api', journeyRouter);
+  app.use('/api', gameRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

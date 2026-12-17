@@ -19,8 +19,8 @@ function greeting(date = new Date()) {
   return 'Good evening';
 }
 
-// Tasks are re-evaluated server-side on every fetch, so polling while the
-// Dashboard is open (and refetching on focus) shows automatic completions live.
+// Task progress is recounted server-side on every fetch, so polling while the
+// Dashboard is open (and refetching on focus) keeps it live.
 const LIVE = { refetchOnWindowFocus: true, refetchIntervalInBackground: false };
 
 export default function Dashboard() {
@@ -144,7 +144,7 @@ export default function Dashboard() {
 
         {/* ── Tasks + recommendations ─────────────────────────────────── */}
         <div className="order-first min-w-0 space-y-4 lg:order-none lg:col-span-5">
-          <Panel title="Study tasks" description="Goals with targets tick themselves off as you study" style={{ '--sfd-delay': '160ms' }}>
+          <Panel title="Study tasks" description="Tick tasks off when you finish them" action={<PanelLink to="/tree">My Tree</PanelLink>} style={{ '--sfd-delay': '160ms' }}>
             <TaskPanel data={tasks.data} isLoading={tasks.status === 'pending'} isError={tasks.status === 'error'} onRetry={tasks.refetch} />
           </Panel>
 

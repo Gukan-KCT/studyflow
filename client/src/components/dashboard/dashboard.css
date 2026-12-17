@@ -63,7 +63,6 @@
 .sfd-collapse > * { overflow: hidden; min-height: 0; }
 
 .sfd-bar { transition: width 700ms cubic-bezier(0.3, 0.7, 0.2, 1); }
-.sfd-ring { transition: stroke-dashoffset 800ms cubic-bezier(0.3, 0.7, 0.2, 1); }
 
 .sfd-check path {
   stroke-dasharray: 24;
@@ -87,6 +86,6 @@
   .sfd-celebrate, .sfd-ambient, .sfd-skeleton {
     animation: none !important;
   }
-  .sfd-collapse, .sfd-bar, .sfd-ring { transition: none !important; }
+  .sfd-collapse, .sfd-bar { transition: none !important; }
 }
 /* */

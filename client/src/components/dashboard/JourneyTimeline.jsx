@@ -103,7 +103,7 @@ function Detail({ event }) {
     case 'TUTOR_SESSION':
       return <p className="text-xs text-slate-500">{d.answers} answer{d.answers === 1 ? '' : 's'} from the AI tutor, with page citations.</p>;
     case 'TASK_COMPLETED':
-      return <p className="text-xs text-slate-500">{d.mode === 'AUTO' ? `Completed automatically after reaching the target of ${d.target}.` : 'Marked as done.'}</p>;
+      return <p className="text-xs text-slate-500">{d.mode === 'AUTO' ? `Marked as done. Its target was ${d.target}.` : 'Marked as done.'}</p>;
     case 'MILESTONE':
       return <p className="text-xs text-slate-500">Counted from your real {d.kind === 'reviews' ? 'flashcard reviews' : 'completed quizzes'}.</p>;
     default:

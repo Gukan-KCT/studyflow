@@ -14,7 +14,6 @@ vi.mock('./auth.jsx', () => ({ useAuth: () => ({ user: { name: 'Ada Lovelace', e
 
 const { api } = await import('./api.js');
 const { default: Dashboard } = await import('./pages/Dashboard.jsx');
-const { suggestTitle } = await import('./components/dashboard/TaskPanel.jsx');
 
 function activity(counts) {
   const end = Date.UTC(2026, 11, 17);
@@ -110,12 +109,12 @@ describe('Learning Journey Dashboard', () => {
     expect(screen.getByText('Cell Biology — Lecture 4')).toBeInTheDocument();
   });
 
-  it('shows automatic task progress and a checkbox only for manual tasks', async () => {
+  it('shows target progress, and a checkbox for every task', async () => {
     setup();
     const bar = await screen.findByRole('progressbar', { name: 'Complete 5 quizzes progress' });
     expect(bar).toHaveAttribute('aria-valuenow', '3');
     expect(bar).toHaveAttribute('aria-valuemax', '5');
-    expect(screen.queryByRole('checkbox', { name: /Complete 5 quizzes/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Mark “Complete 5 quizzes” as done' })).toHaveAttribute('aria-checked', 'false');
     expect(screen.getByRole('checkbox', { name: 'Mark “Rewrite notes” as done' })).toHaveAttribute('aria-checked', 'false');
   });
 
@@ -126,7 +125,38 @@ describe('Learning Journey Dashboard', () => {
     expect(api.patch).toHaveBeenCalledWith('/tasks/t2', { completed: true });
   });
 
-  it('announces a task that completed automatically on the next refresh', async () => {
+  it('never ticks a task when its target is reached, only when the user does', async () => {
+    const { client, user } = setup({ tasks: [autoTask] });
+    const box = () => screen.getByRole('checkbox', { name: /Complete 5 quizzes/ });
+    await screen.findByRole('progressbar', { name: 'Complete 5 quizzes progress' });
+    state.tasks = [{ ...autoTask, progress: 5 }];
+    await client.refetchQueries({ queryKey: ['dashboard-tasks'] });
+    expect(await screen.findByText(/Target reached/)).toBeInTheDocument();
+    expect(box()).toHaveAttribute('aria-checked', 'false');
+    expect(api.patch).not.toHaveBeenCalled();
+
+    const save = (_url, { completed }) => {
+      state.tasks = [{ ...autoTask, progress: 5, status: completed ? 'COMPLETED' : 'PENDING', completedAt: completed ? new Date().toISOString() : null }];
+      return Promise.resolve({ task: state.tasks[0] });
+    };
+    api.patch.mockImplementation(save);
+    await user.click(box());
+    await waitFor(() => expect(box()).toBeEnabled());
+    expect(box()).toHaveAttribute('aria-checked', 'true');
+    await user.click(box());
+    expect(api.patch).toHaveBeenLastCalledWith('/tasks/t1', { completed: false });
+    await waitFor(() => expect(box()).toHaveAttribute('aria-checked', 'false'));
+  });
+
+  it('puts the checkbox back when saving fails', async () => {
+    const { user } = setup();
+    api.patch.mockRejectedValue(new Error('offline'));
+    await user.click(await screen.findByRole('checkbox', { name: /Rewrite notes/ }));
+    await waitFor(() => expect(screen.getByText('offline')).toBeInTheDocument());
+    expect(screen.getByRole('checkbox', { name: 'Mark “Rewrite notes” as done' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('announces a task that was ticked off in another tab', async () => {
     const { client } = setup();
     await screen.findByRole('progressbar', { name: 'Complete 5 quizzes progress' });
     state.tasks = [{ ...autoTask, status: 'COMPLETED', progress: 5, completedAt: new Date().toISOString() }, manualTask];
@@ -136,19 +166,39 @@ describe('Learning Journey Dashboard', () => {
     expect(screen.getByRole('progressbar', { name: 'Complete 5 quizzes progress' })).toHaveAttribute('aria-valuenow', '5');
   });
 
-  it('creates an automatic task with a measurable target', async () => {
+  it('creates simple tasks only', async () => {
     const { user } = setup();
-    api.post.mockResolvedValue({ task: autoTask });
+    api.post.mockResolvedValue({ task: manualTask });
     await user.click(await screen.findByRole('button', { name: /New task/ }));
     const dialog = screen.getByRole('dialog', { name: 'New task' });
-    await user.selectOptions(within(dialog).getByLabelText('Activity that counts'), 'CARDS_REVIEWED');
-    const target = within(dialog).getByLabelText('Target');
-    await user.clear(target);
-    await user.type(target, '30');
-    await user.click(within(dialog).getByRole('button', { name: 'Create task' }));
+    expect(within(dialog).queryByText(/Track a target|What kind of task/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Target')).not.toBeInTheDocument();
+    const create = within(dialog).getByRole('button', { name: 'Create task' });
+    expect(create).toBeDisabled();
+    await user.type(within(dialog).getByLabelText('Title'), 'Read chapter 3');
+    await user.click(create);
     await waitFor(() => expect(api.post).toHaveBeenCalled());
     expect(api.post.mock.calls[0][0]).toBe('/tasks');
-    expect(api.post.mock.calls[0][1]).toMatchObject({ mode: 'AUTO', metric: 'CARDS_REVIEWED', target: 30, title: 'Review 30 flashcards' });
+    expect(api.post.mock.calls[0][1]).toMatchObject({ mode: 'MANUAL', title: 'Read chapter 3' });
+    expect(api.post.mock.calls[0][1]).not.toHaveProperty('target');
+  });
+
+  it('still edits a task that was made with a target', async () => {
+    const { user } = setup({ tasks: [autoTask] });
+    api.patch.mockResolvedValue({ task: autoTask });
+    await user.click(await screen.findByRole('button', { name: /^Complete 5 quizzes/ }));
+    await user.click(screen.getByRole('button', { name: /Edit/ }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit task' });
+    const target = within(dialog).getByLabelText('Target');
+    await user.clear(target);
+    await user.type(target, '6');
+    await user.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith('/tasks/t1', expect.objectContaining({ target: 6, title: 'Complete 5 quizzes' })));
+    // A new task straight afterwards is a simple one again
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /New task/ }));
+    expect(screen.queryByLabelText('Target')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Title')).toHaveValue('');
   });
 
   it('shows recommendations and empty states', async () => {
@@ -161,12 +211,6 @@ describe('Learning Journey Dashboard', () => {
   it('offers a retry when stats fail to load', async () => {
     setup({ overviewError: true });
     expect(await screen.findByText('Couldn’t load your stats')).toBeInTheDocument();
-  });
-
-  it('suggests plain-language titles for automatic tasks', () => {
-    expect(suggestTitle('QUIZZES_COMPLETED', 1)).toBe('Complete 1 quiz');
-    expect(suggestTitle('QUIZ_SCORE', 3, 80)).toBe('Score 80%+ on 3 quizzes');
-    expect(suggestTitle('LEARNING_ACTIVITIES', 10)).toBe('Complete 10 learning activities');
   });
 });
 //

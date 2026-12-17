@@ -75,6 +75,13 @@ model User {
   modelPapers  ModelQuestionPaper[]
   paperAttempts ModelPaperAttempt[]
   studyTasks   StudyTask[]
+  gameProfile  GameProfile?
+  xpEvents     XpEvent[]
+  coinTransactions CoinTransaction[]
+  achievements UserAchievement[]
+  ownedItems   OwnedItem[]
+  missions     Mission[]
+  focusSessions FocusSession[]
 }
 
 // Persistent progressive study guide for a document. Sections are persisted
@@ -799,8 +806,10 @@ model StudyTask {
 
   title       String
   description String?
-  category    String    @default("GENERAL") // GENERAL | DOCUMENT | FLASHCARDS | QUIZ | GOAL | AI
+  category    String    @default("GENERAL") // see CATEGORIES in services/studyTasks.js
   priority    String    @default("MEDIUM")  // LOW | MEDIUM | HIGH
+  difficulty  String    @default("MEDIUM")  // EASY | MEDIUM | HARD | VERY_HARD, sets the reward of manual tasks
+  estimatedMinutes Int?                     // optional effort estimate, scales the reward
   mode        String    @default("MANUAL")  // MANUAL | AUTO
   metric      String?   // AUTO only, see services/studyTasks.js METRICS
   target      Int?      // AUTO only
@@ -815,6 +824,139 @@ model StudyTask {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  focusSessions FocusSession[]
+
+  @@index([userId, status])
+}
+
+// ── Gamification (services/game) ───────────────────────────────────────────
+
+// One row per student. xp and coins are running totals of XpEvent and
+// CoinTransaction, only ever changed in the same transaction that inserts those
+// rows while holding a lock on this row. The tree's growth is derived from xp,
+// which never decreases.
+model GameProfile {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @unique @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  xp            Int       @default(0)
+  coins         Int       @default(0)
+  timezone      String    @default("UTC") // IANA name; decides when the student's day starts
+  timezoneSetAt DateTime?
+  lastSyncedAt  DateTime? // quiz attempts, reviews and tasks up to here are in the ledger
+
+  equipped         Json    @default("{}") // { slot: itemKey }, see services/game/catalog.js
+  companionEnabled Boolean @default(true)
+  companionName    String  @default("Sprig")
+
+  // Leaderboard is opt-in; only nickname and avatar are ever shown to others.
+  leaderboardOptIn Boolean @default(false)
+  nickname         String?
+  avatar           String  @default("leaf")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([leaderboardOptIn])
+}
+
+// Permanent reward ledger. Rows are never updated or deleted, and have no
+// foreign key to their source, so deleting a task, quiz or deck keeps the XP.
+// The unique key makes each source event pay at most once.
+model XpEvent {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  sourceType String // TASK | AUTO_TASK | QUIZ | REVIEW | FOCUS | MISSION
+  sourceKey  String // e.g. task id, attempt id, "<cardId>:<day>"
+  groupKey   String? // quiz id: retakes only pay for an improved score
+  xp         Int
+  growth     Int      @default(0) // grows the tree; only completed tasks have any
+  verified   Boolean // true when the app itself measured the activity
+  dayKey     String // "YYYY-MM-DD" in the student's time zone
+  occurredAt DateTime
+  meta       Json? // snapshot for statistics, e.g. { title, difficulty }
+  createdAt  DateTime @default(now())
+
+  @@unique([userId, sourceType, sourceKey])
+  @@index([userId, dayKey])
+  @@index([userId, groupKey])
+  @@index([dayKey])
+}
+
+// Every coin earned (positive) or spent (negative).
+model CoinTransaction {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  amount    Int
+  reason    String // an XpEvent source type, LEVEL_UP, ACHIEVEMENT or PURCHASE
+  sourceKey String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, reason, sourceKey])
+  @@index([userId, createdAt])
+}
+
+model UserAchievement {
+  id       String   @id @default(uuid()) @db.Uuid
+  userId   String   @db.Uuid
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key      String
+  earnedAt DateTime @default(now())
+
+  @@unique([userId, key])
+}
+
+model OwnedItem {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  itemKey    String
+  price      Int
+  acquiredAt DateTime @default(now())
+
+  @@unique([userId, itemKey])
+}
+
+// Daily missions, weekly challenges and boss challenges. Progress is recounted
+// from the ledger between startDay and endDay (inclusive).
+model Mission {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  period      String // DAILY | WEEKLY | BOSS
+  key         String // see services/game/missions.js
+  startDay    String
+  endDay      String
+  target      Int
+  progress    Int       @default(0)
+  status      String    @default("ACTIVE") // ACTIVE | COMPLETED (expiry is derived from endDay)
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([userId, period, startDay, key])
+  @@index([userId, endDay])
+}
+
+model FocusSession {
+  id     String     @id @default(uuid()) @db.Uuid
+  userId String     @db.Uuid
+  user   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  taskId String?    @db.Uuid
+  task   StudyTask? @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  taskTitle      String?
+  plannedMinutes Int
+  status         String    @default("ACTIVE") // ACTIVE | COMPLETED | CANCELLED | EXPIRED
+  startedAt      DateTime  @default(now()) // server clock; completion is checked against it
+  endedAt        DateTime?
+
+  @@index([userId, startedAt])
   @@index([userId, status])
 }
 //
