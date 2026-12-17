@@ -74,6 +74,7 @@ model User {
   blueprints   ExamBlueprint[]
   modelPapers  ModelQuestionPaper[]
   paperAttempts ModelPaperAttempt[]
+  studyTasks   StudyTask[]
 }
 
 // Persistent progressive study guide for a document. Sections are persisted
@@ -787,4 +788,32 @@ model ModelPaperAttempt {
   @@index([userId, finishedAt])
 }
 
+// Dashboard to-do items. AUTO tasks never store events of their own: progress
+// is recounted server-side from existing records (completed quiz attempts,
+// review logs, completed generation jobs, tutor replies) inside
+// [trackFrom, dueAt], so one activity can never count twice.
+model StudyTask {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @db.Uuid
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  title       String
+  description String?
+  category    String    @default("GENERAL") // GENERAL | DOCUMENT | FLASHCARDS | QUIZ | GOAL | AI
+  priority    String    @default("MEDIUM")  // LOW | MEDIUM | HIGH
+  mode        String    @default("MANUAL")  // MANUAL | AUTO
+  metric      String?   // AUTO only, see services/studyTasks.js METRICS
+  target      Int?      // AUTO only
+  minScore    Int?      // QUIZ_SCORE only (0-100)
+  trackFrom   DateTime  @default(now())
+  dueAt       DateTime?
+
+  status      String    @default("PENDING") // PENDING | COMPLETED
+  progress    Int       @default(0)
+  completedAt DateTime?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([userId, status])
+}

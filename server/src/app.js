@@ -22,6 +22,8 @@ import { jobsRouter } from './routes/jobs.js';
 import { guidesRouter } from './routes/guides.js';
 import { samplePapersRouter } from './routes/samplePapers.js';
 import { modelPapersRouter } from './routes/modelPapers.js';
+import { studyTasksRouter } from './routes/studyTasks.js';
+import { journeyRouter } from './routes/journey.js';
 
 export function createApp() {
   const app = express();
@@ -77,6 +79,8 @@ export function createApp() {
   app.use('/api', guidesRouter);
   app.use('/api', samplePapersRouter);
   app.use('/api', modelPapersRouter);
+  app.use('/api', studyTasksRouter);
+  app.use('/api', journeyRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
