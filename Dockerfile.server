@@ -32,3 +32,4 @@ EXPOSE 4000
 CMD ["sh", "-c", "cd server && npx prisma migrate deploy && node src/index.js"]
 
 #
+#

@@ -62,3 +62,4 @@ ALTER TABLE "StudyGuideSection" ADD CONSTRAINT "StudyGuideSection_guideId_fkey"
     FOREIGN KEY ("guideId") REFERENCES "StudyGuide"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 ALTER TABLE "StudyGuideQuestion" ADD CONSTRAINT "StudyGuideQuestion_guideId_fkey"
     FOREIGN KEY ("guideId") REFERENCES "StudyGuide"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+--

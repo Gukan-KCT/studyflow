@@ -1038,3 +1038,4 @@ export default function QuizzesTab({ document }) {
     </div>
   );
 }
+//

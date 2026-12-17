@@ -60,3 +60,4 @@ export async function extractPdf(buffer, { onPage, signal } = {}) {
     await doc.destroy();
   }
 }
+//

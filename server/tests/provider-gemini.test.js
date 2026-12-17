@@ -309,3 +309,4 @@ describe('chatCompletion — gemini provider', () => {
     expect(slow).toHaveBeenCalledTimes(1);
   });
 });
+//

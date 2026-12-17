@@ -211,3 +211,4 @@ describe('Integration — Dashboard study tasks', () => {
     expect(Array.isArray(journey.recommendations)).toBe(true);
   });
 });
+//

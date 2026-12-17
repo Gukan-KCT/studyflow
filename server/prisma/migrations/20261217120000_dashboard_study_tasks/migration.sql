@@ -27,3 +27,4 @@ CREATE INDEX "StudyTask_userId_status_idx" ON "StudyTask"("userId", "status");
 -- AddForeignKey
 ALTER TABLE "StudyTask" ADD CONSTRAINT "StudyTask_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+--

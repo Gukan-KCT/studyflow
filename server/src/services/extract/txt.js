@@ -5,3 +5,4 @@ export function extractTxt(buffer) {
   text = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   return { pages: null, pageCount: null, text };
 }
+//

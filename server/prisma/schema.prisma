@@ -817,3 +817,4 @@ model StudyTask {
 
   @@index([userId, status])
 }
+//

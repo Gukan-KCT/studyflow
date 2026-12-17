@@ -280,3 +280,4 @@ it('mapLimit keeps order, respects the limit and surfaces errors', async () => {
   expect(peak).toBe(2);
   await expect(mapLimit([1], 2, async () => { throw new Error('boom'); })).rejects.toThrow('boom');
 });
+//

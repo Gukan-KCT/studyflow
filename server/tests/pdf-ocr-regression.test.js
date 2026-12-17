@@ -215,3 +215,4 @@ describe('Phase 2B — PDF Local OCR & Content Recovery Regression Suite', () =>
     expect(markdown).toContain('Critical Native Text That Must Survive');
   });
 });
+//

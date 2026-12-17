@@ -102,3 +102,4 @@ describe('chunkMarkdown — structure-aware splitting', () => {
     for (const c of chunks) expect(c.charCount).toBeLessThanOrEqual(600);
   });
 });
+//

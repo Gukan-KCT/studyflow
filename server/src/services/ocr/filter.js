@@ -56,3 +56,4 @@ export function filterOcrText(rawText, confidence = 100, options = {}) {
   return { accepted: true, reason: null, cleanText: clean };
 }
 
+//

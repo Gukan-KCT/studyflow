@@ -134,3 +134,4 @@ docker compose up --build -d
 **Known gaps / future work:** automated end-to-end browser test suite (manual verification only so far), password-change UI (endpoint exists), background job queue for very large uploads (currently processed inline per upload), multi-user hardening pass, i18n.
 
 <!-- -->
+<!-- -->

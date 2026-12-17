@@ -11,3 +11,4 @@ export function redact(value) {
   const json = JSON.stringify(value, null, 2);
   return PATTERNS.reduce((s, re) => s.replace(re, (m, p1) => (p1 ? `${p1}***REDACTED***` : '***REDACTED***')), json);
 }
+//

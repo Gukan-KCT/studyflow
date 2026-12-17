@@ -887,3 +887,4 @@ export async function runStudyGuideGeneration({ guide, cfg, onProgress, signal, 
   });
   return { ...completedGuide, timing };
 }
+//

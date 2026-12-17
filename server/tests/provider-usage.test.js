@@ -126,3 +126,4 @@ describe('provider adapter telemetry (per-attempt, exactly once)', () => {
     expect(prisma.aiUsageLog.create).not.toHaveBeenCalled();
   });
 });
+//

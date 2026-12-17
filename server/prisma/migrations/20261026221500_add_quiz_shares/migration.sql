@@ -60,3 +60,4 @@ ALTER TABLE "SharedQuizAttempt" ADD CONSTRAINT "SharedQuizAttempt_shareId_fkey" 
 
 -- AddForeignKey
 ALTER TABLE "SharedQuizAttempt" ADD CONSTRAINT "SharedQuizAttempt_quizId_fkey" FOREIGN KEY ("quizId") REFERENCES "Quiz"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+--

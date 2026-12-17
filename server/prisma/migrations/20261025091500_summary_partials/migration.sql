@@ -3,3 +3,4 @@
 -- a rate-limited or crashed run resumes without repeating successful batches.
 ALTER TABLE "Summary" ALTER COLUMN "content" DROP NOT NULL;
 ALTER TABLE "Summary" ADD COLUMN "partials" JSONB;
+--

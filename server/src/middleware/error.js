@@ -65,3 +65,4 @@ export function errorHandler(err, req, res, _next) {
   logger.error('unhandled error', { errorId, path: req.path, message: err?.message, stack: err?.stack });
   res.status(500).json({ error: { message: 'Internal server error', errorId } });
 }
+//

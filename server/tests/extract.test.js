@@ -92,3 +92,4 @@ describe('extractDocument (dispatch + guards)', () => {
     expect(SUPPORTED_EXTENSIONS).toContain('txt');
   });
 });
+//

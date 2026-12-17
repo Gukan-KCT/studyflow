@@ -235,3 +235,4 @@ describe('Phase 2B — PPTX Local OCR & Diagram Recovery Regression Suite', () =
     expect(markdown).not.toContain('**Text recovered from image:**');
   });
 });
+//

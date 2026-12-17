@@ -39,3 +39,4 @@ describe('secret encryption (AES-256-GCM)', () => {
     expect(secretHint('sk-1234567890abcdef')).toBe('…cdef');
   });
 });
+//

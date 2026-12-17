@@ -130,3 +130,4 @@ writeFileSync(
   ].join('\n')
 );
 console.log(`fixtures written to ${outDir}`);
+//

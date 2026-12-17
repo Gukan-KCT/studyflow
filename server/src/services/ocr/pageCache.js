@@ -122,3 +122,4 @@ export function clearOcrMemoryCache() {
 }
 
 export const getOcrCacheStats = () => ({ ...stats, entries: memory.size });
+//

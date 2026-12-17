@@ -172,3 +172,4 @@ CREATE INDEX "ModelPaperQuestion_paperId_sectionKey_idx" ON "ModelPaperQuestion"
 CREATE INDEX "ModelPaperAttempt_paperId_userId_idx" ON "ModelPaperAttempt"("paperId", "userId");
 CREATE INDEX "ModelPaperAttempt_userId_finishedAt_idx" ON "ModelPaperAttempt"("userId", "finishedAt");
 
+--

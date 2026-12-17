@@ -28,3 +28,4 @@ ALTER TABLE "DocumentMarkdown" ADD CONSTRAINT "DocumentMarkdown_userId_fkey"
 
 ALTER TABLE "DocumentChunk" ADD COLUMN "source" TEXT NOT NULL DEFAULT 'legacy';
 ALTER TABLE "DocumentChunk" ADD COLUMN "heading" TEXT;
+--

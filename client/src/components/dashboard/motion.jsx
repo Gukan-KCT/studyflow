@@ -40,3 +40,4 @@ export function CountUp({ value, decimals = 0, suffix = '' }) {
   const factor = 10 ** decimals;
   return <>{(Math.round(shown * factor) / factor).toFixed(decimals)}{suffix}</>;
 }
+//

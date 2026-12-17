@@ -267,3 +267,4 @@ describe('Phase 3 Milestone 1 — Model Capability Detection & Semantic Probe Su
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+//

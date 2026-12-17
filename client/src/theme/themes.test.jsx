@@ -89,3 +89,4 @@ describe('ThemePicker', () => {
     expect(screen.getByRole('radio', { name: 'Sage Night' })).toHaveAttribute('aria-checked', 'true');
   });
 });
+//

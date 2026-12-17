@@ -169,3 +169,4 @@ describe('Learning Journey Dashboard', () => {
     expect(suggestTitle('LEARNING_ACTIVITIES', 10)).toBe('Complete 10 learning activities');
   });
 });
+//

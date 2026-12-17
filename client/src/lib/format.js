@@ -28,3 +28,4 @@ export const isImageType = (fileExt) => ['png', 'jpg', 'jpeg', 'webp'].includes(
 export function unitLabel(fileExt) {
   return fileExt === 'pptx' ? 'slide' : 'page';
 }
+//

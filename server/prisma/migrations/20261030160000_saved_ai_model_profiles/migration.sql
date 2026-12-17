@@ -38,3 +38,4 @@ CREATE INDEX "AiModelProfile_userId_createdAt_idx" ON "AiModelProfile"("userId",
 -- AddColumn to Settings
 ALTER TABLE "Settings" ADD COLUMN "activeModelProfileId" UUID;
 
+--

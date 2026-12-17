@@ -72,3 +72,4 @@ describe('Integration — Authentication API Endpoints', () => {
     expect(setCookie[0]).toContain('sf_session=;');
   });
 });
+//

@@ -117,3 +117,4 @@ describe('assertGroundedVocabulary — final output must use source terms', () =
     expect(() => assertGroundedVocabulary('anything', ['short txt'])).not.toThrow();
   });
 });
+//

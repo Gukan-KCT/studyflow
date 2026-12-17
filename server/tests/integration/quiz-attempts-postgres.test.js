@@ -56,3 +56,4 @@ describe('Integration — quiz attempts in PostgreSQL', () => {
     expect(attempts.map((a) => a.id)).toEqual([attempt.id]);
   });
 });
+//

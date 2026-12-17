@@ -3,3 +3,4 @@
 -- the previous behavior (retries allowed, AI grading on).
 ALTER TABLE "QuizShare" ADD COLUMN "allowRetry" BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE "QuizShare" ADD COLUMN "allowAiGrading" BOOLEAN NOT NULL DEFAULT true;
+--

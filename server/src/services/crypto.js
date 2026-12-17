@@ -47,3 +47,4 @@ export function secretHint(plaintext) {
   const tail = plaintext.slice(-4);
   return `…${tail}`;
 }
+//

@@ -253,3 +253,4 @@ describe('StudyFlow — Local reasoning-model connection classification', () => 
     expect(row.lastLatencyMs).toBeGreaterThanOrEqual(0);
   });
 });
+//

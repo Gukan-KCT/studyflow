@@ -86,3 +86,4 @@ describe('generateQuiz error propagation', () => {
     ).rejects.toThrow('Invalid API key — check Settings');
   });
 });
+//
