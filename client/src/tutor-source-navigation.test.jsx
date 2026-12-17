@@ -35,10 +35,10 @@ const session = {
   messages: [
     { id: 'u1', role: 'USER', content: 'Which slides?', createdAt: '2026-12-17T07:00:00Z' },
     {
-      id: 'a1', role: 'ASSISTANT', content: 'See the cited slides.', createdAt: '2026-12-17T07:00:05Z',
+      id: 'a1', role: 'ASSISTANT', content: 'See the cited slides [S1]. Agents loop too [S2].', createdAt: '2026-12-17T07:00:05Z',
       citations: [
-        { ref: 'S1', chunkId: 'c3', page: 3, pageEnd: 3, snippet: 'Slide 3' },
-        { ref: 'S2', chunkId: 'c2', page: 2, pageEnd: 2, snippet: 'Slide 2' },
+        { ref: 'S1', kind: 'document', chunkId: 'c3', page: 3, pageEnd: 3, title: 'Memory', snippet: 'Memory and tools' },
+        { ref: 'S2', kind: 'document', chunkId: 'c2', page: 2, pageEnd: 2, title: 'Loop', snippet: 'Agents loop' },
       ],
     },
   ],
@@ -86,7 +86,7 @@ describe('AI Tutor source navigation', () => {
     window.sessionStorage.setItem(`studyflow.tutor.${DOC_ID}.session`, SESSION_ID);
     wrap(<DocumentPage />, { route: `/library/${DOC_ID}?tab=tutor` });
 
-    await user.click(await screen.findByRole('button', { name: /S1 · S: 3/ }));
+    await user.click(await screen.findByRole('button', { name: /Slide 3 · Memory/ }));
     await screen.findByText('Memory and tools');
     await waitFor(() => expect(scrolledTo).toContain('page-3'));
     // the stale ?tab=tutor used to bounce the page straight back to the tutor
@@ -95,12 +95,12 @@ describe('AI Tutor source navigation', () => {
 
     // back in the tutor, the same conversation is still open
     await user.click(screen.getByRole('tab', { name: 'AI Tutor' }));
-    expect(await screen.findByText('See the cited slides.')).toBeInTheDocument();
+    expect(await screen.findByText(/See the cited slides\./)).toBeInTheDocument();
     expect(screen.getByRole('combobox')).toHaveValue(SESSION_ID);
 
     // the second citation targets its own slide
     scrolledTo.length = 0;
-    await user.click(screen.getByRole('button', { name: /S2 · S: 2/ }));
+    await user.click(screen.getByRole('button', { name: /Slide 2 · Loop/ }));
     await waitFor(() => expect(scrolledTo).toContain('page-2'));
     expect(scrolledTo).not.toContain('page-3');
     expect(api.post).not.toHaveBeenCalled();
@@ -111,16 +111,16 @@ describe('AI Tutor source navigation', () => {
     wrap(<DocumentPage />, { route: `/library/${DOC_ID}?tab=tutor` });
     await screen.findByRole('option', { name: session.title });
     await user.selectOptions(screen.getByRole('combobox'), SESSION_ID);
-    await screen.findByText('See the cited slides.');
+    await screen.findByText(/See the cited slides\./);
 
     for (const name of ['Summaries', 'Flashcards', 'Document', 'AI Tutor']) {
       await user.click(screen.getByRole('tab', { name }));
     }
-    expect(await screen.findByText('See the cited slides.')).toBeInTheDocument();
+    expect(await screen.findByText(/See the cited slides\./)).toBeInTheDocument();
     expect(screen.getByRole('combobox')).toHaveValue(SESSION_ID);
 
     await user.click(screen.getByTitle('New conversation'));
-    expect(screen.queryByText('See the cited slides.')).not.toBeInTheDocument();
+    expect(screen.queryByText(/See the cited slides\./)).not.toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Summaries' }));
     await user.click(screen.getByRole('tab', { name: 'AI Tutor' }));
     await screen.findByRole('option', { name: session.title });

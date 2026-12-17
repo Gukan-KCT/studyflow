@@ -4,6 +4,7 @@ import { chatCompletion } from './provider.js';
 import { retrieveChunks } from '../retrieval.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
+import { webLookupEnabled, questionKeywords, needsWebContext, fetchWebContext } from './webContext.js';
 
 const MAX_CONTEXT_CHARS = 6_000;
 const MAX_HISTORY_MESSAGES = 8;
@@ -22,14 +23,45 @@ function withSlideRange(chunk) {
   return { ...chunk, pageStart: slides[0], pageEnd: slides[slides.length - 1] };
 }
 
+// Short human label for a source, from the excerpt itself: its heading
+// ("## Slide 9: Design challenge" -> "Design challenge"), or, when that heading
+// is only an all-caps section label shared by many slides ("INTRODUCTION"),
+// the slide's own first line. null when the excerpt has neither.
+export function sourceTitle(content) {
+  const text = String(content ?? '');
+  const clean = (t) => t.replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
+  const headingLine = text.match(/^#{1,3}\s+(.+)$/m);
+  const heading = headingLine ? clean(headingLine[1].replace(/^Slide\s+\d+\s*[:.\-–]?\s*/i, '')) : '';
+  if (heading && heading !== heading.toUpperCase()) return heading.slice(0, 80);
+  const after = headingLine ? text.slice(headingLine.index + headingLine[0].length) : text;
+  const firstLine = after
+    .split('\n')
+    .map((l) => clean(l.replace(/<!--.*?-->/g, '')))
+    .find((l) => l.length > 2);
+  const label = firstLine && firstLine.length <= 90 ? firstLine : heading;
+  return label ? label.slice(0, 80) : null;
+}
+
+/** Refs cited in the answer, in order of first appearance: "[S1]", "[S2, W1]", "[S1][S3]". */
+export function citedRefs(text) {
+  const order = [];
+  for (const m of String(text ?? '').matchAll(/\[((?:[SW]\d+\s*[,;]?\s*)+)\]/g)) {
+    for (const ref of m[1].match(/[SW]\d+/g) ?? []) if (!order.includes(ref)) order.push(ref);
+  }
+  return order;
+}
+
 /**
  * Answer a question grounded in the document via FTS retrieval.
- * Returns { answer, citations: [{ref, chunkId, page, pageEnd, snippet}] }.
- * The model is told to cite [S1]..[Sn]; citations are mapped back to the exact
- * retrieved chunks — refs the model invents that don't map to a real chunk are
- * dropped, so a citation never points at a page that wasn't in the context.
+ * Returns { answer, citations }. Document citations:
+ *   {ref:'S1', kind:'document', chunkId, page, pageEnd, title, snippet}
+ * External citations (only when the document did not cover the question):
+ *   {ref:'W1', kind:'web', title, url, snippet}
+ * The model is told to cite [S1]/[W1]; refs that don't map to a real retrieved
+ * chunk or a real fetched article are dropped, so a citation never points at
+ * something that wasn't in the context.
  */
-export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, signal }) {
+export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, signal, fetchImpl }) {
   const { doc } = await loadDocumentSource({ userId, documentId });
 
   const unit = doc.fileExt === 'pptx' ? 'slide' : 'page';
@@ -39,50 +71,72 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
   if (retrieved.length === 0) throw new Error('This document has no extracted text to answer from');
   // Build context under a hard char budget (most relevant first)
   const sources = [];
+  const blocks = [];
   let contextSize = 0;
   retrieved.forEach((chunk, i) => {
     if (contextSize >= MAX_CONTEXT_CHARS) return;
-    const tag = pageTag(chunk, unit);
     const ref = `S${i + 1}`;
-    const block = `[${ref}] ${tag}\n${chunk.content}`;
+    const block = `[${ref}] ${pageTag(chunk, unit)}\n${chunk.content}`;
     if (contextSize + block.length > MAX_CONTEXT_CHARS) return;
     contextSize += block.length;
+    blocks.push(block);
     sources.push({
       ref,
+      kind: 'document',
       chunkId: chunk.chunkId,
       page: chunk.pageStart,
       pageEnd: chunk.pageEnd,
+      title: sourceTitle(chunk.content),
       snippet: chunk.snippet,
     });
   });
+  const context = blocks.join('\n\n---\n\n');
 
-  const context = sources
-    .map((s) => retrieved.find((_, i) => `S${i + 1}` === s.ref))
-    .map((chunk, i) => `[${sources[i].ref}] ${pageTag(chunk, unit)}\n${chunk.content}`)
-    .join('\n\n---\n\n');
+  // Outside context only when the document does not cover the question
+  const keywords = questionKeywords(question);
+  const webPages =
+    webLookupEnabled() && needsWebContext({ keywords, chunks: retrieved })
+      ? await fetchWebContext(keywords, { signal, fetchImpl })
+      : [];
+  const webSources = webPages.map((p, i) => ({ ref: `W${i + 1}`, kind: 'web', title: p.title, url: p.url, snippet: p.extract }));
+  const webContext = webSources.map((w) => `[${w.ref}] ${w.title} (Wikipedia)\n${w.snippet}`).join('\n\n---\n\n');
 
   const recentHistory = history
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
     .slice(-MAX_HISTORY_MESSAGES)
     .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
 
+  const citationRules =
+    'Cite with bracketed tags right after the sentence they support, e.g. [S1] or [S2, S3]; the app turns them into a source list. ' +
+    'Never write slide or page numbers, or phrases like "slide 4 says", in your prose.';
+  const system = webSources.length
+    ? 'You are a precise study tutor. The student\'s document excerpts [S#] are the primary source of truth: answer from them first. ' +
+      'The external excerpts [W#] are only for what the document does not cover. Use them sparingly, put that information in a short final ' +
+      'section headed "## Beyond your document", and cite it with [W#]. If an external excerpt disagrees with the document, say what the ' +
+      'document says and note that the outside source differs; never replace the document\'s content. Never use knowledge beyond these excerpts. ' +
+      citationRules +
+      ' Write clear, well-structured Markdown: short paragraphs, ## headings for distinct parts, lists for steps, **bold** for key terms.'
+    : 'You are a precise study tutor. Answer ONLY from the numbered source excerpts provided. ' +
+      'If the sources do not contain the answer, say exactly that — never guess or use outside knowledge. ' +
+      citationRules +
+      ' Write clear, well-structured Markdown: short paragraphs, ## headings for distinct parts, lists for steps, **bold** for key terms.';
+
   const cfg = await resolveAiConfig(userId);
   const { text } = await chatCompletion({
     meta: { userId, feature: 'tutor', operationId: newOperationId() },
     ...cfg,
-    system:
-      'You are a precise study tutor. Answer ONLY from the numbered source excerpts provided. ' +
-      'Cite sources inline as [S1], [S2] etc. right after the sentence they support. ' +
-      'If the sources do not contain the answer, say exactly that — never guess or use outside knowledge. ' +
-      'Be concise and helpful; use Markdown formatting where it aids clarity.',
+    system,
     messages: [
       ...recentHistory,
       {
         role: 'user',
         content:
           `Study material excerpts from "${doc.title}":\n\n${context}\n\n` +
+          (webSources.length ? `External reference excerpts (use only if the document does not cover it):\n\n${webContext}\n\n` : '') +
           `Question: ${question}\n\n` +
-          'Answer using only these excerpts and cite them like [S1]. If they do not answer the question, say so.',
+          (webSources.length
+            ? 'Answer from the document excerpts first and cite them like [S1]; add outside information only where needed, cited like [W1].'
+            : 'Answer using only these excerpts and cite them like [S1]. If they do not answer the question, say so.'),
       },
     ],
     maxTokens: 8192,
@@ -93,11 +147,13 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
   });
 
   assertGrounded(text, 'tutor answer');
-  // Keep only citations that actually map to provided sources
-  const usedRefs = new Set([...String(text).matchAll(/\[S(\d+)\]/g)].map((m) => `S${m[1]}`));
-  const citations = sources.filter((s) => usedRefs.has(s.ref));
-  // If the model cited nothing, attach the top source so the UI can still show provenance
-  const finalCitations = citations.length > 0 ? citations : sources.slice(0, 1);
+  // Keep only citations that map to provided sources, in the order the answer uses them
+  const byRef = new Map([...sources, ...webSources].map((s) => [s.ref, s]));
+  const citations = citedRefs(text).map((ref) => byRef.get(ref)).filter(Boolean);
+  // The model cited nothing: attach the top document excerpt for provenance,
+  // but only when full-text search actually matched it to the question.
+  const finalCitations =
+    citations.length > 0 ? citations : Number(retrieved[0]?.score) > 0 ? sources.slice(0, 1) : [];
 
   return { answer: text.trim(), citations: finalCitations };
 }
