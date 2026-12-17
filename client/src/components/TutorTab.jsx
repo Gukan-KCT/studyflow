@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { MessageSquareText, SendHorizonal, Loader2, Trash2, Quote, Plus, MessageSquarePlus } from 'lucide-react';
 import { api, ApiError } from '../api.js';
@@ -48,10 +48,46 @@ function MessageBubble({ message, onJump, isUser }) {
   );
 }
 
+function readStored(key) {
+  try {
+    return window.sessionStorage.getItem(key) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key, value) {
+  try {
+    if (value) window.sessionStorage.setItem(key, value);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    /* storage unavailable: state still works for this mount */
+  }
+}
+
 export default function TutorTab({ document, onJumpToPage }) {
   const queryClient = useQueryClient();
-  const [sessionId, setSessionId] = useState(null);
-  const [input, setInput] = useState('');
+  // The active conversation and the unsent draft are kept per document in
+  // sessionStorage. Switching workspace tabs (including via a citation click)
+  // unmounts this component; before, it came back with no session selected,
+  // which looked like a brand-new conversation. Only "New conversation" clears it.
+  const storageKey = `studyflow.tutor.${document.id}`;
+  const [sessionId, setSessionIdState] = useState(() => readStored(`${storageKey}.session`));
+  const [input, setInputState] = useState(() => readStored(`${storageKey}.draft`) ?? '');
+  const setSessionId = useCallback(
+    (id) => {
+      setSessionIdState(id);
+      writeStored(`${storageKey}.session`, id);
+    },
+    [storageKey]
+  );
+  const setInput = useCallback(
+    (text) => {
+      setInputState(text);
+      writeStored(`${storageKey}.draft`, text);
+    },
+    [storageKey]
+  );
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [streamingState, setStreamingState] = useState(null);
@@ -71,7 +107,21 @@ export default function TutorTab({ document, onJumpToPage }) {
     queryKey: ['chat-session', sessionId],
     queryFn: () => api.get(`/chat/sessions/${sessionId}`),
     enabled: !!sessionId,
+    retry: (count, err) => !(err instanceof ApiError && err.status === 404) && count < 2,
+    // Left the tab while an answer was streaming: the server still saves it, so
+    // poll briefly until it appears instead of showing an unanswered question.
+    refetchInterval: (query) => {
+      if (streamingState) return false;
+      const last = query.state.data?.session?.messages?.at(-1);
+      const recent = last && Date.now() - new Date(last.createdAt).getTime() < 3 * 60 * 1000;
+      return last?.role === 'USER' && recent ? 2500 : false;
+    },
   });
+
+  // A remembered conversation that no longer exists (deleted elsewhere)
+  useEffect(() => {
+    if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 404) setSessionId(null);
+  }, [sessionQuery.error, setSessionId]);
 
   const sessionsQuery = useQuery({
     queryKey: ['chat-sessions', document.id],

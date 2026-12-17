@@ -12,7 +12,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
  * The file never leaves the owner's session (fetched with credentials,
  * owner-scoped server-side).
  */
-export default function PdfViewer({ documentId }) {
+export default function PdfViewer({ documentId, jumpTo }) {
   const canvasRef = useRef(null);
   const renderTaskRef = useRef(null);
   const [pdf, setPdf] = useState(null);
@@ -77,6 +77,12 @@ export default function PdfViewer({ documentId }) {
     renderPage();
     return () => renderTaskRef.current?.cancel();
   }, [renderPage]);
+
+  // Citation jump handed down by the document page; waits for the PDF to load
+  useEffect(() => {
+    const page = Number(jumpTo?.page);
+    if (pdf && page >= 1 && page <= pdf.numPages) setPageNum(page);
+  }, [pdf, jumpTo]);
 
   // Citation jumps from the AI tutor
   useEffect(() => {

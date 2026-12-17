@@ -552,7 +552,7 @@ function SlideCard({ slide, isCurrentJump }) {
  * Main DocumentRenderer Component
  * ────────────────────────────────────────────────────────────────────────── */
 
-export default function DocumentRenderer({ document: doc }) {
+export default function DocumentRenderer({ document: doc, jumpTo }) {
   const documentId = doc.id;
   const fileExt = doc.fileExt;
   const isPresentation = fileExt === 'pptx' || fileExt === 'ppt';
@@ -611,6 +611,18 @@ export default function DocumentRenderer({ document: doc }) {
     window.addEventListener('sf:jump-page', handleJump);
     return () => window.removeEventListener('sf:jump-page', handleJump);
   }, []);
+
+  // Citation jump handed down by the document page; waits until the content
+  // (and so the #page-N anchor) has rendered.
+  useEffect(() => {
+    const page = Number(jumpTo?.page);
+    if (!page || !markdownContent) return;
+    setActiveSlideJump(page);
+    const frame = requestAnimationFrame(() => {
+      document.getElementById(`page-${page}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [jumpTo, markdownContent]);
 
   const scrollToSlide = (slideNum) => {
     setActiveSlideJump(slideNum);

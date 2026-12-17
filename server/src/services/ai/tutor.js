@@ -13,6 +13,15 @@ function pageTag(chunk, unit) {
   return chunk.pageEnd > chunk.pageStart ? `[${unit}s ${chunk.pageStart}-${chunk.pageEnd}]` : `[${unit} ${chunk.pageStart}]`;
 }
 
+// A presentation chunk ends with the NEXT slide's page marker, so its stored
+// pageEnd overshoots by one. Its own "## Slide N" headings are the exact slides
+// it covers; use them when present and keep the stored range otherwise.
+function withSlideRange(chunk) {
+  const slides = [...chunk.content.matchAll(/^## Slide (\d+)\b/gm)].map((m) => Number(m[1]));
+  if (slides.length === 0) return chunk;
+  return { ...chunk, pageStart: slides[0], pageEnd: slides[slides.length - 1] };
+}
+
 /**
  * Answer a question grounded in the document via FTS retrieval.
  * Returns { answer, citations: [{ref, chunkId, page, pageEnd, snippet}] }.
@@ -23,10 +32,11 @@ function pageTag(chunk, unit) {
 export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, signal }) {
   const { doc } = await loadDocumentSource({ userId, documentId });
 
-  const retrieved = await retrieveChunks({ userId, documentId, question });
-  if (retrieved.length === 0) throw new Error('This document has no extracted text to answer from');
-
   const unit = doc.fileExt === 'pptx' ? 'slide' : 'page';
+  const retrieved = (await retrieveChunks({ userId, documentId, question })).map((chunk) =>
+    unit === 'slide' ? withSlideRange(chunk) : chunk
+  );
+  if (retrieved.length === 0) throw new Error('This document has no extracted text to answer from');
   // Build context under a hard char budget (most relevant first)
   const sources = [];
   let contextSize = 0;

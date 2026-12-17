@@ -123,15 +123,16 @@ export default function DocumentPage() {
   const [tab, setTabState] = useState(normalizeTab(requestedTab));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionError, setActionError] = useState('');
+  // Where the viewer should open after a tutor citation click: {page, at}.
+  const [jumpTarget, setJumpTarget] = useState(null);
 
+  // Follow ?tab= only when the URL itself changes (links, back/forward). It used
+  // to re-run on every local tab change too: the URL updates a render later, so
+  // a citation click (tutor -> content) was immediately bounced back to the
+  // stale ?tab=tutor, remounting the tutor and dropping its conversation.
   useEffect(() => {
-    if (requestedTab) {
-      const normalized = normalizeTab(requestedTab);
-      if (normalized !== tab) {
-        setTabState(normalized);
-      }
-    }
-  }, [requestedTab, tab]);
+    if (requestedTab) setTabState(normalizeTab(requestedTab));
+  }, [requestedTab]);
 
   const handleTabChange = (newTab) => {
     setTabState(newTab);
@@ -230,7 +231,10 @@ export default function DocumentPage() {
       <Tabs
         className="mb-4"
         value={tab}
-        onChange={handleTabChange}
+        onChange={(newTab) => {
+          setJumpTarget(null);
+          handleTabChange(newTab);
+        }}
         tabs={[
           { value: 'content', label: 'Document' },
           { value: 'guide', label: 'Study Guide', disabled: !isReady },
@@ -252,12 +256,12 @@ export default function DocumentPage() {
               <Card className="overflow-hidden !p-0">
                 {isPdf ? (
                   <div className="h-[calc(100vh-320px)] min-h-[480px]">
-                    <PdfViewer documentId={doc.id} />
+                    <PdfViewer documentId={doc.id} jumpTo={jumpTarget} />
                   </div>
                 ) : (
                   <>
                     {isImage && <OriginalImage document={doc} />}
-                    <DocumentRenderer document={doc} />
+                    <DocumentRenderer document={doc} jumpTo={jumpTarget} />
                   </>
                 )}
               </Card>
@@ -271,7 +275,7 @@ export default function DocumentPage() {
             {doc.status === 'NEEDS_OCR' && isPdf && (
               <Card className="mt-4 overflow-hidden !p-0">
                 <div className="h-[calc(100vh-420px)] min-h-[360px]">
-                  <PdfViewer documentId={doc.id} />
+                  <PdfViewer documentId={doc.id} jumpTo={jumpTarget} />
                 </div>
               </Card>
             )}
@@ -286,13 +290,11 @@ export default function DocumentPage() {
           <TutorTab
             document={doc}
             onJumpToPage={(citation) => {
+              // The viewer applies the target once its file/content has loaded
+              // (a fixed timeout fired before that on first open, so the jump
+              // was lost). No page in the citation: open the document as is.
+              setJumpTarget(citation.page ? { page: Number(citation.page), at: Date.now() } : null);
               handleTabChange('content');
-              if (citation.page) {
-                // Both PdfViewer and DocumentRenderer listen to 'sf:jump-page'
-                setTimeout(() => {
-                  window.dispatchEvent(new CustomEvent('sf:jump-page', { detail: citation.page }));
-                }, 100);
-              }
             }}
           />
         )}
