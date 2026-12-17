@@ -12,8 +12,8 @@ import { prisma } from '../lib/prisma.js';
  * Progress is therefore recounted from those rows inside the task's window
  * [trackFrom, dueAt]. Refreshes, retries or duplicate requests cannot inflate
  * it, failed / unfinished work is never matched, and deleted quizzes or
- * documents drop out with their cascaded rows. Once a task reaches its target
- * it is marked COMPLETED with a timestamp and stays completed.
+ * documents drop out with their cascaded rows. This is progress only: a task is
+ * completed, and reopened, by the user's checkbox and nothing else.
  */
 
 const SUMMARY_JOBS = ['SUMMARY_COMPACT', 'SUMMARY_DETAILED'];
@@ -65,8 +65,9 @@ export const METRICS = {
 };
 
 export const METRIC_KEYS = Object.keys(METRICS);
-export const CATEGORIES = ['GENERAL', 'DOCUMENT', 'FLASHCARDS', 'QUIZ', 'GOAL', 'AI'];
+export const CATEGORIES = ['GENERAL', 'DOCUMENT', 'FLASHCARDS', 'QUIZ', 'GOAL', 'AI', 'CODING', 'PROJECT', 'PERSONAL'];
 export const PRIORITIES = ['LOW', 'MEDIUM', 'HIGH'];
+export const DIFFICULTIES = ['EASY', 'MEDIUM', 'HARD', 'VERY_HARD'];
 
 /** Public catalog for the task form: only metrics the server can verify. */
 export function metricCatalog() {
@@ -119,23 +120,17 @@ export async function countActivity(userId, task, db = prisma) {
 }
 
 /**
- * Recount every pending AUTO task of one user and complete those that reached
- * their target. Completion uses a conditional update, so concurrent
- * evaluations complete a task exactly once.
+ * Recount the progress of every open AUTO task of one user. Reaching the target
+ * never completes a task: only the user's own checkbox changes its status.
  */
-export async function evaluateTasks(userId, db = prisma) {
+export async function refreshTaskProgress(userId, db = prisma) {
   const pending = await db.studyTask.findMany({ where: { userId, mode: 'AUTO', status: 'PENDING' } });
   await Promise.all(
     pending.map(async (task) => {
       if (!METRICS[task.metric] || !task.target) return;
-      const count = await countActivity(userId, task, db);
-      if (count >= task.target) {
-        await db.studyTask.updateMany({
-          where: { id: task.id, userId, status: 'PENDING' },
-          data: { status: 'COMPLETED', progress: task.target, completedAt: new Date() },
-        });
-      } else if (count !== task.progress) {
-        await db.studyTask.updateMany({ where: { id: task.id, userId, status: 'PENDING' }, data: { progress: count } });
+      const progress = Math.min(task.target, await countActivity(userId, task, db));
+      if (progress !== task.progress) {
+        await db.studyTask.updateMany({ where: { id: task.id, userId, status: 'PENDING' }, data: { progress } });
       }
     })
   );

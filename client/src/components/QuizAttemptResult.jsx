@@ -4,6 +4,7 @@ import { CircleCheck, CircleX, Clock } from 'lucide-react';
 import clsx from 'clsx';
 import { api, ApiError } from '../api.js';
 import { Button } from './ui.jsx';
+import { tellSprig } from './sprig/store.js';
 
 /**
  * Submit an attempt and wait for grading. The server keeps grading after a
@@ -13,7 +14,9 @@ import { Button } from './ui.jsx';
 export async function submitAttempt(attemptId, answers = {}) {
   for (let round = 1; ; round++) {
     try {
-      return await api.post(`/attempts/${attemptId}/submit`, { answers }, { timeoutMs: 180_000 });
+      const result = await api.post(`/attempts/${attemptId}/submit`, { answers }, { timeoutMs: 180_000 });
+      if (result?.attempt?.status === 'COMPLETED') tellSprig('quiz');
+      return result;
     } catch (err) {
       if (err?.status !== 408 || round >= 5) throw err;
     }

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { AuthProvider, useAuth } from './auth.jsx';
@@ -14,6 +15,9 @@ import Usage from './pages/Usage.jsx';
 import Settings from './pages/Settings.jsx';
 import SharedQuizPage from './pages/SharedQuizPage.jsx';
 import { ThemeProvider, WorkspaceTheme } from './theme/ThemeContext.jsx';
+
+// Loaded on demand: the rest of the app does not need it
+const MyTree = lazy(() => import('./pages/MyTree.jsx'));
 
 function RequireAuth({ children }) {
   const { user, status } = useAuth();
@@ -41,6 +45,7 @@ export default function App() {
         <Route path="/shared/quiz/:token" element={<WorkspaceTheme><SharedQuizPage /></WorkspaceTheme>} />
         <Route element={<WorkspaceTheme><RequireAuth><Shell /></RequireAuth></WorkspaceTheme>}>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/tree" element={<Suspense fallback={<PageLoader />}><MyTree /></Suspense>} />
           <Route path="/library" element={<Library />} />
           <Route path="/library/:documentId" element={<DocumentPage />} />
           <Route path="/documents/:documentId" element={<DocumentPage />} />

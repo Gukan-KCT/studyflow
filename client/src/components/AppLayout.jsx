@@ -1,15 +1,19 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import {
-  LayoutDashboard, LibraryBig, GraduationCap, Brain, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles,
+  LayoutDashboard, LibraryBig, GraduationCap, Brain, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles, Sprout,
 } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
-import { Badge } from './ui.jsx';
+import { Badge, ErrorBoundary } from './ui.jsx';
 import GenerationIndicator from './GenerationIndicator.jsx';
+
+// The companion is an extra: loaded after the app, and never able to break it
+const Sprig = lazy(() => import('./sprig/Sprig.jsx'));
 
 const nav = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/tree', label: 'My Tree', icon: Sprout },
   { to: '/library', label: 'Library', icon: LibraryBig },
   { to: '/review', label: 'Review', icon: Brain },
   { to: '/progress', label: 'Progress', icon: ChartLine },
@@ -126,9 +130,17 @@ export default function AppLayout({ dueCount }) {
         </header>
 
         <GenerationIndicator />
-        <main className="min-h-0 flex-1 overflow-y-auto">
-          <Outlet />
-        </main>
+        <div className="relative min-h-0 flex-1">
+          {/* `relative` keeps absolutely positioned helpers (screen-reader text and
+              tables) inside this scroll area. Without it they stretched the whole
+              document and a second scrollbar appeared at the right edge. */}
+          <main className="relative h-full overflow-y-auto">
+            <Outlet />
+          </main>
+          <ErrorBoundary fallback={<></>}>
+            <Suspense fallback={null}><Sprig dueCount={dueCount} /></Suspense>
+          </ErrorBoundary>
+        </div>
       </div>
     </div>
   );

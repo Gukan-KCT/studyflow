@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { CalendarClock, Check, ChevronDown, ListTodo, Pencil, Plus, Trash2, Zap } from 'lucide-react';
+import { CalendarClock, ChevronDown, ListTodo, Pencil, Plus, Trash2 } from 'lucide-react';
 import { api } from '../../api.js';
 import { Button, Modal } from '../ui.jsx';
 
@@ -12,12 +12,32 @@ export const CATEGORY_META = {
   QUIZ: { label: 'Quizzes', dot: 'bg-amber-500' },
   GOAL: { label: 'Study goal', dot: 'bg-emerald-500' },
   AI: { label: 'AI tutor', dot: 'bg-indigo-400' },
+  CODING: { label: 'Coding', dot: 'bg-violet-500' },
+  PROJECT: { label: 'Project', dot: 'bg-orange-500' },
+  PERSONAL: { label: 'Personal', dot: 'bg-rose-400' },
 };
 const PRIORITY_META = {
   HIGH: { label: 'High', cls: 'bg-rose-100 text-rose-700' },
   MEDIUM: { label: 'Medium', cls: 'bg-amber-100 text-amber-700' },
   LOW: { label: 'Low', cls: 'bg-slate-100 text-slate-600' },
 };
+export const DIFFICULTY_LABEL = { EASY: 'Easy', MEDIUM: 'Medium', HARD: 'Hard', VERY_HARD: 'Very hard' };
+const EFFORT_OPTIONS = [[10, 'Up to 15 minutes'], [25, '15 to 30 minutes'], [45, '30 to 60 minutes'], [90, '1 to 2 hours'], [180, 'More than 2 hours']];
+const GROWTH_NOTE = {
+  QUICK: 'Done within 5 minutes of adding it, so it counts as a small task',
+  DUPLICATE: 'A task with this name already counted today',
+  SMALL_LIMIT: 'Today’s limit for small tasks is reached',
+  DAILY_LIMIT: 'Today’s growth limit is reached',
+  TARGET: 'Ticked before its target was reached, so your tree did not grow',
+};
+
+/** Nearest choice for a stored estimate, so any saved number shows up in the form. */
+const effortChoice = (minutes) => (minutes ? (EFFORT_OPTIONS.find(([m], i) => minutes <= [15, 30, 60, 120, Infinity][i])?.[0] ?? '') : '');
+export function estimateGrowth(rules, difficulty, minutes) {
+  if (!rules) return null;
+  const factor = minutes ? rules.effort.find((e) => e.maxMinutes == null || minutes <= e.maxMinutes).factor : rules.noEstimate;
+  return Math.round(rules.base[difficulty] * factor);
+}
 const PRIORITY_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 
 export function plural(unit, n) {
@@ -27,30 +47,6 @@ export function plural(unit, n) {
   return `${unit}s`;
 }
 
-/** Plain-language title for an automatic task, used when the title is left empty. */
-export function suggestTitle(metric, target, minScore) {
-  const n = Number(target) || 0;
-  switch (metric) {
-    case 'QUIZZES_COMPLETED': return `Complete ${n} ${plural('quiz', n)}`;
-    case 'QUIZ_SCORE': return `Score ${minScore || 80}%+ on ${n} ${plural('quiz', n)}`;
-    case 'CARDS_REVIEWED': return `Review ${n} ${plural('flashcard', n)}`;
-    case 'SUMMARIES_GENERATED': return `Summarize ${n} ${plural('document', n)}`;
-    case 'DOCUMENTS_ADDED': return `Add ${n} study ${plural('document', n)}`;
-    case 'TUTOR_ANSWERS': return `Ask the AI tutor ${n} ${plural('question', n)}`;
-    case 'LEARNING_ACTIVITIES': return `Complete ${n} learning ${plural('activity', n)}`;
-    default: return '';
-  }
-}
-
-const TEMPLATES = [
-  { metric: 'QUIZZES_COMPLETED', target: 5 },
-  { metric: 'CARDS_REVIEWED', target: 30 },
-  { metric: 'QUIZ_SCORE', target: 3, minScore: 80 },
-  { metric: 'SUMMARIES_GENERATED', target: 3 },
-];
-
-const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
-const startOfWeek = () => { const d = startOfToday(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; };
 const endOfDayIso = (ymd) => { const [y, m, d] = ymd.split('-').map(Number); return new Date(y, m - 1, d, 23, 59, 59, 999).toISOString(); };
 const toYmd = (iso) => { if (!iso) return ''; const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
@@ -92,21 +88,21 @@ function Segmented({ value, onChange, options, label }) {
   );
 }
 
-export function TaskForm({ open, onClose, metrics, task }) {
+/** New tasks are simple ones. Tasks made earlier with a target can still be edited. */
+export function TaskForm({ open, onClose, metrics, task, growthRules }) {
   const editing = Boolean(task);
   const qc = useQueryClient();
-  const ids = { title: useId(), desc: useId(), metric: useId(), target: useId(), min: useId(), from: useId(), due: useId(), cat: useId() };
+  const ids = { title: useId(), desc: useId(), metric: useId(), target: useId(), min: useId(), due: useId(), cat: useId(), effort: useId() };
   const [form, setForm] = useState(null);
 
   useEffect(() => {
     if (!open) return;
     setForm(task ? {
       title: task.title, description: task.description ?? '', mode: task.mode, metric: task.metric ?? 'QUIZZES_COMPLETED',
-      target: task.target ?? 5, minScore: task.minScore ?? 80, trackFrom: 'now', dueAt: toYmd(task.dueAt),
-      priority: task.priority, category: task.category,
+      target: task.target ?? 5, minScore: task.minScore ?? 80, dueAt: toYmd(task.dueAt),
+      priority: task.priority, category: task.category, difficulty: task.difficulty ?? 'MEDIUM', effort: effortChoice(task.estimatedMinutes),
     } : {
-      title: '', description: '', mode: 'AUTO', metric: 'QUIZZES_COMPLETED', target: 5, minScore: 80,
-      trackFrom: 'now', dueAt: '', priority: 'MEDIUM', category: 'GENERAL',
+      title: '', description: '', mode: 'MANUAL', dueAt: '', priority: 'MEDIUM', category: 'GENERAL', difficulty: 'MEDIUM', effort: 45,
     });
   }, [open, task]);
 
@@ -115,6 +111,7 @@ export function TaskForm({ open, onClose, metrics, task }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['dashboard-tasks'] });
       qc.invalidateQueries({ queryKey: ['dashboard-journey'] });
+      qc.invalidateQueries({ queryKey: ['game'] });
       onClose();
     },
   });
@@ -123,32 +120,24 @@ export function TaskForm({ open, onClose, metrics, task }) {
   if (!open || !form) return null;
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
   const metric = metrics.find((m) => m.key === form.metric);
-  const auto = form.mode === 'AUTO';
-  const locked = editing && task.mode === 'AUTO';
-  const suggested = auto ? suggestTitle(form.metric, form.target, form.minScore) : '';
+  // Both must agree: on reopening, the form still holds the previous task for one render
+  const auto = form.mode === 'AUTO' && task?.mode === 'AUTO';
+  const worth = auto ? null : estimateGrowth(growthRules, form.difficulty, Number(form.effort) || null);
 
   function submit(e) {
     e.preventDefault();
-    const title = form.title.trim() || suggested;
     const body = {
-      title,
+      title: form.title.trim(),
       description: form.description.trim() || null,
       priority: form.priority,
       dueAt: form.dueAt ? endOfDayIso(form.dueAt) : null,
     };
-    if (!auto) body.category = form.category;
-    if (auto && !(editing && task.status === 'COMPLETED')) {
+    if (!auto) Object.assign(body, { category: form.category, difficulty: form.difficulty, estimatedMinutes: form.effort === effortChoice(task?.estimatedMinutes) && editing ? task.estimatedMinutes : Number(form.effort) || null });
+    if (auto && task.status !== 'COMPLETED') {
       body.target = Number(form.target);
       if (metric?.needsMinScore) body.minScore = Number(form.minScore);
     }
-    if (!editing) {
-      body.mode = form.mode;
-      if (auto) {
-        body.metric = form.metric;
-        if (form.trackFrom === 'today') body.trackFrom = startOfToday().toISOString();
-        if (form.trackFrom === 'week') body.trackFrom = startOfWeek().toISOString();
-      }
-    }
+    if (!editing) body.mode = form.mode;
     save.mutate(body);
   }
 
@@ -160,47 +149,18 @@ export function TaskForm({ open, onClose, metrics, task }) {
       footer={
         <div className="flex justify-end gap-2">
           <Button variant="ghost" type="button" onClick={onClose}>Cancel</Button>
-          <Button type="submit" form="sfd-task-form" disabled={save.isPending || (!auto && !form.title.trim())}>
+          <Button type="submit" form="sfd-task-form" disabled={save.isPending || !form.title.trim()}>
             {save.isPending ? 'Saving…' : editing ? 'Save changes' : 'Create task'}
           </Button>
         </div>
       }
     >
       <form id="sfd-task-form" onSubmit={submit} className="space-y-4">
-        {!editing && (
-          <div>
-            <span className={labelCls}>How is it completed?</span>
-            <Segmented
-              label="Completion type"
-              value={form.mode}
-              onChange={(mode) => set({ mode })}
-              options={[
-                { value: 'AUTO', label: 'Automatically', icon: Zap },
-                { value: 'MANUAL', label: 'I tick it off', icon: Check },
-              ]}
-            />
-          </div>
-        )}
-
         {auto && (
           <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
-            {!editing && (
-              <div className="flex flex-wrap gap-1.5">
-                {TEMPLATES.map((t) => (
-                  <button
-                    key={t.metric}
-                    type="button"
-                    onClick={() => set({ metric: t.metric, target: t.target, minScore: t.minScore ?? form.minScore, title: '' })}
-                    className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 transition-colors hover:border-indigo-300 hover:text-indigo-700"
-                  >
-                    {suggestTitle(t.metric, t.target, t.minScore)}
-                  </button>
-                ))}
-              </div>
-            )}
             <div>
               <label htmlFor={ids.metric} className={labelCls}>Activity that counts</label>
-              <select id={ids.metric} className={fieldCls} value={form.metric} disabled={locked} onChange={(e) => set({ metric: e.target.value })}>
+              <select id={ids.metric} className={fieldCls} value={form.metric} disabled>
                 {metrics.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}
               </select>
               {metric && <p className="mt-1 text-xs text-slate-500">{metric.description}</p>}
@@ -211,7 +171,7 @@ export function TaskForm({ open, onClose, metrics, task }) {
                 <div className="relative">
                   <input
                     id={ids.target} type="number" min={1} max={1000} required className={clsx(fieldCls, 'pr-20')}
-                    value={form.target} disabled={editing && task.status === 'COMPLETED'}
+                    value={form.target} disabled={task.status === 'COMPLETED'}
                     onChange={(e) => set({ target: e.target.value })}
                   />
                   <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-slate-400">
@@ -224,24 +184,13 @@ export function TaskForm({ open, onClose, metrics, task }) {
                   <label htmlFor={ids.min} className={labelCls}>Minimum score</label>
                   <div className="relative">
                     <input id={ids.min} type="number" min={1} max={100} required className={clsx(fieldCls, 'pr-8')} value={form.minScore}
-                      disabled={editing && task.status === 'COMPLETED'} onChange={(e) => set({ minScore: e.target.value })} />
+                      disabled={task.status === 'COMPLETED'} onChange={(e) => set({ minScore: e.target.value })} />
                     <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-slate-400">%</span>
                   </div>
                 </div>
               )}
             </div>
-            {!editing ? (
-              <div>
-                <label htmlFor={ids.from} className={labelCls}>Count activity from</label>
-                <select id={ids.from} className={fieldCls} value={form.trackFrom} onChange={(e) => set({ trackFrom: e.target.value })}>
-                  <option value="now">Now — only new activity</option>
-                  <option value="today">The start of today</option>
-                  <option value="week">The start of this week (Monday)</option>
-                </select>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-500">Counting since {dateFmt.format(new Date(task.trackFrom))}. The activity and start date can’t be changed.</p>
-            )}
+            <p className="text-xs text-slate-500">Counting since {dateFmt.format(new Date(task.trackFrom))}. The activity and start date can’t be changed.</p>
           </div>
         )}
 
@@ -249,7 +198,7 @@ export function TaskForm({ open, onClose, metrics, task }) {
           <label htmlFor={ids.title} className={labelCls}>Title</label>
           <input
             id={ids.title} className={fieldCls} maxLength={200} value={form.title}
-            placeholder={suggested || 'e.g. Rewrite lecture 4 notes'} required={!auto}
+            placeholder="e.g. Rewrite lecture 4 notes" required
             onChange={(e) => set({ title: e.target.value })}
           />
         </div>
@@ -281,6 +230,31 @@ export function TaskForm({ open, onClose, metrics, task }) {
             options={[{ value: 'LOW', label: 'Low' }, { value: 'MEDIUM', label: 'Medium' }, { value: 'HIGH', label: 'High' }]}
           />
         </div>
+        {!auto && (
+          <div>
+            <span className={labelCls}>Difficulty</span>
+            <Segmented
+              label="Difficulty"
+              value={form.difficulty}
+              onChange={(difficulty) => set({ difficulty })}
+              options={Object.entries(DIFFICULTY_LABEL).map(([value, label]) => ({ value, label }))}
+            />
+          </div>
+        )}
+        {!auto && (
+          <div>
+            <label htmlFor={ids.effort} className={labelCls}>Estimated time</label>
+            <select id={ids.effort} className={fieldCls} value={form.effort} onChange={(e) => set({ effort: e.target.value })}>
+              <option value="">Not sure</option>
+              {EFFORT_OPTIONS.map(([m, label]) => <option key={m} value={m}>{label}</option>)}
+            </select>
+          </div>
+        )}
+        {worth != null && !(editing && task.status === 'COMPLETED') && (
+          <p className="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700" aria-live="polite">
+            Finishing this grows your tree by about <span className="font-semibold">{worth} XP</span>. Adding it grows nothing yet.
+          </p>
+        )}
         {auto && form.dueAt && <p className="text-xs text-slate-500">Only activity up to the end of the deadline day counts.</p>}
         {save.isError && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{save.error?.message || 'Could not save the task.'}</p>}
       </form>
@@ -290,23 +264,6 @@ export function TaskForm({ open, onClose, metrics, task }) {
 
 /* ── List ──────────────────────────────────────────────────────────── */
 
-function ProgressRing({ value, max, done }) {
-  const r = 13;
-  const c = 2 * Math.PI * r;
-  const pct = max ? Math.min(1, value / max) : 0;
-  return (
-    <span className="relative grid size-8 shrink-0 place-items-center" aria-hidden>
-      <svg viewBox="0 0 32 32" className="absolute inset-0 -rotate-90">
-        <circle cx="16" cy="16" r={r} fill="none" strokeWidth="3" className="stroke-slate-200" />
-        <circle cx="16" cy="16" r={r} fill="none" strokeWidth="3" strokeLinecap="round" stroke="currentColor"
-          className={clsx('sfd-ring', done ? 'text-emerald-500' : 'text-indigo-500')}
-          strokeDasharray={c} strokeDashoffset={c - pct * c} />
-      </svg>
-      {done ? <CheckMark className="size-3.5 text-emerald-600" /> : <Zap className="size-3.5 text-indigo-500" />}
-    </span>
-  );
-}
-
 function CheckMark({ className }) {
   return (
     <svg viewBox="0 0 16 16" fill="none" className={clsx('sfd-check', className)} aria-hidden>
@@ -315,7 +272,7 @@ function CheckMark({ className }) {
   );
 }
 
-function TaskItem({ task, metrics, celebrating, onEdit, index }) {
+function TaskItem({ task, metrics, celebrating, onEdit, index, reward, onReward }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -330,16 +287,22 @@ function TaskItem({ task, metrics, celebrating, onEdit, index }) {
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['dashboard-tasks'] });
     qc.invalidateQueries({ queryKey: ['dashboard-journey'] });
+    qc.invalidateQueries({ queryKey: ['game'] });
   };
   const toggle = useMutation({
     mutationFn: () => api.patch(`/tasks/${task.id}`, { completed: !done }),
     onMutate: async () => {
       await qc.cancelQueries({ queryKey: ['dashboard-tasks'] });
+      const before = qc.getQueryData(['dashboard-tasks']);
       qc.setQueryData(['dashboard-tasks'], (old) => old && ({
         ...old,
         tasks: old.tasks.map((t) => (t.id === task.id ? { ...t, status: done ? 'PENDING' : 'COMPLETED', completedAt: done ? null : new Date().toISOString() } : t)),
       }));
+      return { before };
     },
+    onSuccess: (data) => onReward(task.id, data?.reward),
+    // Not saved: show the real state again
+    onError: (_err, _vars, context) => qc.setQueryData(['dashboard-tasks'], context?.before),
     onSettled: refresh,
   });
   const remove = useMutation({ mutationFn: () => api.delete(`/tasks/${task.id}`), onSuccess: refresh });
@@ -354,26 +317,20 @@ function TaskItem({ task, metrics, celebrating, onEdit, index }) {
       )}
     >
       <div className="flex items-start gap-3 px-3 py-2.5">
-        {auto ? (
-          <span title={done ? 'Completed automatically' : 'Completes automatically'} className="mt-0.5">
-            <ProgressRing value={task.progress} max={task.target} done={done} />
-          </span>
-        ) : (
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={done}
-            aria-label={done ? `Mark “${task.title}” as not done` : `Mark “${task.title}” as done`}
-            disabled={toggle.isPending}
-            onClick={() => toggle.mutate()}
-            className={clsx(
-              'mt-1.5 grid size-5 shrink-0 place-items-center rounded-md border-2 transition-colors',
-              done ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-slate-300 hover:border-indigo-500'
-            )}
-          >
-            {done && <CheckMark className="size-3.5" />}
-          </button>
-        )}
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={done}
+          aria-label={done ? `Mark “${task.title}” as not done` : `Mark “${task.title}” as done`}
+          disabled={toggle.isPending}
+          onClick={() => toggle.mutate()}
+          className={clsx(
+            'mt-1.5 grid size-5 shrink-0 place-items-center rounded-md border-2 transition-colors',
+            done ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-slate-300 hover:border-indigo-500'
+          )}
+        >
+          {done && <CheckMark className="size-3.5" />}
+        </button>
 
         <div className="min-w-0 flex-1">
           <button
@@ -391,16 +348,20 @@ function TaskItem({ task, metrics, celebrating, onEdit, index }) {
           <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500">
             <span className="flex items-center gap-1"><span className={clsx('size-1.5 rounded-full', category.dot)} />{category.label}</span>
             <span className={clsx('rounded px-1.5 py-px font-medium', PRIORITY_META[task.priority]?.cls)}>{PRIORITY_META[task.priority]?.label}</span>
+            {!auto && task.difficulty && <span>{DIFFICULTY_LABEL[task.difficulty]}</span>}
             {due && <span className={clsx('flex items-center gap-1 font-medium', due.cls)}><CalendarClock aria-hidden className="size-3" />{due.label}</span>}
             {done && task.completedAt && <span className="text-emerald-700">Done {dateFmt.format(new Date(task.completedAt))}</span>}
+            {done && reward?.xp > 0 && <span className="sfd-node font-semibold text-emerald-700">+{reward.xp} XP</span>}
+            {done && reward?.milestone && <span className="sfd-node font-semibold text-amber-700">{reward.stageUp ? `Your tree is now a ${reward.stageUp.toLowerCase()}` : `Growth milestone ${reward.milestone}`}</span>}
           </div>
+          {done && GROWTH_NOTE[reward?.note] && <p className="mt-1 text-[11px] text-slate-500">{GROWTH_NOTE[reward.note]}.</p>}
           {auto && (
             <div className="mt-2">
               <div className="mb-1 flex justify-between text-[11px] text-slate-500">
                 <span>
                   <span className="font-semibold tabular-nums text-slate-800">{task.progress}</span> / {task.target} {metric ? plural(metric.unit, task.target) : ''}
                 </span>
-                <span>{done ? 'Completed' : 'In progress'}</span>
+                <span>{done ? 'Completed' : task.progress >= task.target ? 'Target reached. Tick it off when you’re done' : 'In progress'}</span>
               </div>
               <div
                 className="h-1.5 overflow-hidden rounded-full bg-slate-100"
@@ -452,7 +413,7 @@ function TaskItem({ task, metrics, celebrating, onEdit, index }) {
   );
 }
 
-/** Tasks list with filters, completion animation and live auto-progress. */
+/** Tasks list with filters, completion animation and live progress. */
 export default function TaskPanel({ data, isLoading, isError, onRetry }) {
   const [status, setStatus] = useState('active');
   const [priority, setPriority] = useState('ALL');
@@ -462,12 +423,14 @@ export default function TaskPanel({ data, isLoading, isError, onRetry }) {
   // Tasks finished during this visit stay in the Active list, shown as done.
   const [lingering, setLingering] = useState(() => new Set());
   const [announcement, setAnnouncement] = useState('');
+  // Kept here because a row can remount while it is being completed.
+  const [rewards, setRewards] = useState({});
   const previous = useRef(null);
 
   const tasks = data?.tasks ?? [];
   const metrics = data?.metrics ?? [];
 
-  // Detect tasks that just switched to COMPLETED (e.g. a quiz finished elsewhere).
+  // Celebrate tasks that were just ticked off, here or in another tab.
   useEffect(() => {
     if (!data) return undefined;
     const before = previous.current;
@@ -561,7 +524,7 @@ export default function TaskPanel({ data, isLoading, isError, onRetry }) {
             </p>
             {total === 0 && (
               <p className="max-w-xs text-xs text-slate-500">
-                Try “Complete 5 quizzes” — it fills in by itself as you finish quizzes.
+                Add a task, then tick it off when you finish it.
               </p>
             )}
           </div>
@@ -575,6 +538,8 @@ export default function TaskPanel({ data, isLoading, isError, onRetry }) {
                 index={i}
                 metrics={metrics}
                 celebrating={celebrating.has(t.id)}
+                reward={rewards[t.id]}
+                onReward={(id, reward) => setRewards((all) => ({ ...all, [id]: reward }))}
                 onEdit={(task) => { setEditing(task); setFormOpen(true); }}
               />
             ))}
@@ -582,7 +547,7 @@ export default function TaskPanel({ data, isLoading, isError, onRetry }) {
         )}
       </div>
 
-      <TaskForm open={formOpen} onClose={() => setFormOpen(false)} metrics={metrics} task={editing} />
+      <TaskForm open={formOpen} onClose={() => setFormOpen(false)} metrics={metrics} task={editing} growthRules={data?.growthRules} />
     </div>
   );
 }

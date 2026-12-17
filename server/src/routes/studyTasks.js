@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { badRequest, notFound } from '../errors.js';
-import { CATEGORIES, METRICS, METRIC_KEYS, PRIORITIES, evaluateTasks, metricCatalog } from '../services/studyTasks.js';
+import { CATEGORIES, DIFFICULTIES, METRICS, METRIC_KEYS, PRIORITIES, metricCatalog, refreshTaskProgress } from '../services/studyTasks.js';
+import { deleteTaskKeepingReward, updateTaskWithReward } from '../services/game/activity.js';
+import { growthRules } from '../services/game/growth.js';
 
 export const studyTasksRouter = Router();
 studyTasksRouter.use(attachUser, requireAuth);
@@ -19,6 +21,8 @@ const createSchema = z.object({
   description: text(1000).optional().nullable(),
   category: z.enum(CATEGORIES).optional(),
   priority: z.enum(PRIORITIES).default('MEDIUM'),
+  difficulty: z.enum(DIFFICULTIES).default('MEDIUM'),
+  estimatedMinutes: z.number().int().min(1).max(1440).optional().nullable(),
   mode: z.enum(['MANUAL', 'AUTO']).default('MANUAL'),
   metric: z.enum(METRIC_KEYS).optional(),
   target: z.number().int().min(1).max(1000).optional(),
@@ -32,6 +36,8 @@ const updateSchema = z.object({
   description: text(1000).optional().nullable(),
   category: z.enum(CATEGORIES).optional(),
   priority: z.enum(PRIORITIES).optional(),
+  difficulty: z.enum(DIFFICULTIES).optional(),
+  estimatedMinutes: z.number().int().min(1).max(1440).optional().nullable(),
   dueAt: isoDate.optional().nullable(),
   target: z.number().int().min(1).max(1000).optional(),
   minScore: z.number().int().min(1).max(100).optional(),
@@ -45,6 +51,8 @@ function publicTask(t) {
     description: t.description,
     category: t.category,
     priority: t.priority,
+    difficulty: t.difficulty,
+    estimatedMinutes: t.estimatedMinutes,
     mode: t.mode,
     metric: t.metric,
     target: t.target,
@@ -60,7 +68,7 @@ function publicTask(t) {
 }
 
 async function listTasks(userId) {
-  await evaluateTasks(userId);
+  await refreshTaskProgress(userId);
   const tasks = await prisma.studyTask.findMany({
     where: { userId },
     orderBy: [{ status: 'desc' }, { createdAt: 'desc' }], // PENDING before COMPLETED
@@ -77,11 +85,10 @@ async function findOwnedTask(req) {
 
 const uuidParam = z.object({ id: z.string().uuid() });
 
-// Listing re-evaluates progress, so the Dashboard sees automatic completions
-// by simply refetching.
+// Listing recounts progress, so the Dashboard sees it move by simply refetching.
 studyTasksRouter.get('/tasks', async (req, res, next) => {
   try {
-    res.json({ tasks: await listTasks(req.user.id), metrics: metricCatalog() });
+    res.json({ tasks: await listTasks(req.user.id), metrics: metricCatalog(), growthRules: growthRules() });
   } catch (err) {
     next(err);
   }
@@ -99,6 +106,8 @@ studyTasksRouter.post('/tasks', async (req, res, next) => {
       title: data.title,
       description: data.description || null,
       priority: data.priority,
+      difficulty: data.difficulty,
+      estimatedMinutes: data.estimatedMinutes ?? null,
       dueAt: data.dueAt ?? null,
     };
     let record;
@@ -127,7 +136,7 @@ studyTasksRouter.post('/tasks', async (req, res, next) => {
     }
 
     const created = await prisma.studyTask.create({ data: record });
-    if (created.mode === 'AUTO') await evaluateTasks(req.user.id);
+    if (created.mode === 'AUTO') await refreshTaskProgress(req.user.id);
     const task = await prisma.studyTask.findUnique({ where: { id: created.id } });
     res.status(201).json({ task: publicTask(task) });
   } catch (err) {
@@ -141,7 +150,7 @@ studyTasksRouter.patch('/tasks/:id', async (req, res, next) => {
     const task = await findOwnedTask(req);
     const data = updateSchema.parse(req.body ?? {});
     const patch = {};
-    for (const key of ['title', 'priority', 'category']) if (data[key] !== undefined) patch[key] = data[key];
+    for (const key of ['title', 'priority', 'category', 'difficulty', 'estimatedMinutes']) if (data[key] !== undefined) patch[key] = data[key];
     if (data.description !== undefined) patch.description = data.description || null;
     if (data.dueAt !== undefined) {
       if (data.dueAt && task.mode === 'AUTO' && data.dueAt <= task.trackFrom) {
@@ -151,8 +160,6 @@ studyTasksRouter.patch('/tasks/:id', async (req, res, next) => {
     }
 
     if (data.completed !== undefined) {
-      // Automatic tasks are completed by verified activity only.
-      if (task.mode === 'AUTO') throw badRequest('This task completes automatically when its target is reached');
       patch.status = data.completed ? 'COMPLETED' : 'PENDING';
       patch.completedAt = data.completed ? (task.completedAt ?? new Date()) : null;
     }
@@ -164,9 +171,17 @@ studyTasksRouter.patch('/tasks/:id', async (req, res, next) => {
       if (data.minScore !== undefined && METRICS[task.metric]?.needsMinScore) patch.minScore = data.minScore;
     }
 
+    // A first completion also grows the student's tree, in the same transaction.
+    if (data.completed) {
+      if (task.mode === 'AUTO') await refreshTaskProgress(req.user.id); // its last count before it is closed
+      const { task: saved, reward } = await updateTaskWithReward(req.user.id, task.id, patch);
+      if (!saved) throw notFound('Task not found');
+      return res.json({ task: publicTask(saved), reward });
+    }
+
     // Conditional on the owner, so a concurrent ownership change cannot slip through.
     await prisma.studyTask.updateMany({ where: { id: task.id, userId: req.user.id }, data: patch });
-    if (task.mode === 'AUTO') await evaluateTasks(req.user.id);
+    if (task.mode === 'AUTO') await refreshTaskProgress(req.user.id);
     const updated = await prisma.studyTask.findUnique({ where: { id: task.id } });
     res.json({ task: publicTask(updated) });
   } catch (err) {
@@ -178,7 +193,8 @@ studyTasksRouter.delete('/tasks/:id', async (req, res, next) => {
   try {
     uuidParam.parse(req.params);
     const task = await findOwnedTask(req);
-    await prisma.studyTask.deleteMany({ where: { id: task.id, userId: req.user.id } });
+    // XP already earned for the task stays in the reward ledger.
+    await deleteTaskKeepingReward(req.user.id, task);
     res.status(204).end();
   } catch (err) {
     next(err);
