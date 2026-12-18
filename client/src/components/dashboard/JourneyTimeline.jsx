@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import clsx from 'clsx';
 import {
@@ -194,6 +194,8 @@ export function TimelineSkeleton() {
 }
 
 const PAGE = 8;
+// Activities visible at once in the scroll area; the rest are a scroll away.
+const VISIBLE = 4;
 
 /** Vertical, day-grouped timeline of real learning activity. */
 export default function JourneyTimeline({ events, windowDays }) {
@@ -201,6 +203,7 @@ export default function JourneyTimeline({ events, windowDays }) {
   const [limit, setLimit] = useState(PAGE);
   const scrollRef = useRef(null);
   const sentinelRef = useRef(null);
+  const [fitHeight, setFitHeight] = useState(null);
   const now = Date.now();
 
   const filtered = useMemo(
@@ -236,6 +239,31 @@ export default function JourneyTimeline({ events, windowDays }) {
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [hasMore, limit, filter]);
+
+  // Size the scroll area to the first four activities as laid out (collapsed
+  // cards, their day headings and the spacing between them), so four are
+  // visible at a time on any screen width. Offsets ignore the cards' entry
+  // animation; opened details are left out so the panel does not jump when a
+  // card is expanded. Re-measured when the list or the panel width changes.
+  useLayoutEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return undefined;
+    const measure = () => {
+      const items = root.querySelectorAll('ol > li');
+      if (items.length <= VISIBLE) return setFitHeight(null); // short lists keep their natural height
+      const last = items[VISIBLE - 1];
+      let bottom = last.offsetHeight;
+      for (let el = last; el && el !== root; el = el.offsetParent) bottom += el.offsetTop;
+      for (const li of [...items].slice(0, VISIBLE)) bottom -= li.querySelector('.sfd-collapse')?.offsetHeight ?? 0;
+      bottom += parseFloat(getComputedStyle(root).paddingBottom) || 0;
+      setFitHeight(bottom > 0 ? Math.ceil(bottom) : null);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [filter, events, limit]);
 
   const showLess = () => {
     setLimit(PAGE);
@@ -282,12 +310,15 @@ export default function JourneyTimeline({ events, windowDays }) {
           margins give node glows and card shadows room without clipping.
           overscroll-y-auto keeps native scroll chaining: once the list reaches
           its top or bottom, the wheel, trackpad or touch scroll carries on
-          with the Dashboard page (no wheel handlers, no scroll lock). */}
+          with the Dashboard page (no wheel handlers, no scroll lock).
+          Once measured, the height fits four activities (capped at 75vh on
+          short screens); the class height is the fallback before layout. */}
       <div
         ref={scrollRef}
         role="region"
         aria-label="Learning journey activity"
-        className="-mb-1 -ml-2.5 -mr-3 max-h-[clamp(18rem,60vh,34rem)] overflow-y-auto overflow-x-hidden overscroll-y-auto pb-1 pl-2.5 pr-3 pt-1"
+        style={fitHeight ? { maxHeight: `min(${fitHeight}px, 75vh)` } : undefined}
+        className="relative -mb-1 -ml-2.5 -mr-3 max-h-[clamp(18rem,60vh,34rem)] overflow-y-auto overflow-x-hidden overscroll-y-auto pb-1 pl-2.5 pr-3 pt-1"
       >
       {filtered.length === 0 ? (
         <p className="py-8 text-center text-sm text-slate-500">No activity of this kind in the last {windowDays} days.</p>
