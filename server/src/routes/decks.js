@@ -3,8 +3,9 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
-import { notFound, unprocessable } from '../errors.js';
+import { badRequest, notFound, unprocessable } from '../errors.js';
 import { generateFlashcards } from '../services/ai/flashcards.js';
+import { FLASHCARD_COUNT } from '../services/ai/limits.js';
 import { scheduleCard } from '../services/srs.js';
 import { enqueueJob } from '../services/jobQueue.js';
 
@@ -105,9 +106,13 @@ decksRouter.post('/documents/:id/decks/generate', aiLimiter, async (req, res, ne
   try {
     const doc = await prisma.document.findUnique({ where: { id: req.params.id } });
     if (!doc || doc.userId !== req.user.id) throw notFound('Document not found');
-    const { cardCount, name } = z
-      .object({ cardCount: z.coerce.number().int().min(4).max(30).optional(), name: z.string().trim().max(120).optional() })
+    const { cardCount: asked, name } = z
+      .object({ cardCount: z.unknown().optional(), name: z.string().trim().max(120).optional() })
       .parse(req.body ?? {});
+    const cardCount = asked == null || asked === '' ? undefined : Number(asked);
+    if (cardCount !== undefined && !(Number.isInteger(cardCount) && cardCount >= FLASHCARD_COUNT.min && cardCount <= FLASHCARD_COUNT.max)) {
+      throw badRequest(`Choose a whole number of flashcards from ${FLASHCARD_COUNT.min} to ${FLASHCARD_COUNT.max}.`);
+    }
     const job = await enqueueJob({
       userId: req.user.id,
       documentId: doc.id,
@@ -192,40 +197,7 @@ decksRouter.delete('/cards/:id', async (req, res, next) => {
 
 /* ── Review ───────────────────────────────────────────────────────────────── */
 
-/** Review queue: due cards for one deck or across all decks, oldest-due first. */
-decksRouter.get('/review/queue', async (req, res, next) => {
-  try {
-    const { deckId } = z.object({ deckId: z.string().uuid().optional() }).parse(req.query);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
-    const cards = await prisma.flashcard.findMany({
-      where: {
-        userId: req.user.id,
-        dueAt: { lte: new Date() },
-        ...(deckId ? { deckId } : {}),
-      },
-      orderBy: { dueAt: 'asc' },
-      take: limit,
-      select: {
-        id: true, deckId: true, front: true, back: true,
-        ease: true, intervalDays: true, repetitions: true,
-      },
-      // include deck name for context
-    });
-    const deckIds = [...new Set(cards.map((c) => c.deckId))];
-    const decks = await prisma.deck.findMany({
-      where: { id: { in: deckIds } },
-      select: { id: true, name: true },
-    });
-    const deckNameById = Object.fromEntries(decks.map((d) => [d.id, d.name]));
-    res.json({
-      cards: cards.map((c) => ({ ...c, deckName: deckNameById[c.deckId] ?? 'Deck' })),
-      total: cards.length,
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
+/** Rate one card (Again, Hard, Good, Easy): reschedules it and logs the review, in one transaction. */
 decksRouter.post('/review/answer', async (req, res, next) => {
   try {
     const { cardId, rating } = z

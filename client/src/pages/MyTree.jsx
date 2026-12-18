@@ -77,16 +77,16 @@ export default function MyTree() {
   const open = (value) => setParams(value === 'tree' ? {} : { tab: value });
 
   return (
-    <PageShell title="My Tree" description="Your tree grows only when you grow through your work" actions={overview.data && <Summary overview={overview.data} />}>
+    <PageShell tour="tree-header" title="My Tree" description="Your tree grows only when you grow through your work" actions={overview.data && <Summary overview={overview.data} />}>
       <div ref={row}>
-        <Tabs className="mb-5" value={tab.value} onChange={open} tabs={TABS.map(({ value, label }) => ({ value, label }))} />
+        <Tabs data-tour="tree-tabs" className="mb-5" value={tab.value} onChange={open} tabs={TABS.map(({ value, label }) => ({ value, label }))} />
       </div>
       {!overview.data && overview.isPending && <PageLoader />}
       {!overview.data && overview.isError && (
         <Card><ErrorState error={overview.error} onRetry={() => overview.refetch()} title="Couldn’t load your tree" /></Card>
       )}
       {overview.data && (
-        <div role="tabpanel" aria-label={tab.label}>
+        <div role="tabpanel" aria-label={tab.label} data-tour="tree-panel">
           <tab.Panel overview={overview.data} celebrate={celebrate} onOpenTab={open} />
         </div>
       )}

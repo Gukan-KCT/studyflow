@@ -247,11 +247,11 @@ export function Modal({ open, onClose, title, children, footer, wide }) {
 }
 
 /* ── Tabs ───────────────────────────────────────────────────────────────── */
-export function Tabs({ tabs, value, onChange, className }) {
+export function Tabs({ tabs, value, onChange, className, ...rest }) {
   // Scrolls sideways only: the tabs overlap the border by 1px, which otherwise
   // adds a tiny vertical scrollbar at the right end of the row.
   return (
-    <div role="tablist" className={clsx('flex gap-1 overflow-x-auto overflow-y-hidden border-b border-slate-200', className)}>
+    <div role="tablist" className={clsx('flex gap-1 overflow-x-auto overflow-y-hidden border-b border-slate-200', className)} {...rest}>
       {tabs.map((t) => (
         <button
           key={t.value}

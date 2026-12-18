@@ -3,8 +3,8 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import { REVIEW_RATINGS, DeckReview, DeckPanel } from './components/FlashcardsTab.jsx';
-import { RATINGS, ReviewSession } from './pages/Review.jsx';
+import { REVIEW_RATINGS, DeckReview, DeckPanel, dueFirst } from './components/FlashcardsTab.jsx';
+import { deckHref, pickDueDeck } from './pages/DueFlashcards.jsx';
 
 // Helper to render with required TanStack Query & Router providers
 function renderWithProviders(ui, queryData = {}) {
@@ -26,18 +26,10 @@ function renderWithProviders(ui, queryData = {}) {
 }
 
 describe('Flashcard SRS Ratings & Integration', () => {
-  it('defines the 4 SM-2 spaced repetition ratings in FlashcardsTab and Review', () => {
+  it('defines the 4 SM-2 spaced repetition ratings in FlashcardsTab', () => {
     const tabRatings = REVIEW_RATINGS.map((r) => ({ value: r.value, label: r.label }));
-    const pageRatings = RATINGS.map((r) => ({ value: r.value, label: r.label }));
 
     expect(tabRatings).toEqual([
-      { value: 'AGAIN', label: 'Again' },
-      { value: 'HARD', label: 'Hard' },
-      { value: 'GOOD', label: 'Known' },
-      { value: 'EASY', label: 'Easy' },
-    ]);
-
-    expect(pageRatings).toEqual([
       { value: 'AGAIN', label: 'Again' },
       { value: 'HARD', label: 'Hard' },
       { value: 'GOOD', label: 'Known' },
@@ -47,13 +39,9 @@ describe('Flashcard SRS Ratings & Integration', () => {
 
   it('maps "Known" recall rating to backend SM-2 GOOD enum', () => {
     const knownTab = REVIEW_RATINGS.find((r) => r.label === 'Known');
-    const knownPage = RATINGS.find((r) => r.label === 'Known');
 
     expect(knownTab).toBeDefined();
     expect(knownTab.value).toBe('GOOD');
-
-    expect(knownPage).toBeDefined();
-    expect(knownPage.value).toBe('GOOD');
   });
 
   it('maps "Again" recall rating to backend SM-2 AGAIN enum', () => {
@@ -209,7 +197,7 @@ describe('Deck Management Mode UI', () => {
     expect(html).toContain('Study deck (3 due)');
     expect(html).toContain('Add card');
     expect(html).toContain('Delete deck');
-    expect(html).toContain('Full-screen review');
+    expect(html).not.toContain('Full-screen review'); // studied right here: there is no separate Review page
 
     // Compact question/answer list with distinct Q and A indicators
     expect(html).toContain('What is thrashing?');
@@ -235,58 +223,34 @@ describe('Deck Management Mode UI', () => {
   });
 });
 
-describe('ReviewSession Component (Full-Screen Page)', () => {
-  const mockQueueCards = [
-    {
-      id: 'q-1',
-      deckId: 'deck-1',
-      deckName: 'System Architecture',
-      front: 'What is Amdahl’s Law?',
-      back: 'Gives the theoretical speedup in latency of the execution of a task at fixed workload that can be expected of a system whose resources are improved.',
-    },
+describe('Due flashcards (no separate Review page)', () => {
+  const decks = [
+    { id: 'd1', documentId: 'doc-1', dueCount: 2 },
+    { id: 'd2', documentId: 'doc-2', dueCount: 7 },
+    { id: 'd3', documentId: 'doc-3', dueCount: 0 },
+    { id: 'd4', documentId: null, dueCount: 9 }, // not in a document: cannot be opened in a tab
   ];
 
-  it('renders review card with question on front, hidden answer, and progress', () => {
-    const html = renderWithProviders(
-      <ReviewSession deckId="deck-1" onExit={() => {}} />,
-      {
-        [JSON.stringify(['review-queue', 'deck-1'])]: { cards: mockQueueCards, total: 1 },
-        [JSON.stringify(['deck', 'deck-1'])]: { deck: { id: 'deck-1', name: 'System Architecture', cards: mockQueueCards } },
-      }
-    );
-
-    expect(html).toContain('System Architecture');
-    expect(html).toContain('Card 1 of 1');
-    expect(html).toContain('What is Amdahl’s Law?');
-    expect(html).toContain('Show answer');
-    expect(html).not.toContain('Gives the theoretical speedup');
+  it('opens the deck with the most cards due, or the one a link asked for', () => {
+    expect(pickDueDeck(decks).id).toBe('d2');
+    expect(pickDueDeck(decks, 'd3').id).toBe('d3');
+    expect(pickDueDeck(decks, 'missing').id).toBe('d2');
+    expect(pickDueDeck(decks.map((d) => ({ ...d, dueCount: 0 })))).toBeNull();
   });
 
-  it('renders empty queue state when no cards are due across all decks', () => {
-    const html = renderWithProviders(
-      <ReviewSession onExit={() => {}} />,
-      {
-        [JSON.stringify(['review-queue', 'all'])]: { cards: [], total: 0 },
-      }
-    );
-
-    expect(html).toContain('All caught up!');
-    expect(html).toContain('Return to decks');
+  it('studies a deck in its document\'s Flashcards tab', () => {
+    expect(deckHref(decks[1], { study: true })).toBe('/library/doc-2?tab=flashcards&deck=d2&study=1');
+    expect(deckHref(decks[0])).toBe('/library/doc-1?tab=flashcards&deck=d1');
   });
 
-  it('supports reviewing ahead with all deck cards when queue has 0 due cards for deck', () => {
-    const html = renderWithProviders(
-      <ReviewSession deckId="deck-1" onExit={() => {}} />,
-      {
-        [JSON.stringify(['review-queue', 'deck-1'])]: { cards: [], total: 0 },
-        [JSON.stringify(['deck', 'deck-1'])]: { deck: { id: 'deck-1', name: 'System Architecture', cards: mockQueueCards } },
-      }
-    );
-
-    expect(html).toContain('System Architecture');
-    expect(html).toContain('Card 1 of 1');
-    expect(html).toContain('What is Amdahl’s Law?');
-    expect(html).toContain('Show answer');
+  it('deals the cards that are due first, most overdue first, then the rest in order', () => {
+    const now = Date.parse('2026-12-18T12:00:00Z');
+    const cards = [
+      { id: 'later', dueAt: '2026-12-25T00:00:00Z' },
+      { id: 'due-recent', dueAt: '2026-12-18T11:00:00Z' },
+      { id: 'new' },
+      { id: 'due-old', dueAt: '2026-12-10T00:00:00Z' },
+    ];
+    expect(dueFirst(cards, now).map((c) => c.id)).toEqual(['due-old', 'due-recent', 'later', 'new']);
   });
 });
-//

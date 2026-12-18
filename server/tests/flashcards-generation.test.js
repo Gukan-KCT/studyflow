@@ -396,5 +396,43 @@ describe('Flashcard Generation & Truncation Recovery Regression Suite', () => {
     expect(cards[0].front).toBe('What is ROM?');
     expect(cards[1].front).toBe('What is RAM?');
   });
+
+  /* ── Custom quantities ─────────────────────────────────────────────────── */
+
+  // Each call writes only `per` new cards (a model that stops short), numbered so they are all distinct
+  const shortWriter = (per) => {
+    let n = 0;
+    return async () => ({ text: JSON.stringify({ cards: Array.from({ length: per }, () => { n += 1; return { front: `Distinct question ${n}?`, back: `Answer ${n}.` }; }) }) });
+  };
+
+  it('11. asks for exactly the number chosen, and tops up a shortfall with new cards until it is reached', async () => {
+    chatCompletion.mockImplementation(shortWriter(3));
+    const deck = await generateFlashcards({ userId: 'user-1', documentId: 'doc-micro', cardCount: 10 });
+    expect(deck.cards).toHaveLength(10);
+    expect(new Set(deck.cards.map((c) => c.front)).size).toBe(10); // all different, none copied to make up the number
+    expect(deck.requested).toBe(10);
+    const prompts = chatCompletion.mock.calls.map(([req]) => req.messages[0].content);
+    expect(prompts[0]).toMatch(/Create exactly \d+ cards/);
+    expect(prompts.at(-1)).toMatch(/must be NEW: do not repeat or rephrase any of these existing card fronts:\n- Distinct question 1\?/);
+    expect(chatCompletion.mock.calls.length).toBeLessThanOrEqual(2 + 10); // the planned calls plus a bounded number of top-ups
+  });
+
+  it('12. never pads with duplicates when the document runs out of material, and stops asking', async () => {
+    chatCompletion.mockResolvedValue({ text: JSON.stringify({ cards: [{ front: 'Only fact?', back: 'This one.' }, { front: 'Second fact?', back: 'That one.' }] }) });
+    const deck = await generateFlashcards({ userId: 'user-1', documentId: 'doc-micro', cardCount: 15 });
+    expect(deck.cards.map((c) => c.front)).toEqual(['Only fact?', 'Second fact?']);
+    expect(deck.requested).toBe(15);
+    const planned = chatCompletion.mock.calls.filter(([req]) => !/must be NEW/.test(req.messages[0].content)).length;
+    expect(chatCompletion.mock.calls.length).toBe(planned + 1); // one top-up added nothing new, so it stopped
+  });
+
+  it('13. honours small and larger custom counts within the limits', async () => {
+    for (const cardCount of [1, 5, 23]) {
+      chatCompletion.mockReset();
+      chatCompletion.mockImplementation(shortWriter(8));
+      const deck = await generateFlashcards({ userId: 'user-1', documentId: 'doc-micro', cardCount });
+      expect(deck.cards).toHaveLength(cardCount);
+    }
+  });
 });
 //

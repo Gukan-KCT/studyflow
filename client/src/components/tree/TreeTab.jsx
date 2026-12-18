@@ -152,7 +152,7 @@ export default function TreeTab({ overview, celebrate, onOpenTab }) {
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <TreeScene
             tree={tree} equipped={equipped} celebrate={celebrate} start={start} className="aspect-[4/3]"
-            companion={profile.companionEnabled ? { form: companion.form, accessory: equipped.accessory } : null}
+            companion={profile.companionEnabled ? { form: companion.form, accessory: equipped.accessory, outfit: equipped.outfit, hair: equipped.hair } : null}
           />
           {profile.companionEnabled && (
             <p className="flex flex-wrap items-center gap-x-2 px-4 py-2.5 text-xs text-slate-700">

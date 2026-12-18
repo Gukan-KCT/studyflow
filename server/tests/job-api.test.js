@@ -173,6 +173,20 @@ describe('Jobs HTTP API Endpoints', () => {
     expect(res.body.job.type).toBe('FLASHCARDS');
   });
 
+  it('takes any whole number of cards or questions within the limits, and explains the limits otherwise', async () => {
+    const post = (path, body) => request(app).post(`/api/documents/${doc1.id}/${path}`).set('Cookie', `${COOKIE_NAME}=${tokenAlice}`).send(body);
+    for (const [path, field, max, word] of [['decks/generate', 'cardCount', 50, 'flashcards'], ['quizzes/generate', 'questionCount', 30, 'questions']]) {
+      expect((await post(path, { [field]: 1 })).status).toBe(202);
+      expect((await post(path, { [field]: 17 })).status).toBe(202); // a custom number, not just a preset
+      expect((await post(path, { [field]: max })).status).toBe(202);
+      for (const bad of [0, max + 1, 2.5, 'lots']) {
+        const res = await post(path, { [field]: bad });
+        expect(res.status).toBe(400);
+        expect(res.body.error.message).toBe(`Choose a whole number of ${word} from 1 to ${max}.`);
+      }
+    }
+  });
+
   it('POST /api/documents/:id/quizzes/generate acknowledges with 202 and returns job', async () => {
     const res = await request(app)
       .post(`/api/documents/${doc1.id}/quizzes/generate`)

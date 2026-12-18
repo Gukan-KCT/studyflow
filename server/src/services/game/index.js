@@ -1,6 +1,7 @@
 import { refreshAchievements } from './achievements.js';
 import { syncActivity } from './activity.js';
-import { ITEMS, ITEM_BY_KEY, SLOTS, companionFor, resolveEquipped } from './catalog.js';
+import { ACHIEVEMENTS } from './achievements.js';
+import { ITEMS, ITEM_BY_KEY, SLOTS, companionFor, onSale, ownsItem, resolveEquipped } from './catalog.js';
 import { DAILY_GROWTH_CAP, growthHistory, growthSummary, growthTotals } from './growth.js';
 import { refreshMissions } from './missions.js';
 import { DAILY_CAPS, dayKeyOf, levelFor, treeFor } from './rules.js';
@@ -48,22 +49,44 @@ export async function buildOverview(tx, profile) {
   };
 }
 
+/** What the student owns: bought items, plus their level and achievements for free unlocks. */
+export async function ownership(tx, profile) {
+  const { userId } = profile;
+  const [bought, earned] = await Promise.all([
+    tx.ownedItem.findMany({ where: { userId }, select: { itemKey: true } }),
+    tx.userAchievement.findMany({ where: { userId }, select: { key: true } }),
+  ]);
+  return { level: levelFor(profile.xp).level, bought: new Set(bought.map((o) => o.itemKey)), earned: new Set(earned.map((e) => e.key)) };
+}
+
+const ACHIEVEMENT_NAME = new Map(ACHIEVEMENTS.map((a) => [a.key, a]));
+
+/** How a locked item is unlocked, in words. */
+function unlockText(item) {
+  const a = item.achievement && ACHIEVEMENT_NAME.get(item.achievement);
+  if (a) return `Earn “${a.name}”: ${a.description.replace(/\.$/, '')}`;
+  if (item.price > 0) return item.minLevel > 1 ? `Level ${item.minLevel}, then ${item.price} coins` : `${item.price} coins`;
+  return `Reach level ${item.minLevel}`;
+}
+
 export async function buildShop(tx, profile) {
   const { userId } = profile;
-  const [owned, history] = await Promise.all([
-    tx.ownedItem.findMany({ where: { userId }, select: { itemKey: true } }),
+  const [own, history] = await Promise.all([
+    ownership(tx, profile),
     tx.coinTransaction.findMany({
       where: { userId }, orderBy: { createdAt: 'desc' }, take: 20,
       select: { id: true, amount: true, reason: true, sourceKey: true, createdAt: true },
     }),
   ]);
-  const have = new Set(owned.map((o) => o.itemKey));
   return {
     coins: profile.coins,
-    level: levelFor(profile.xp).level,
+    level: own.level,
     equipped: resolveEquipped(profile.equipped),
-    slots: Object.entries(SLOTS).map(([key, { label }]) => ({
-      key, label, items: ITEMS.filter((i) => i.slot === key).map((i) => ({ ...i, owned: i.price === 0 || have.has(i.key) })),
+    slots: Object.entries(SLOTS).map(([key, { label, companion = false }]) => ({
+      key, label, companion,
+      items: ITEMS.filter((i) => i.slot === key).map(({ window, ...i }) => ({
+        ...i, owned: ownsItem(i, own), onSale: onSale({ window }), unlock: unlockText(i),
+      })),
     })),
     history: history.map(({ sourceKey, ...h }) => ({ ...h, item: h.reason === 'PURCHASE' ? (ITEM_BY_KEY.get(sourceKey)?.name ?? null) : null })),
   };

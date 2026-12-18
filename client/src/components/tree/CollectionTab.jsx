@@ -5,7 +5,9 @@ import { api } from '../../api.js';
 import { Button, Input, Modal } from '../ui.jsx';
 import LiveCompanion from '../sprig/LiveCompanion.jsx';
 import { openChat, setFloating, tellSprig, useFloating } from '../sprig/store.js';
+import Companion from './Companion.jsx';
 import TreeScene from './TreeScene.jsx';
+import Wardrobe from './Wardrobe.jsx';
 import { CoinAmount, Load, Problem, Section } from './common.jsx';
 import { formatDate, useGameAction, useShop } from './useGame.js';
 
@@ -24,8 +26,8 @@ function CompanionSettings({ overview }) {
   return (
     <Section title="Companion" description={companion.next ? `Grows into “${companion.next.name}” at level ${companion.next.level}` : 'Fully evolved'}>
       <div className="flex flex-wrap items-center gap-4">
-        <svg viewBox="-34 -56 68 64" className="size-24 shrink-0 rounded-xl bg-indigo-50" role="img" aria-label={`${profile.companionName}, ${companion.formName}`}>
-          <LiveCompanion form={companion.form} accessory={equipped.accessory} />
+        <svg viewBox="-24 -46.5 48 48" className="size-24 shrink-0 rounded-xl bg-indigo-50" role="img" aria-label={`${profile.companionName}, ${companion.formName}`}>
+          <LiveCompanion form={companion.form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair} />
         </svg>
         <form className="min-w-[12rem] flex-1" onSubmit={(e) => { e.preventDefault(); save.mutate({ companionName: name.trim() }); }}>
           <label htmlFor={id} className="mb-1 block text-xs font-medium text-slate-700">Name</label>
@@ -106,9 +108,18 @@ function BuyDialog({ item, shop, overview, onClose, onBought }) {
         </div>
       )}
     >
-      <div className="overflow-hidden rounded-xl">
-        <TreeScene tree={overview.tree} equipped={look} companion={{ form: overview.companion.form, accessory: look.accessory }} className="aspect-[4/3]" />
-      </div>
+      {item.slot === 'outfit' || item.slot === 'hair' ? (
+        <div className="px-stage grid place-items-center rounded-xl py-3">
+          <svg viewBox="-24 -46.5 48 48" width="128" height="128" role="img" aria-label={`Your companion wearing ${item.name}`}>
+            <Companion form={overview.companion.form} accessory={look.accessory} outfit={look.outfit} hair={look.hair} />
+          </svg>
+          <p className="mt-1 text-xs text-slate-600">{item.description}</p>
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-xl">
+          <TreeScene tree={overview.tree} equipped={look} companion={{ form: overview.companion.form, accessory: look.accessory, outfit: look.outfit, hair: look.hair }} className="aspect-[4/3]" />
+        </div>
+      )}
       <p className="mt-3 text-sm text-slate-600">
         {locked ? `Unlocks at level ${item.minLevel}.` : missing > 0 ? `You need ${missing} more coins.` : `You will have ${-missing} coins left.`}
       </p>
@@ -129,8 +140,9 @@ export default function CollectionTab({ overview }) {
       {(data) => (
         <div className="grid gap-5 lg:grid-cols-12">
           <div className="min-w-0 space-y-5 lg:col-span-8">
+            <Wardrobe shop={data} overview={overview} onBuy={setPreview} />
             <Problem error={equip.error} />
-            {data.slots.map((slot) => (
+            {data.slots.filter((slot) => !slot.companion).map((slot) => (
               <Section key={slot.key} title={slot.label}>
                 <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                   {slot.items.map((item) => {

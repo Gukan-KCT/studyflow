@@ -1,15 +1,17 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   Layers, Sparkles, Loader2, Trash2, Pencil, Check, X, Plus, Brain,
   ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Eye, RotateCcw,
-  PartyPopper, ExternalLink, Inbox,
+  PartyPopper, Inbox,
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
+import { FLASHCARD_COUNT, parseCount } from '../lib/generationLimits.js';
+import CountPicker, { ShortfallNotice } from './CountPicker.jsx';
 import { useJobStream } from '../lib/useJobStream.js';
-import { Button, Card, Select, Textarea, Badge, Modal, ProgressBar, ErrorState, EmptyState, Spinner } from './ui.jsx';
+import { Button, Card, Textarea, Badge, Modal, ProgressBar, ErrorState, EmptyState, Spinner } from './ui.jsx';
 import clsx from 'clsx';
 
 export const REVIEW_RATINGS = [
@@ -311,10 +313,22 @@ export function DeckReview({ deck, cards, onExit, onCardUpdated, initialRevealed
   );
 }
 
-export function DeckPanel({ deck, defaultOpen = false }) {
+/** Cards due now first (most overdue first), then the rest in their usual order. */
+export function dueFirst(cards, now = Date.now()) {
+  const due = (c) => c.dueAt && new Date(c.dueAt).getTime() <= now;
+  return [
+    ...cards.filter(due).sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt)),
+    ...cards.filter((c) => !due(c)),
+  ];
+}
+
+export function DeckPanel({ deck, defaultOpen = false, defaultStudy = false }) {
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(defaultOpen);
-  const [reviewMode, setReviewMode] = useState(false);
+  const panel = useRef(null);
+  const [open, setOpen] = useState(defaultOpen || defaultStudy);
+  // The cards of the study session under way, in the order they were dealt (null: not studying)
+  const [studyCards, setStudyCards] = useState(null);
+  const reviewMode = studyCards !== null;
   const [editingId, setEditingId] = useState(null);
   const [adding, setAdding] = useState(false);
   const [newCard, setNewCard] = useState({ front: '', back: '' });
@@ -361,9 +375,23 @@ export function DeckPanel({ deck, defaultOpen = false }) {
 
   const fullDeck = deckDetailsQuery.data?.deck || deck;
   const cards = fullDeck.cards ?? [];
+  // Dealt once when the session starts, so refetches after each rating never reshuffle it
+  const setReviewMode = (on) => setStudyCards(on ? dueFirst(cards) : null);
+
+  // Opened from a "review due cards" link: bring the deck into view and start studying
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (!defaultStudy && !defaultOpen) return;
+    panel.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+  }, [defaultStudy, defaultOpen]);
+  useEffect(() => {
+    if (!defaultStudy || autoStarted.current || !deckDetailsQuery.data) return;
+    autoStarted.current = true;
+    if (cards.length > 0) setStudyCards(dueFirst(cards));
+  }, [defaultStudy, deckDetailsQuery.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <Card>
+    <Card ref={panel}>
       <button
         onClick={() => setOpen((v) => !v)}
         className="flex w-full flex-wrap items-center gap-2 px-5 py-4 text-left cursor-pointer"
@@ -382,7 +410,7 @@ export function DeckPanel({ deck, defaultOpen = false }) {
           {reviewMode ? (
             <DeckReview
               deck={deck}
-              cards={cards}
+              cards={studyCards}
               onExit={() => setReviewMode(false)}
               onCardUpdated={invalidate}
             />
@@ -412,12 +440,6 @@ export function DeckPanel({ deck, defaultOpen = false }) {
                     <Trash2 aria-hidden className="size-4" /> Delete deck
                   </Button>
                 </div>
-                <Link
-                  to={`/review?deckId=${deck.id}`}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-indigo-600"
-                >
-                  Full-screen review <ExternalLink aria-hidden className="size-3" />
-                </Link>
               </div>
 
               {adding && (
@@ -610,7 +632,12 @@ function ActiveFlashcardJobCard({ job, onCancel, cancelling, onComplete }) {
 
 export default function FlashcardsTab({ document }) {
   const queryClient = useQueryClient();
-  const [count, setCount] = useState('12');
+  // ?deck=<id> opens that deck; &study=1 (from "review due cards" links) starts studying it
+  const [searchParams] = useSearchParams();
+  const openDeckId = searchParams.get('deck');
+  const studyNow = searchParams.get('study') === '1';
+  const [count, setCount] = useState(String(FLASHCARD_COUNT.default));
+  const cardCount = parseCount(count, FLASHCARD_COUNT);
   const [error, setError] = useState('');
 
   const { getActiveJob, getRecentJob, cancelJob, isCancelling } = useDocumentJobs(document.id);
@@ -630,7 +657,7 @@ export default function FlashcardsTab({ document }) {
 
   const generate = useMutation({
     mutationFn: () =>
-      api.post(`/documents/${document.id}/decks/generate`, { cardCount: Number(count) }),
+      api.post(`/documents/${document.id}/decks/generate`, { cardCount }),
     onSuccess: () => {
       setError('');
       setDismissedJobId(null);
@@ -645,9 +672,13 @@ export default function FlashcardsTab({ document }) {
   const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating cards…');
 
   const jobFailed = recentJob?.status === 'FAILED' && !activeJob && dismissedJobId !== recentJob.id;
+  const finished = recentJob?.status === 'COMPLETED' && !activeJob && dismissedJobId !== recentJob.id ? recentJob.result : null;
 
   return (
     <div className="space-y-4">
+      {finished && (
+        <ShortfallNotice made={finished.cardCount} requested={finished.requested} noun="card" onDismiss={() => setDismissedJobId(recentJob.id)} />
+      )}
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
@@ -673,7 +704,7 @@ export default function FlashcardsTab({ document }) {
           }}
         />
       ) : (
-        <Card className="p-5">
+        <Card className="p-5" data-tour="flash-generate">
           <div className="flex flex-wrap items-center gap-3">
             <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
               <Sparkles aria-hidden className="size-5" />
@@ -683,13 +714,8 @@ export default function FlashcardsTab({ document }) {
               <p className="text-sm text-slate-500">Cards are validated and saved into an editable deck you can review with spaced repetition.</p>
             </div>
             <div className="flex items-center gap-2">
-              <Select value={count} onChange={(e) => setCount(e.target.value)} className="w-28" aria-label="Number of cards">
-                <option value="8">8 cards</option>
-                <option value="12">12 cards</option>
-                <option value="16">16 cards</option>
-                <option value="24">24 cards</option>
-              </Select>
-              <Button onClick={() => generate.mutate()} loading={generate.isPending}>
+              <CountPicker value={count} onChange={setCount} limits={FLASHCARD_COUNT} label="Number of cards" />
+              <Button onClick={() => generate.mutate()} loading={generate.isPending} disabled={cardCount === null}>
                 {!generate.isPending && <Sparkles aria-hidden className="size-4" />}
                 {generate.isPending ? 'Starting…' : 'Generate deck'}
               </Button>
@@ -698,6 +724,7 @@ export default function FlashcardsTab({ document }) {
         </Card>
       )}
 
+      <div className="space-y-4" data-tour="flash-decks">
       {decksQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
       )}
@@ -710,8 +737,9 @@ export default function FlashcardsTab({ document }) {
         </Card>
       )}
       {decksQuery.status === 'success' && decksQuery.data.decks.map((deck) => (
-        <DeckPanel key={deck.id} deck={deck} />
+        <DeckPanel key={deck.id} deck={deck} defaultOpen={deck.id === openDeckId} defaultStudy={deck.id === openDeckId && studyNow} />
       ))}
+      </div>
     </div>
   );
 }

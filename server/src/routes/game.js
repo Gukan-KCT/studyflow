@@ -4,11 +4,11 @@ import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { badRequest, conflict, notFound } from '../errors.js';
 import { syncActivity } from '../services/game/activity.js';
-import { AVATARS, ITEM_BY_KEY, SLOTS } from '../services/game/catalog.js';
+import { AVATARS, ITEM_BY_KEY, SLOTS, onSale, ownsItem } from '../services/game/catalog.js';
 import { buildInsights, suggestBreakdown } from '../services/game/coach.js';
-import { finishFocus, focusOverview, publicSession, startFocus } from '../services/game/focus.js';
+import { FOCUS_TITLE_MAX, cleanFocusTitle, finishFocus, focusOverview, publicSession, startFocus } from '../services/game/focus.js';
 import { growthHistory } from '../services/game/growth.js';
-import { buildOverview, buildShop, publicProfile } from '../services/game/index.js';
+import { buildOverview, buildShop, ownership, publicProfile } from '../services/game/index.js';
 import { buildLeaderboard } from '../services/game/leaderboard.js';
 import { moveCoins, withProfile } from '../services/game/ledger.js';
 import { MISSIONS, bossOptions, startBoss } from '../services/game/missions.js';
@@ -64,6 +64,7 @@ gameRouter.post('/game/shop/buy', handle((req) => {
     const { userId } = profile;
     if (await tx.ownedItem.count({ where: { userId, itemKey: key } })) throw conflict('You already own this item');
     if (levelFor(profile.xp).level < item.minLevel) throw badRequest(`This item unlocks at level ${item.minLevel}`);
+    if (!onSale(item)) throw badRequest('This item is not available right now');
     if (profile.coins < item.price) throw badRequest(`You need ${item.price - profile.coins} more coins for this item`);
     await tx.ownedItem.create({ data: { userId, itemKey: key, price: item.price } });
     await moveCoins(tx, profile, { amount: -item.price, reason: 'PURCHASE', sourceKey: key });
@@ -77,11 +78,11 @@ gameRouter.patch('/game/equipped', handle((req) => {
   const choice = equippedSchema.parse(req.body ?? {});
   return withProfile(req.user.id, async (tx, profile) => {
     const { userId } = profile;
+    const own = await ownership(tx, profile);
     for (const [slot, id] of Object.entries(choice)) {
       const item = ITEM_BY_KEY.get(`${slot}:${id}`);
       if (!item) throw badRequest('Unknown item');
-      const owned = item.price === 0 || (await tx.ownedItem.count({ where: { userId, itemKey: item.key } })) > 0;
-      if (!owned) throw badRequest('You do not own this item yet');
+      if (!ownsItem(item, own)) throw badRequest(item.price > 0 ? 'You do not own this item yet' : 'This item is still locked');
     }
     Object.assign(profile, await tx.gameProfile.update({ where: { userId }, data: { equipped: { ...profile.equipped, ...choice } } }));
     return buildShop(tx, profile);
@@ -117,6 +118,9 @@ gameRouter.get('/game/focus', handle((req) => withProfile(req.user.id, (tx) => f
 gameRouter.post('/game/focus', handle(async (req) => {
   const data = z.object({
     taskId: z.string().uuid().nullish(),
+    // Anything the student is focusing on, in their own words
+    title: z.string().nullish().transform((v) => cleanFocusTitle(v))
+      .refine((v) => v == null || v.length <= FOCUS_TITLE_MAX, { message: `Keep the session name to ${FOCUS_TITLE_MAX} characters or fewer.` }),
     minutes: z.number().int().min(MIN_FOCUS_MINUTES).max(MAX_FOCUS_MINUTES),
   }).parse(req.body ?? {});
   return { session: publicSession(await withProfile(req.user.id, (tx, profile) => startFocus(tx, profile, data))), serverNow: new Date() };

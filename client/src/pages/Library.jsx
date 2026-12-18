@@ -253,7 +253,7 @@ export default function Library() {
       <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
         {/* Subjects sidebar */}
         <div className="lg:sticky lg:top-6 lg:self-start">
-          <Card className="p-3">
+          <Card className="p-3" data-tour="library-subjects">
             <div className="mb-2 flex items-center justify-between px-1">
               <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Subjects</h2>
               <button
@@ -282,7 +282,7 @@ export default function Library() {
               {activeSubject ? activeSubject.name : 'All documents'}
               <span className="ml-2 font-normal text-slate-400">{docs.length}</span>
             </h2>
-            <Button onClick={() => setUploadOpen(true)}>
+            <Button onClick={() => setUploadOpen(true)} data-tour="library-upload">
               <Upload aria-hidden className="size-4" /> Upload document
             </Button>
           </div>
@@ -295,7 +295,7 @@ export default function Library() {
           {documents.status === 'error' && <ErrorState error={documents.error} onRetry={documents.refetch} />}
           {documents.status === 'success' && (
             docs.length === 0 ? (
-              <Card>
+              <Card data-tour="library-docs">
                 <EmptyState
                   icon={Upload}
                   title={subjectFilter ? 'Nothing in this subject yet' : 'No documents yet'}
@@ -304,7 +304,7 @@ export default function Library() {
                 />
               </Card>
             ) : (
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 sm:grid-cols-2" data-tour="library-docs">
                 {docs.map((doc) => (
                   <DocumentCard key={doc.id} doc={doc} onDelete={() => setDeleteTarget(doc)} />
                 ))}

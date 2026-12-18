@@ -35,11 +35,6 @@ export const PAGES = [
     tabs: { content: 'Document', guide: 'Study Guide', summary: 'Summaries', flashcards: 'Flashcards', quiz: 'Quizzes', 'model-papers': 'Model Papers', tutor: 'AI Tutor' },
   },
   {
-    key: 'REVIEW', label: 'Review', path: '/review', match: /^\/review\/?$/,
-    about: 'Spaced-repetition review of flashcard decks: cards that are due come up, the student rates each one '
-      + '(Again, Hard, Good, Easy) and the next review date adapts. Decks are made from a document’s Flashcards tab.',
-  },
-  {
     key: 'PROGRESS', label: 'Progress', path: '/progress', match: /^\/progress\/?$/,
     about: 'Learning statistics: documents, decks, cards and quizzes, cards due, review streak, a 14-day Review activity chart '
       + 'and Recent quiz attempts with scores.',
@@ -63,7 +58,8 @@ export const HOW_TO = [
   'Rename the companion: My Tree → Collection → Companion → Name, then Save.',
   'Hide or show the companion: My Tree → Collection → Companion → “Keep … in the corner of every page” / “Show … next to my tree”.',
   'Add or complete a task: Dashboard → Study tasks, or My Tree → My tasks. Only completed tasks grow the tree.',
-  'Review flashcards: Review (or Dashboard → Start review). Make a deck first from a document’s Flashcards tab.',
+  'Review flashcards: open a document → Flashcards → Study deck; due cards come first, rated Again, Hard, Known or Easy, and the next review date adapts. '
+    + 'Dashboard → Start review opens the deck with the most cards due. Make a deck first from a document’s Flashcards tab.',
   'Take a quiz: open a document → Quizzes. Results show in Progress → Recent quiz attempts.',
   'Ask questions about a document’s content: open the document → AI Tutor.',
   'Set up AI: Settings → Active AI Model, choose a provider, model and API key, then Test connection.',
@@ -85,7 +81,7 @@ export function pageOf(path = '/', search = '') {
 /** The guide as compact text for the model. */
 export function guideText() {
   return [
-    'Pages (left sidebar: Dashboard, My Tree, Library, Review, Progress, Usage, Settings):',
+    'Pages (left sidebar: Dashboard, My Tree, Library, Progress, Usage, Settings):',
     ...PAGES.map((p) => `- ${p.label} (${p.path}): ${p.about}`),
     '',
     'How to:',

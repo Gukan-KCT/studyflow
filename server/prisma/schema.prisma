@@ -55,6 +55,8 @@ model User {
   name         String?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  // How far the first-run guide got, see services/onboarding.js. Null: never started.
+  onboarding   Json?
 
   settings     Settings?
   subjects     Subject[]

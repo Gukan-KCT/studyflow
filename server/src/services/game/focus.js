@@ -11,6 +11,15 @@ const CLOCK_TOLERANCE_MS = 2000;
 // Someone who finishes while the tab is closed can still collect it later.
 const COLLECT_WINDOW_MS = 2 * 60 * 60 * 1000;
 
+export const FOCUS_TITLE_MAX = 80;
+
+/** A session name as typed: one line, single spaces, no control characters; empty means none. */
+export function cleanFocusTitle(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return clean || null;
+}
+
 const endsAt = (s) => new Date(s.startedAt.getTime() + s.plannedMinutes * 60_000);
 
 export const publicSession = (s) => s && ({
@@ -27,7 +36,7 @@ async function activeSession(tx, userId) {
   return null;
 }
 
-export async function startFocus(tx, profile, { taskId, minutes }) {
+export async function startFocus(tx, profile, { taskId, title = null, minutes }) {
   const { userId } = profile;
   if (await activeSession(tx, userId)) throw badRequest('A focus session is already running.');
   let task = null;
@@ -36,7 +45,8 @@ export async function startFocus(tx, profile, { taskId, minutes }) {
     if (!task || task.userId !== userId) throw notFound('Task not found');
   }
   return tx.focusSession.create({
-    data: { userId, taskId: task?.id ?? null, taskTitle: task?.title ?? null, plannedMinutes: minutes, startedAt: new Date() },
+    // The student's own name for the session; else the linked task's title; else none (shown as "Focus time")
+    data: { userId, taskId: task?.id ?? null, taskTitle: cleanFocusTitle(title) ?? task?.title ?? null, plannedMinutes: minutes, startedAt: new Date() },
   });
 }
 
