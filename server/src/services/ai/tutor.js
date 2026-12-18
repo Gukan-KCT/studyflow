@@ -51,6 +51,11 @@ export function citedRefs(text) {
   return order;
 }
 
+/** The text without its citation tags: "Cells divide [S1, S2]." -> "Cells divide." */
+function withoutCitationTags(text) {
+  return String(text ?? '').replace(/\s*\[(?:[SW]\d+\s*[,;]?\s*)+\]/g, '');
+}
+
 /**
  * Answer a question grounded in the document via FTS retrieval.
  * Returns { answer, citations }. Document citations:
@@ -101,10 +106,19 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
   const webSources = webPages.map((p, i) => ({ ref: `W${i + 1}`, kind: 'web', title: p.title, url: p.url, snippet: p.extract }));
   const webContext = webSources.map((w) => `[${w.ref}] ${w.title} (Wikipedia)\n${w.snippet}`).join('\n\n---\n\n');
 
+  // Stored messages carry the MessageRole enum (USER / ASSISTANT); providers want lowercase roles.
+  // Earlier answers cite [S#] excerpts from their own turn, which this prompt does not contain,
+  // so those tags are removed. The conversation must open with the student.
   const recentHistory = history
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .map((m) => {
+      const role = typeof m?.role === 'string' ? m.role.toLowerCase() : '';
+      const content = typeof m?.content === 'string' ? m.content : '';
+      return { role, content: (role === 'assistant' ? withoutCitationTags(content) : content).trim() };
+    })
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content)
     .slice(-MAX_HISTORY_MESSAGES)
     .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
+  while (recentHistory[0]?.role === 'assistant') recentHistory.shift();
 
   const citationRules =
     'Cite with bracketed tags right after the sentence they support, e.g. [S1] or [S2, S3]; the app turns them into a source list. ' +
