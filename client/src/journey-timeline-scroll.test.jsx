@@ -74,4 +74,34 @@ describe('Learning journey scroll area', () => {
     await user.click(within(region).getByRole('button', { name: 'Show less' }));
     expect(entries(region)).toHaveLength(8);
   });
+
+  it('fits the scroll area to four activities once layout is known, and only four', () => {
+    // jsdom has no layout: model each collapsed card as 60px tall with 10px between cards
+    const props = ['offsetHeight', 'offsetTop', 'offsetParent'];
+    const saved = Object.fromEntries(props.map((p) => [p, Object.getOwnPropertyDescriptor(HTMLElement.prototype, p)]));
+    Object.defineProperty(HTMLElement.prototype, 'offsetParent', { configurable: true, get() { return this.parentElement; } });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get() { return this.tagName === 'LI' ? 60 : 0; } });
+    Object.defineProperty(HTMLElement.prototype, 'offsetTop', {
+      configurable: true,
+      get() {
+        if (this.tagName !== 'LI') return 0;
+        const all = [...this.closest('[role="region"]').querySelectorAll('ol > li')];
+        return all.indexOf(this) * 70;
+      },
+    });
+    try {
+      renderTimeline();
+      const region = screen.getByRole('region', { name: 'Learning journey activity' });
+      // 4th card ends at 3 × 70 + 60 = 270px; capped by the viewport on short screens
+      expect(region.style.maxHeight).toBe('min(270px, 75vh)');
+      expect(entries(region).length).toBeGreaterThan(4); // the rest of the history is still there to scroll to
+    } finally {
+      for (const p of props) Object.defineProperty(HTMLElement.prototype, p, saved[p]);
+    }
+  });
+
+  it('falls back to the responsive class height before layout is available', () => {
+    renderTimeline();
+    expect(screen.getByRole('region', { name: 'Learning journey activity' }).style.maxHeight).toBe('');
+  });
 });
