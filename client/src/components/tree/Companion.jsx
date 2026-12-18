@@ -2,7 +2,6 @@ import clsx from 'clsx';
 import { ACTION_MS } from '../sprig/behavior.js';
 import '../sprig/sprig.css';
 
-const BODY = { bud: '#9ad77f', sprite: '#7fcf9a', guardian: '#63b88f', elder: '#8fc7e8' };
 const SIZE = { bud: 0.8, sprite: 0.95, guardian: 1.12, elder: 1.22 };
 const INK = '#24324a';
 
@@ -48,26 +47,30 @@ function Arms({ action, color }) {
   return null;
 }
 
-/** A small helper that grows with the level. It may nap, but it is never sad. */
+/**
+ * A small helper that grows with the level. It may nap, but it is never sad.
+ * Its colours come from the active theme (sprig.css, .sg-skin).
+ */
 export default function Companion({ form, accessory, celebrating, transform, mood = 'happy', action = null, actionId = 0 }) {
-  const body = BODY[form] ?? BODY.bud;
+  const shape = SIZE[form] ? form : 'bud';
+  const body = 'var(--sg-body)';
   return (
-    <g transform={transform} aria-hidden data-mood={mood} data-action={action ?? undefined}>
+    <g transform={transform} aria-hidden data-mood={mood} data-action={action ?? undefined} className={`sg-skin sg-form-${shape}`}>
       <g transform={`scale(${SIZE[form] ?? 1})`}>
         <ellipse className="sg-shadow" cx="0" cy="1" rx="13" ry="3" fill="#000" opacity="0.14" />
         <g key={actionId} className={clsx('sg-body', action && `sg-a-${action}`)} style={action ? { animationDuration: `${ACTION_MS[action]}ms` } : undefined}>
           <g className={clsx('tr-companion', celebrating && 'tr-jump')}>
-            {form === 'elder' && <circle cx="0" cy="-17" r="25" fill="#fff6c8" opacity="0.4" className="tr-twinkle" />}
-            {(form === 'guardian' || form === 'elder') && <><path d="M-12 -18C-28 -30 -30 -12 -13 -8Z" fill={body} opacity="0.75" /><path d="M12 -18C28 -30 30 -12 13 -8Z" fill={body} opacity="0.75" /></>}
+            {form === 'elder' && <circle cx="0" cy="-17" r="25" fill="var(--sg-glow)" opacity="0.4" className="tr-twinkle" />}
+            {(form === 'guardian' || form === 'elder') && <><path d="M-12 -18C-28 -30 -30 -12 -13 -8Z" fill="var(--sg-wing)" opacity="0.8" /><path d="M12 -18C28 -30 30 -12 13 -8Z" fill="var(--sg-wing)" opacity="0.8" /></>}
             <Arms action={action} color={body} />
-            <path d="M0 -33C14 -33 16 -18 15 -10C14 -1 8 0 0 0S-14 -1 -15 -10C-16 -18 -14 -33 0 -33Z" fill={body} />
+            <path d="M0 -33C14 -33 16 -18 15 -10C14 -1 8 0 0 0S-14 -1 -15 -10C-16 -18 -14 -33 0 -33Z" fill={body} stroke="var(--sg-line)" strokeWidth="0.9" strokeOpacity="0.55" />
             <ellipse cx="0" cy="-8" rx="8.5" ry="6.5" fill="#fff" opacity="0.4" />
             {accessory !== 'hat' && accessory !== 'crown' && (
-              <g className="sg-leaf"><path d="M0 -32C-2 -40 -9 -42 -13 -40C-11 -34 -5 -31 0 -32Z" fill="#4fa05e" />{form !== 'bud' && <path d="M0 -32C2 -41 9 -44 14 -41C11 -35 6 -31 0 -32Z" fill="#6dbd72" />}</g>
+              <g className="sg-leaf"><path d="M0 -32C-2 -40 -9 -42 -13 -40C-11 -34 -5 -31 0 -32Z" fill="var(--sg-leaf)" />{form !== 'bud' && <path d="M0 -32C2 -41 9 -44 14 -41C11 -35 6 -31 0 -32Z" fill="var(--sg-leaf-2)" />}</g>
             )}
             <g className="sg-face">
               <Face mood={mood} />
-              <circle cx="-9" cy="-15.5" r="2" fill="#ff9d9d" opacity={mood === 'joy' ? 0.9 : 0.6} /><circle cx="9" cy="-15.5" r="2" fill="#ff9d9d" opacity={mood === 'joy' ? 0.9 : 0.6} />
+              <circle cx="-9" cy="-15.5" r="2" fill="var(--sg-cheek)" opacity={mood === 'joy' ? 0.9 : 0.6} /><circle cx="9" cy="-15.5" r="2" fill="var(--sg-cheek)" opacity={mood === 'joy' ? 0.9 : 0.6} />
             </g>
             <Accessory kind={accessory} />
           </g>

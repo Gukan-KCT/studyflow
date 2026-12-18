@@ -1,10 +1,10 @@
 import { useId, useState } from 'react';
 import clsx from 'clsx';
-import { Lock } from 'lucide-react';
+import { Lock, MessageCircle } from 'lucide-react';
 import { api } from '../../api.js';
 import { Button, Input, Modal } from '../ui.jsx';
 import LiveCompanion from '../sprig/LiveCompanion.jsx';
-import { setRoams, useRoams } from '../sprig/store.js';
+import { openChat, setFloating, tellSprig, useFloating } from '../sprig/store.js';
 import TreeScene from './TreeScene.jsx';
 import { CoinAmount, Load, Problem, Section } from './common.jsx';
 import { formatDate, useGameAction, useShop } from './useGame.js';
@@ -19,15 +19,15 @@ function CompanionSettings({ overview }) {
   const id = useId();
   const [name, setName] = useState(profile.companionName);
   const save = useGameAction((body) => api.patch('/game/profile', body));
-  const roams = useRoams();
+  const floating = useFloating();
   const changed = name.trim() && name.trim() !== profile.companionName;
   return (
     <Section title="Companion" description={companion.next ? `Grows into “${companion.next.name}” at level ${companion.next.level}` : 'Fully evolved'}>
-      <div className="flex items-center gap-4">
-        <svg viewBox="-34 -56 68 64" className={clsx('size-24 shrink-0 rounded-xl bg-emerald-50', !profile.companionEnabled && 'opacity-40')} role="img" aria-label={`${profile.companionName}, ${companion.formName}`}>
+      <div className="flex flex-wrap items-center gap-4">
+        <svg viewBox="-34 -56 68 64" className="size-24 shrink-0 rounded-xl bg-indigo-50" role="img" aria-label={`${profile.companionName}, ${companion.formName}`}>
           <LiveCompanion form={companion.form} accessory={equipped.accessory} />
         </svg>
-        <form className="min-w-0 flex-1" onSubmit={(e) => { e.preventDefault(); save.mutate({ companionName: name.trim() }); }}>
+        <form className="min-w-[12rem] flex-1" onSubmit={(e) => { e.preventDefault(); save.mutate({ companionName: name.trim() }); }}>
           <label htmlFor={id} className="mb-1 block text-xs font-medium text-slate-700">Name</label>
           <div className="flex gap-2">
             <Input id={id} value={name} maxLength={24} required onChange={(e) => setName(e.target.value)} />
@@ -35,14 +35,22 @@ function CompanionSettings({ overview }) {
           </div>
           <label className="mt-3 flex items-center gap-2 text-sm text-slate-700">
             <input type="checkbox" checked={profile.companionEnabled} disabled={save.isPending} onChange={(e) => save.mutate({ companionEnabled: e.target.checked })} />
-            Show {profile.companionName}
+            Show {profile.companionName} next to my tree
           </label>
           <label className="mt-1.5 flex items-center gap-2 text-sm text-slate-700">
-            <input type="checkbox" checked={profile.companionEnabled && roams} disabled={!profile.companionEnabled} onChange={(e) => setRoams(e.target.checked)} />
-            Let {profile.companionName} wander around StudyFlow
+            <input type="checkbox" checked={floating} onChange={(e) => setFloating(e.target.checked)} />
+            Keep {profile.companionName} in the corner of every page
           </label>
         </form>
       </div>
+      <div className="mt-3">
+        <Button size="sm" onClick={() => { tellSprig('open'); openChat(); }}>
+          <MessageCircle aria-hidden className="size-4" />Chat with {profile.companionName}
+        </Button>
+      </div>
+      <p className="mt-2 text-xs text-slate-500">
+        Click {profile.companionName} in the corner to ask about your tasks, documents, progress or where to find anything. Drag it around for fun; it always floats back to its corner.
+      </p>
       <Problem error={save.error} />
     </Section>
   );
