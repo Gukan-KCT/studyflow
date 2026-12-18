@@ -321,39 +321,19 @@ describe('Study Guide Test Yourself — Multi-Tier Escalation & Recovery', () =>
 describe('Study Guide Test Yourself — Resumption of Failed 24CSI024_UNIT 3 Guide', () => {
   it('preserves existing COMPLETED sections and executes only the failed Test Yourself section', async () => {
     // Setup state matching document 24CSI024_UNIT 3:
-    // Sections 0-3 are COMPLETED with full content, Test Yourself is FAILED
-    store.sections.set('big-idea', {
-      key: 'big-idea',
-      title: 'The Big Idea',
-      idx: 0,
-      status: 'COMPLETED',
-      content: 'The Big Idea of this document centers on trees as a core non-linear data structure.',
-    });
-    store.sections.set('must-remember', {
-      key: 'must-remember',
-      title: 'Must Remember',
-      idx: 1,
-      status: 'COMPLETED',
-      content: '1. A tree is a non-linear data structure with hierarchical node ordering.',
-    });
-    store.sections.set('compare', {
-      key: 'compare',
-      title: 'Compare & Contrast',
-      idx: 2,
-      status: 'COMPLETED',
-      content: '| Binary Tree | BST |\n| --- | --- |\n| Unordered | Ordered |',
-    });
-    store.sections.set('traps', {
-      key: 'traps',
-      title: 'Traps',
-      idx: 3,
-      status: 'COMPLETED',
-      content: '1. A binary tree is not automatically a binary search tree.',
-    });
+    // Every written section is COMPLETED with full content, Practice Questions is FAILED
+    const done = (key, title, idx, content) => store.sections.set(key, { key, title, idx, status: 'COMPLETED', content });
+    done('overview', 'Topic Overview', 0, 'This document centers on trees as a core non-linear data structure.');
+    done('core-concepts', 'Core Concepts', 1, '1. A tree is a non-linear data structure with hierarchical node ordering.');
+    done('definitions', 'Key Definitions', 2, '| Term | Definition |\n| --- | --- |\n| Binary tree | Each node has at most two children |');
+    done('formulas', 'Formulas & Syntax', 3, 'Search in a binary search tree takes O(h) time.');
+    done('compare', 'Comparisons', 4, '| Binary Tree | BST |\n| --- | --- |\n| Unordered | Ordered |');
+    done('exam-focus', 'Exam Focus & Common Mistakes', 5, '1. A binary tree is not automatically a binary search tree.');
+    done('quick-revision', 'Quick Revision', 6, '- **Tree**: hierarchical, non-linear.');
     store.sections.set('test-yourself', {
       key: 'test-yourself',
-      title: 'Test Yourself',
-      idx: 4,
+      title: 'Practice Questions',
+      idx: 7,
       status: 'FAILED',
       errorMessage:
         'OpenAI-compatible provider spent its output-token budget on reasoning without producing visible text — raise the token budget or reduce item count',
@@ -422,10 +402,10 @@ describe('Study Guide Test Yourself — Resumption of Failed 24CSI024_UNIT 3 Gui
     expect(calledPrompts[0]).toContain('retrieval-practice questions');
 
     // 3. Completed sections remain preserved and unchanged
-    expect(store.sections.get('big-idea')?.content).toContain('centers on trees');
-    expect(store.sections.get('must-remember')?.content).toContain('hierarchical node ordering');
+    expect(store.sections.get('overview')?.content).toContain('centers on trees');
+    expect(store.sections.get('core-concepts')?.content).toContain('hierarchical node ordering');
     expect(store.sections.get('compare')?.content).toContain('Binary Tree | BST');
-    expect(store.sections.get('traps')?.content).toContain('not automatically a binary search tree');
+    expect(store.sections.get('exam-focus')?.content).toContain('not automatically a binary search tree');
 
     // 4. Test Yourself is now COMPLETED with clean questions
     expect(store.sections.get('test-yourself')?.status).toBe('COMPLETED');
@@ -434,9 +414,10 @@ describe('Study Guide Test Yourself — Resumption of Failed 24CSI024_UNIT 3 Gui
     expect(store.questions[0].idx).toBe(0);
     expect(store.questions[4].idx).toBe(4);
 
-    // 5. Timing reflects 4 reused sections and 1 newly generated section
-    const reusedCount = result.timing.sections.filter((s) => s.reused).length;
-    expect(reusedCount).toBe(4);
+    // 5. Timing reflects the reused written sections and 1 newly generated section
+    //    (no formulas/code in this source, so Formulas & Syntax is not planned)
+    const reused = result.timing.sections.filter((s) => s.reused).map((s) => s.key);
+    expect(reused).toEqual(['overview', 'core-concepts', 'definitions', 'compare', 'exam-focus', 'quick-revision']);
     const newSection = result.timing.sections.find((s) => !s.reused);
     expect(newSection?.key).toBe('test-yourself');
   });

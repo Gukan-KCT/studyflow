@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import clsx from 'clsx';
 import {
@@ -199,6 +199,8 @@ const PAGE = 8;
 export default function JourneyTimeline({ events, windowDays }) {
   const [filter, setFilter] = useState('all');
   const [limit, setLimit] = useState(PAGE);
+  const scrollRef = useRef(null);
+  const sentinelRef = useRef(null);
   const now = Date.now();
 
   const filtered = useMemo(
@@ -215,6 +217,30 @@ export default function JourneyTimeline({ events, windowDays }) {
     }
     return out;
   }, [shown]);
+
+  const hasMore = filtered.length > limit;
+
+  // The activity list scrolls inside the panel. Older entries are rendered a
+  // page at a time as the reader nears the end of the list, so the full
+  // history is never put on screen at once.
+  useEffect(() => {
+    const root = scrollRef.current;
+    const sentinel = sentinelRef.current;
+    if (!hasMore || !root || !sentinel || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setLimit((l) => l + PAGE);
+      },
+      { root, rootMargin: '0px 0px 160px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, limit, filter]);
+
+  const showLess = () => {
+    setLimit(PAGE);
+    scrollRef.current?.scrollTo?.({ top: 0 });
+  };
 
   if (events.length === 0) {
     return (
@@ -238,7 +264,7 @@ export default function JourneyTimeline({ events, windowDays }) {
             key={f.value}
             type="button"
             aria-pressed={filter === f.value}
-            onClick={() => { setFilter(f.value); setLimit(PAGE); }}
+            onClick={() => { setFilter(f.value); setLimit(PAGE); scrollRef.current?.scrollTo?.({ top: 0 }); }}
             className={clsx(
               'rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
               filter === f.value
@@ -251,6 +277,18 @@ export default function JourneyTimeline({ events, windowDays }) {
         ))}
       </div>
 
+      {/* The one scroll area of the panel: the title and filters above stay put.
+          Height follows the viewport with a usable minimum; the negative
+          margins give node glows and card shadows room without clipping.
+          overscroll-y-auto keeps native scroll chaining: once the list reaches
+          its top or bottom, the wheel, trackpad or touch scroll carries on
+          with the Dashboard page (no wheel handlers, no scroll lock). */}
+      <div
+        ref={scrollRef}
+        role="region"
+        aria-label="Learning journey activity"
+        className="-mb-1 -ml-2.5 -mr-3 max-h-[clamp(18rem,60vh,34rem)] overflow-y-auto overflow-x-hidden overscroll-y-auto pb-1 pl-2.5 pr-3 pt-1"
+      >
       {filtered.length === 0 ? (
         <p className="py-8 text-center text-sm text-slate-500">No activity of this kind in the last {windowDays} days.</p>
       ) : (
@@ -273,9 +311,9 @@ export default function JourneyTimeline({ events, windowDays }) {
         </div>
       )}
 
-      {(filtered.length > limit || limit > PAGE) && (
-        <div className="mt-4 flex gap-4 pl-11">
-          {filtered.length > limit && (
+      {(hasMore || limit > PAGE) && (
+        <div ref={sentinelRef} className="mt-4 flex gap-4 pl-11">
+          {hasMore && (
             <button
               type="button"
               onClick={() => setLimit((l) => l + PAGE)}
@@ -287,7 +325,7 @@ export default function JourneyTimeline({ events, windowDays }) {
           {limit > PAGE && (
             <button
               type="button"
-              onClick={() => setLimit(PAGE)}
+              onClick={showLess}
               className="text-xs font-medium text-slate-500 hover:text-slate-700"
             >
               Show less
@@ -295,6 +333,7 @@ export default function JourneyTimeline({ events, windowDays }) {
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

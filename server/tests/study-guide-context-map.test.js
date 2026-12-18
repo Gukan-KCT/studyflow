@@ -43,8 +43,8 @@ describe('Study Guide Context Mapping & Prompt Conciseness Suite', () => {
     expect(headingsSummary.length).toBeLessThan(1000);
     expect(headingsSummary).toContain('Module 1');
 
-    // 2. All 5 sections receive bounded context subsets, NEVER the full 50k chars
-    const sectionKeys = ['big-idea', 'must-remember', 'compare', 'traps', 'test-yourself'];
+    // 2. Every section receives a bounded context subset, NEVER the full 50k chars
+    const sectionKeys = ['overview', 'core-concepts', 'definitions', 'formulas', 'compare', 'exam-focus', 'quick-revision', 'test-yourself'];
     for (const key of sectionKeys) {
       const chunks = sectionChunks[key];
       expect(Array.isArray(chunks)).toBe(true);
@@ -72,10 +72,12 @@ describe('Study Guide Context Mapping & Prompt Conciseness Suite', () => {
   });
 
   it('enforces concise output bounds in section prompts to prevent verbose model generation', () => {
-    expect(SECTION_PROMPTS['big-idea']).toMatch(/200-350 words/i);
-    expect(SECTION_PROMPTS['must-remember']).toMatch(/250-400 words/i);
-    expect(SECTION_PROMPTS['compare']).toMatch(/4-6 rows|150-300 words/i);
-    expect(SECTION_PROMPTS['traps']).toMatch(/150-250 words/i);
+    expect(SECTION_PROMPTS['overview']).toMatch(/120-250 words/i);
+    expect(SECTION_PROMPTS['core-concepts']).toMatch(/450-1100 words/i);
+    expect(SECTION_PROMPTS['definitions']).toMatch(/6-12 most important terms/i);
+    expect(SECTION_PROMPTS['compare']).toMatch(/3-6 rows/i);
+    expect(SECTION_PROMPTS['exam-focus']).toMatch(/200-400 words/i);
+    expect(SECTION_PROMPTS['quick-revision']).toMatch(/10-15 terse bullets/i);
   });
 });
 
