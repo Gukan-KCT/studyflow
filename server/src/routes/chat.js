@@ -101,12 +101,15 @@ chatRouter.post('/chat/messages', aiLimiter, async (req, res, next) => {
       });
     }
 
-    const priorMessages = await prisma.chatMessage.findMany({
-      where: { sessionId: session.id },
-      orderBy: { createdAt: 'asc' },
-      select: { role: true, content: true },
-      take: 8,
-    });
+    // The latest turns of the conversation, oldest first
+    const priorMessages = (
+      await prisma.chatMessage.findMany({
+        where: { sessionId: session.id },
+        orderBy: { createdAt: 'desc' },
+        select: { role: true, content: true },
+        take: 8,
+      })
+    ).reverse();
 
     userMessage = await prisma.chatMessage.create({
       data: { sessionId: session.id, userId: req.user.id, role: 'USER', content: data.question },
