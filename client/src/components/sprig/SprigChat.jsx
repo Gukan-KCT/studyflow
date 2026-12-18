@@ -6,6 +6,7 @@ import { api } from '../../api.js';
 import { useTheme } from '../../theme/ThemeContext.jsx';
 import MarkdownLite from '../MarkdownLite.jsx';
 import LiveCompanion from './LiveCompanion.jsx';
+import MiniCompanion, { useChatMood } from './MiniCompanion.jsx';
 import { suggestionsFor } from './behavior.js';
 import { addMessage, clearChat, getChat, removeMessage, setPending, tellSprig, useChat } from './store.js';
 
@@ -56,6 +57,7 @@ export default function SprigChat({ name, level, formName, form, equipped = {}, 
   const stick = useRef(true);
   const inputId = useId();
   const titleId = useId();
+  const mood = useChatMood({ text, pending: chat.pending, messages: chat.messages, error: chat.error });
 
   useEffect(() => { input.current?.focus(); }, []);
 
@@ -151,13 +153,16 @@ export default function SprigChat({ name, level, formName, form, equipped = {}, 
 
       <form className="flex shrink-0 items-end gap-2 border-t border-slate-200 p-2.5" onSubmit={(e) => { e.preventDefault(); send(); }}>
         <label htmlFor={inputId} className="sr-only">Message {name}</label>
-        <textarea
-          id={inputId} ref={input} rows={1} value={text} maxLength={1000}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
-          placeholder={`Ask ${name}…`}
-          className="max-h-24 min-h-9 flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-        />
+        <div className="sg-input">
+          <MiniCompanion mood={mood} />
+          <textarea
+            id={inputId} ref={input} rows={1} value={text} maxLength={1000}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+            placeholder={`Ask ${name}…`}
+            className="max-h-24 min-h-9 w-full flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+          />
+        </div>
         <button type="submit" disabled={chat.pending || !text.trim()} aria-label="Send" className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50">
           {chat.pending ? <Loader2 aria-hidden className="size-4 animate-spin" /> : <Send aria-hidden className="size-4" />}
         </button>

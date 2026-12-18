@@ -17,10 +17,15 @@
  *                      │ cut short (land): RETURNING from where it is; grab: DRAGGING
  *   DRAGGING ──release, dragged sideways (glide)──▶ RELEASED, leaning harder on its way home
  *
+ * "Home" is where Sprig rests: normally its corner { 0, 0 }; while the chat is open, a
+ * spot standing on the chat's top edge (setHome). Every way home above ends there, so
+ * a drag, a flight or a short walk along the edge all land it back on its perch.
+ *
  * Pure functions with no DOM, so the motion can be tested frame by frame.
  */
 
 import { PHASE, flightAt, planFlight } from './flights.js';
+import { FIRST_HOP_MS, HOP, hopAt, hopPause } from './hop.js';
 
 export const STATE = { IDLE: 'idle', DRAGGING: 'dragging', RELEASED: 'released', RETURNING: 'returning', SETTLING: 'settling', FLYING: 'flying' };
 
@@ -54,6 +59,7 @@ const MAX_TILT = 6; // degrees
 const GLIDE_TILT = 11; // degrees, gliding home after a sideways drag
 const SETTLE_MAX_MS = 1800;
 const FLIGHT_SETTLE_MS = 350;
+const STAND_MS = 360; // floating fades into standing (and back) this fast
 const CANOPY_FOLD_MS = 280; // a canopy left open by a grab or a cut-short flight folds this fast
 const THRUST_FADE_MS = 220; // and the jetpack's flames die away this fast
 const MAX_DRIFT = 24; // px Sprig may slide on after a throw
@@ -70,6 +76,9 @@ export function createMotion(now = 0) {
   return {
     state: STATE.IDLE, since: now, now,
     p: { x: 0, y: 0 }, v: { x: 0, y: 0 }, target: { x: 0, y: 0 },
+    home: { x: 0, y: 0 }, // where it rests: its corner, or its perch on the open chat
+    standing: false, // on a perch: it stands on the edge instead of floating
+    stand: 0, // 0 floating … 1 standing, eased
     float: 1, // 0..1, how much idle floating is mixed in
     tilt: 0,
     path: null, // the way home: start, bend control point, sideways direction, duration
@@ -81,6 +90,10 @@ export function createMotion(now = 0) {
     sway: 0,
     thrust: 0, // the jetpack's flames, 0 off … 1 full
     scale: { x: 1, y: 1 },
+    hop: null, // a hop on the spot in progress (hop.js): { start, height }
+    hopNow: null, // that hop right now: { phase, y, sx, sy }
+    hopNext: now + FIRST_HOP_MS, // when the next hop may start
+    rng: Math.random,
   };
 }
 
@@ -89,7 +102,53 @@ export function pose(m, reduced = false) {
   if (reduced) return { x: m.p.x, y: m.p.y, r: 0 };
   const w = smooth(m.float);
   const f = idlePose(m.now);
-  return { x: m.p.x + f.x * w, y: m.p.y + f.y * w, r: m.tilt + f.r * w };
+  // Standing on a perch it keeps its feet on the edge: no bobbing, just a little sway
+  const s = smooth(m.stand ?? 0);
+  // A hop is drawn on top of where it rests and never moves it: it always comes down where it took off
+  const hop = m.hopNow?.y ?? 0;
+  return { x: m.p.x + f.x * w * (1 - s), y: m.p.y + f.y * w * (1 - s) + hop, r: m.tilt + f.r * w * (1 - 0.6 * s) };
+}
+
+/** The hop's phase right now: RESTING unless a hop is under way. */
+export const hopPhase = (m) => m.hopNow?.phase ?? HOP.RESTING;
+
+export function stopHop(m, now) {
+  m.hop = null;
+  m.hopNow = null;
+  m.hopNext = Math.max(m.hopNext ?? 0, now + FIRST_HOP_MS); // and a moment's rest before the next one
+}
+
+/**
+ * Hops now and then while it rests (`allowed`: nothing else going on, motion allowed).
+ * Anything else, a drag, a flight, the way home, a reaction, stops the hop at once.
+ */
+function stepHop(m, now, allowed, height) {
+  if (!allowed || m.state !== STATE.IDLE) { stopHop(m, now); return; }
+  if (!m.hop && now >= m.hopNext) m.hop = { start: now, height };
+  if (!m.hop) return;
+  const h = hopAt(now - m.hop.start, m.hop.height);
+  if (h.done) {
+    m.hop = null;
+    m.hopNow = null;
+    m.hopNext = now + hopPause(m.rng);
+  } else m.hopNow = h;
+}
+
+/**
+ * Move where Sprig rests (`home`, px offsets from its corner) and head there now
+ * if it is resting or on its way home: the chat opened (its perch on the chat's
+ * top edge), it walks along the edge, or the chat closed (back to { 0, 0 }).
+ * `standing`: it stands on the spot rather than floating. A drag in progress is
+ * left alone (letting go goes to the new home); a flight glides there instead.
+ */
+export function setHome(m, home, { standing = false, reduced = false } = {}) {
+  m.home = { x: home.x, y: home.y };
+  m.standing = standing;
+  if (m.state === STATE.FLYING) {
+    land(m);
+    return;
+  }
+  if ([STATE.IDLE, STATE.SETTLING, STATE.RETURNING, STATE.RELEASED].includes(m.state)) startReturn(m, reduced);
 }
 
 const enter = (m, state) => { m.state = state; m.since = m.now; };
@@ -101,6 +160,7 @@ const enter = (m, state) => { m.state = state; m.since = m.now; };
  */
 export function grab(m, reduced = false) {
   const at = pose(m, reduced);
+  stopHop(m, m.now); // picked up mid-hop: from exactly where it is drawn
   m.flight = null; // a flight ends here; the canopy folds and the flames die away on their own
   m.afterFlight = false;
   m.glide = null;
@@ -151,7 +211,7 @@ export function fly(m, mode, { size, bounds = null }, reduced = false) {
   m.p = { x: at.x, y: at.y };
   m.float = 0;
   m.glide = null;
-  m.flight = planFlight(mode, m.p, { size, bounds });
+  m.flight = planFlight(mode, m.p, { size, bounds, home: m.home });
   m.flightPhase = m.flight.phases[0][0];
   enter(m, STATE.FLYING);
   return true;
@@ -173,8 +233,9 @@ export function flightPhase(m) {
   return PHASE.IDLE;
 }
 
+/** Head home from where it is. The path is planned around home: S is where it starts, from there. */
 function startReturn(m, reduced) {
-  const S = { ...m.p };
+  const S = { x: m.p.x - m.home.x, y: m.p.y - m.home.y };
   const dist = Math.hypot(S.x, S.y);
   enter(m, STATE.RETURNING);
   if (dist < 1) {
@@ -218,7 +279,7 @@ function spring(m, { k, zeta }, dt) {
  * Advance to `now` (ms). `bounds` keeps the drawn position inside the window:
  * { minX, minY, maxX, maxY }. Returns the pose to draw and the state.
  */
-export function step(m, now, { reduced = false, bounds = null } = {}) {
+export function step(m, now, { reduced = false, bounds = null, hop = false, hopHeight = 14 } = {}) {
   const dtMs = clamp(now - m.now, 0, 100); // a slow device keeps real speed; a hidden tab never makes it leap
   m.now = now;
   const sinceMs = now - m.since;
@@ -230,7 +291,7 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     if (m.state === STATE.DRAGGING) m.p = { ...m.target };
     else if (m.state === STATE.RETURNING && m.path) {
       const u = Math.min(1, sinceMs / m.path.ms);
-      m.p = { x: m.path.S.x * (1 - u), y: m.path.S.y * (1 - u) };
+      m.p = { x: m.home.x + m.path.S.x * (1 - u), y: m.home.y + m.path.S.y * (1 - u) };
       if (u >= 1) finish(m);
     } else if (m.state !== STATE.IDLE) finish(m);
     m.v = { x: 0, y: 0 };
@@ -238,7 +299,8 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     m.sway = 0;
     m.thrust = 0;
     m.scale = { x: 1, y: 1 };
-    return { ...pose(m, true), state: m.state, mode: null, flight: flightPhase(m), canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1 };
+    stopHop(m, now); // no hopping under reduced motion
+    return { ...pose(m, true), state: m.state, mode: null, flight: flightPhase(m), canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1, hop: HOP.RESTING };
   }
 
   // A flight is drawn from its own timeline; the spring takes over once it lands
@@ -247,9 +309,9 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     if (j.done) {
       m.flight = null;
       m.afterFlight = true;
-      m.p = { x: 0, y: 0 };
+      m.p = { ...m.home };
       m.v = { x: 0, y: 0 };
-      m.target = { x: 0, y: 0 };
+      m.target = { ...m.home };
       enter(m, STATE.SETTLING);
     } else {
       // Keep its speed, so a grab or a cut-short flight carries on smoothly
@@ -261,6 +323,7 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
       m.sway = j.sway;
       m.thrust = j.thrust;
       m.scale = { x: j.sx, y: j.sy };
+      stopHop(m, now);
       const at = pose(m);
       if (bounds) {
         at.x = clamp(at.x, bounds.minX, bounds.maxX);
@@ -268,7 +331,7 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
       }
       return {
         ...at, state: m.state, mode: m.flight.mode, flight: m.flightPhase,
-        canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y,
+        canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y, hop: HOP.RESTING,
       };
     }
   }
@@ -277,15 +340,16 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
   if (m.state === STATE.RELEASED && sinceMs >= HOLD_MS) startReturn(m, false);
   if (m.state === STATE.RETURNING && m.path) {
     const u = Math.min(1, (now - m.since) / m.path.ms);
-    m.target = guideAt(m.path, u);
+    const g = guideAt(m.path, u);
+    m.target = { x: m.home.x + g.x, y: m.home.y + g.y };
     if (u >= 1) {
-      m.target = { x: 0, y: 0 };
+      m.target = { ...m.home };
       enter(m, STATE.SETTLING);
     }
   }
   if (m.state === STATE.SETTLING) {
-    m.target = { x: 0, y: 0 };
-    const still = Math.hypot(m.p.x, m.p.y) < 0.25 && Math.hypot(m.v.x, m.v.y) < 5;
+    m.target = { ...m.home };
+    const still = Math.hypot(m.p.x - m.home.x, m.p.y - m.home.y) < 0.25 && Math.hypot(m.v.x, m.v.y) < 5;
     // After a flight it lingers a moment while its usual float fades back in
     const waited = !m.afterFlight || now - m.since >= FLIGHT_SETTLE_MS;
     if ((still && waited) || now - m.since > SETTLE_MAX_MS) finish(m);
@@ -304,6 +368,9 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
 
   // Floating fades back in after a release, and stays through the way home and into idle
   if (m.state !== STATE.DRAGGING) m.float = Math.min(1, m.float + dtMs / FLOAT_IN_MS);
+  // Lands on its feet on a perch: the bobbing fades out as it arrives, and back in when it leaves
+  const standNow = m.standing && (m.state === STATE.IDLE || m.state === STATE.SETTLING);
+  m.stand = clamp((m.stand ?? 0) + (standNow ? 1 : -1) * (dtMs / STAND_MS), 0, 1);
   // Out of a flight the canopy folds away, the flames die and any squash eases off, whatever happened
   const ease = 1 - Math.exp(-dtMs / 90);
   m.canopy = Math.max(0, m.canopy - dtMs / CANOPY_FOLD_MS);
@@ -316,6 +383,7 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
   const lean = m.state === STATE.IDLE ? 0
     : gliding ? clamp(m.v.x * 0.016, -GLIDE_TILT, GLIDE_TILT) : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
   m.tilt += (lean - m.tilt) * (1 - Math.exp(-dtMs / TILT_MS));
+  stepHop(m, now, hop, hopHeight);
 
   const at = pose(m);
   if (bounds) {
@@ -324,15 +392,16 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
   }
   return {
     ...at, state: m.state, mode: null, flight: flightPhase(m), glide: gliding ? m.glide : null,
-    canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y,
+    canopy: m.canopy, sway: m.sway, thrust: m.thrust,
+    sx: m.scale.x * (m.hopNow?.sx ?? 1), sy: m.scale.y * (m.hopNow?.sy ?? 1), hop: hopPhase(m),
   };
 }
 
 /** Home: the last fraction of a pixel is dropped (invisible) and floating carries on. */
 function finish(m) {
-  m.p = { x: 0, y: 0 };
+  m.p = { ...m.home };
   m.v = { x: 0, y: 0 };
-  m.target = { x: 0, y: 0 };
+  m.target = { ...m.home };
   m.path = null;
   m.flight = null;
   m.afterFlight = false;

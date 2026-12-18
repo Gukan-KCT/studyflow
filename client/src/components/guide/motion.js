@@ -1,4 +1,4 @@
-import { STATE, pose, step } from '../sprig/motion.js';
+import { STATE, pose, step, stopHop } from '../sprig/motion.js';
 
 /**
  * The guide's moves, on top of Sprig's own spring model (sprig/motion.js).
@@ -67,8 +67,9 @@ function spring(m, { k, zeta }, dtMs) {
  * One frame. Like Sprig's `step`, plus `arrived`: true on the frame a walk ends
  * (beside the section, or close enough to home that Sprig's settling takes over).
  */
-export function stepWithGuide(m, now, { reduced = false, bounds = null } = {}) {
-  if (!isGuided(m)) return { ...step(m, now, { reduced, bounds }), arrived: false };
+export function stepWithGuide(m, now, { reduced = false, bounds = null, ...rest } = {}) {
+  if (!isGuided(m)) return { ...step(m, now, { reduced, bounds, ...rest }), arrived: false };
+  stopHop(m, now); // the guide's walks and perches come first
   const dtMs = clamp(now - m.now, 0, 100);
   m.now = now;
   let arrived = false;

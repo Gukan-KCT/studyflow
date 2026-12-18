@@ -447,6 +447,61 @@ describe('flying home in the app', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   }, 20_000);
 
+  it('when the browser refuses pointer capture, the drag follows the pointer anyway and the parachute and jetpack still fly', async () => {
+    open();
+    await screen.findByTestId('sprig');
+    const refuse = vi.fn(() => { throw new DOMException('No active pointer with the given id is found.', 'NotFoundError'); });
+    const el = sprite();
+    el.setPointerCapture = refuse;
+    const errors = [];
+    const onError = (ev) => errors.push(ev.error ?? ev.message);
+    window.addEventListener('error', onError);
+    // Up, with the moves arriving on the window: the pointer left the small sprite
+    fireEvent.pointerDown(el, { clientX: 1000, clientY: 700, button: 0, pointerId: 11 });
+    for (let i = 1; i <= 5; i += 1) {
+      fireEvent.pointerMove(window, { clientX: 1000 - 4 * i, clientY: 700 - 18 * i, pointerId: 11 });
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    fireEvent.pointerUp(window, { clientX: 980, clientY: 610, pointerId: 11 });
+    expect(refuse).toHaveBeenCalled();
+    await waitFor(() => expect(dock()).toHaveAttribute('data-flight', 'parachute'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await watch(homeAgain);
+    // Down by a finger, same refusal
+    fireEvent.pointerDown(el, { clientX: 1000, clientY: 700, button: 0, pointerId: 12, pointerType: 'touch' });
+    for (let i = 1; i <= 5; i += 1) {
+      fireEvent.pointerMove(window, { clientX: 1000, clientY: 700 + 14 * i, pointerId: 12, pointerType: 'touch' });
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    fireEvent.pointerUp(window, { clientX: 1000, clientY: 770, pointerId: 12, pointerType: 'touch' });
+    await waitFor(() => expect(dock()).toHaveAttribute('data-flight', 'jetpack'));
+    await watch(homeAgain);
+    window.removeEventListener('error', onError);
+    expect(errors).toEqual([]);
+    // A click still opens the chat, and nothing is left listening on the window
+    fireEvent.pointerDown(el, { clientX: 1000, clientY: 700, button: 0, pointerId: 13 });
+    fireEvent.pointerUp(window, { clientX: 1001, clientY: 700, pointerId: 13 });
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    fireEvent.pointerMove(window, { clientX: 600, clientY: 300, pointerId: 13 });
+    expect(dock().dataset.state).not.toBe('dragging');
+  }, 30_000);
+
+  it('if the browser takes the pointer away mid-drag, it lets go instead of hanging in the air', async () => {
+    open();
+    await screen.findByTestId('sprig');
+    const el = sprite();
+    fireEvent.pointerDown(el, { clientX: 1000, clientY: 700, button: 0, pointerId: 21 });
+    for (let i = 1; i <= 5; i += 1) {
+      fireEvent.pointerMove(el, { clientX: 1000, clientY: 700 - 16 * i, pointerId: 21 });
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await waitFor(() => expect(dock().dataset.state).toBe('dragging'));
+    fireEvent(el, Object.assign(new Event('lostpointercapture', { bubbles: true }), { pointerId: 21 }));
+    await waitFor(() => expect(dock()).toHaveAttribute('data-flight', 'parachute'));
+    await watch(homeAgain);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  }, 20_000);
+
   it('dragged left or right: it glides home leaning, with speed lines, and no parachute or jetpack', async () => {
     open();
     await screen.findByTestId('sprig');

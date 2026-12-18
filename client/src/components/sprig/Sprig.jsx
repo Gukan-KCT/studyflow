@@ -8,7 +8,9 @@ import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
   ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import { STATE, boundsFor, createMotion, dragTo, flightPhase, fly, grab, land, release } from './motion.js';
+import { STATE, boundsFor, createMotion, dragTo, flightPhase, fly, grab, land, release, setHome } from './motion.js';
+import { HOP, hopHeight } from './hop.js';
+import { PERCH_ALONG, nextStroll, perchSpot, strollTo } from './perch.js';
 import { PERCHED, WALKING, perchAt, stepWithGuide, walkTo } from '../guide/motion.js';
 import { useTour } from '../guide/useTour.js';
 import TourOverlay from '../guide/TourOverlay.jsx';
@@ -208,6 +210,9 @@ function Stage({ overview, tasks, user }) {
   const relax = useRef(() => {});
   relax.current = () => { if (!busy.current) set({ mood: moodFor({ tasks: state.current.tasks }) }); };
   const trip = useRef(null); // the guide's walk under way: { to, home, done: [resolve] }
+  // Hops now and then only while nothing else is going on: no reaction, dance, tour or hand on it
+  const calm = useRef(true);
+  const hopShown = useRef(HOP.RESTING);
 
   useEffect(() => {
     let id = 0;
@@ -220,9 +225,20 @@ function Stage({ overview, tasks, user }) {
       const { view: v, size: s, gap: g } = limits.current;
       // The guide's walk reports no flight: it is drawn at rest, canopy folded, flames off, no squash
       const at = {
-        flight: PHASE.IDLE, mode: null, glide: null, canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1,
-        ...stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) }),
+        flight: PHASE.IDLE, mode: null, glide: null, canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1, hop: HOP.RESTING,
+        ...stepWithGuide(m, now, {
+          reduced,
+          bounds: boundsFor(v, { size: s, gap: g }),
+          hop: !reduced && calm.current && !busy.current && !press.current,
+          hopHeight: hopHeight(s),
+        }),
       };
+      if (at.hop !== hopShown.current && mover.current) {
+        hopShown.current = at.hop;
+        const dockEl = mover.current.closest('.sg-dock');
+        if (at.hop === HOP.RESTING) dockEl?.removeAttribute('data-hop');
+        else dockEl?.setAttribute('data-hop', at.hop);
+      }
       if (at.state !== before) {
         shown.current = at.state;
         setPhase(at.state);
@@ -335,6 +351,7 @@ function Stage({ overview, tasks, user }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [set, showPhase]);
   const tour = useTour({ user, view, size, gap, reduced, chatOpen: chat.open, avatar });
+  calm.current = !tour.running && !look.action && !look.bubble;
 
   /* ── Click or drag ── */
   const press = useRef(null);
@@ -347,12 +364,42 @@ function Stage({ overview, tasks, user }) {
       return;
     }
     e.preventDefault(); // no text selection, no page drag, no scroll on touch
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId };
+    press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId, last: { x: e.clientX, y: e.clientY } };
+    // Capture keeps the drag going when the pointer leaves the small sprite. Some pens,
+    // touch screens and very quick taps refuse it (the pointer is already gone): then
+    // follow the pointer on the window instead, so the drag, and the parachute or
+    // jetpack after it, still work.
+    let captured = false;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      captured = e.currentTarget.hasPointerCapture?.(e.pointerId) ?? true;
+    } catch {
+      captured = false;
+    }
+    if (!captured) followOnWindow(e.pointerId);
   };
+  const unfollow = useRef(null);
+  const followOnWindow = (id) => {
+    unfollow.current?.();
+    const move = (ev) => { if (ev.pointerId === id) handlers.current.move(ev); };
+    const up = (ev) => { if (ev.pointerId === id) { handlers.current.up(ev); stop(); } };
+    const cancel = (ev) => { if (ev.pointerId === id) { handlers.current.cancel(ev); stop(); } };
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      unfollow.current = null;
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+    unfollow.current = stop;
+  };
+  useEffect(() => () => unfollow.current?.(), []);
   const onPointerMove = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
+    p.last = { x: e.clientX, y: e.clientY };
     const dx = e.clientX - p.x;
     const dy = e.clientY - p.y;
     if (!p.moved && !isDrag(dx, dy)) return; // a small wobble of the finger is still a click
@@ -396,6 +443,21 @@ function Stage({ overview, tasks, user }) {
     press.current = null;
     if (moved) letGo();
   };
+  /**
+   * The browser took the pointer away mid-drag (an alert, a gesture, the window
+   * losing focus) and no pointerup will come: let go from where it was last
+   * dragged, so it never stays stuck in the air. After a normal pointerup the
+   * press is already over and this does nothing.
+   */
+  const onLostPointerCapture = (e) => {
+    const p = press.current;
+    if (!p || p.id !== e.pointerId || unfollow.current) return;
+    press.current = null;
+    if (p.moved) letGo(dragDirection(p.last.x - p.x, p.last.y - p.y));
+  };
+  // The window listeners call the handlers of the latest render
+  const handlers = useRef(null);
+  handlers.current = { move: onPointerMove, up: onPointerUp, cancel: onPointerCancel };
   const onKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -409,6 +471,64 @@ function Stage({ overview, tasks, user }) {
   useEffect(() => {
     if (chat.open) land(motion.current);
   }, [chat.open]);
+
+  /* ── With the chat open it stands on the chat's top edge (perch.js), strolls along it now and then and peeks over ── */
+  const along = useRef(PERCH_ALONG);
+  const [perched, setPerched] = useState(false);
+  const perchOn = chat.open && !tour.running; // the guide's walks come first
+  useEffect(() => {
+    const m = motion.current;
+    if (!perchOn) {
+      along.current = PERCH_ALONG;
+      if (m.home.x || m.home.y || m.standing) setHome(m, { x: 0, y: 0 }, { reduced }); // back to its corner
+      setPerched(false);
+      return undefined;
+    }
+    const chatBox = () => document.querySelector('[data-testid="sprig-chat"]');
+    const place = () => {
+      const el = chatBox();
+      const { view: v, size: s, gap: g } = limits.current;
+      const spot = el ? perchSpot(el.getBoundingClientRect(), v, { size: s, gap: g }, along.current) : null;
+      const to = spot ?? { x: 0, y: 0 }; // no room above the chat: it stays in its corner
+      const mm = motion.current;
+      if (Math.hypot(to.x - mm.home.x, to.y - mm.home.y) >= 1 || mm.standing !== Boolean(spot)) {
+        setHome(mm, to, { standing: Boolean(spot), reduced });
+      }
+      setPerched(Boolean(spot));
+    };
+    place();
+    const settled = setTimeout(place, 260); // again once the chat has finished sliding in
+    const el = chatBox();
+    const watcher = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null;
+    watcher?.observe(el);
+    window.addEventListener('resize', place);
+    let stroll;
+    const plan = () => {
+      stroll = setTimeout(() => {
+        const mm = motion.current;
+        // Only while it stands there with nothing else going on
+        if (mm.state === STATE.IDLE && mm.standing && !busy.current && !press.current && !document.hidden) {
+          if (Math.random() < 0.35) {
+            setLook((v) => ({ ...v, action: 'peek', actionId: Date.now() })); // a look over the edge
+            after(ACTION_MS.peek, () => setLook((v) => (v.action === 'peek' ? { ...v, action: null } : v)));
+          } else {
+            along.current = strollTo(along.current);
+            place();
+          }
+        }
+        plan();
+      }, nextStroll());
+    };
+    if (!reduced) plan();
+    return () => {
+      clearTimeout(settled);
+      clearTimeout(stroll);
+      watcher?.disconnect();
+      window.removeEventListener('resize', place);
+    };
+    // `after` only uses refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [perchOn, reduced]);
 
   // Leave room under the page content, so the last buttons can scroll clear of Sprig
   useEffect(() => {
@@ -429,6 +549,7 @@ function Stage({ overview, tasks, user }) {
     <div
       className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase}
       data-flight={flying ? fx.mode ?? undefined : undefined} data-flight-phase={flying ? fx.flight : undefined} data-glide={fx.glide ?? undefined}
+      data-perch={perched ? 'chat' : undefined}
       style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig"
     >
         <div ref={mover} className="sg-mover">
@@ -446,6 +567,7 @@ function Stage({ overview, tasks, user }) {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerCancel}
+            onLostPointerCapture={onLostPointerCapture}
             onKeyDown={onKeyDown}
           >
             {/* The 32-pixel art drawn at a whole number of screen pixels per art pixel, so it stays sharp */}
@@ -521,7 +643,7 @@ export default function Sprig() {
       {chat.open && (
         <SprigChat
           name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form} equipped={data.equipped}
-          right={gap} bottom={gap + (floating ? size : MINI) + 12} onClose={close}
+          right={gap} bottom={floating ? gap : gap + MINI + 12} onClose={close}
         />
       )}
       {floating

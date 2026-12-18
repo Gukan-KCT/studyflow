@@ -1,27 +1,11 @@
 import { useState } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
-import { ArrowRight, GraduationCap, Loader2, ShieldCheck, Sparkles } from 'lucide-react';
+import { ArrowRight, GraduationCap, Loader2, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
 import StudyOrbit from '../components/auth/StudyOrbit.jsx';
 import FeatureShowcase from '../components/auth/FeatureShowcase.jsx';
 import { AUTH_CSS } from '../components/auth/authStyles.js';
-
-const darkInput =
-  'h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 text-sm text-white placeholder:text-slate-500 ' +
-  'transition-colors focus:border-[#b5d77a]/70 focus:bg-white/[0.06] focus:outline-none focus:ring-2 focus:ring-[#b5d77a]/20';
-
-function DarkField({ label, hint, required, children }) {
-  return (
-    <label className="block">
-      <span className="mb-1.5 flex items-baseline gap-1 text-[13px] font-medium text-slate-300">
-        {label}
-        {required && <span className="text-[#b5d77a]">*</span>}
-      </span>
-      {children}
-      {hint && <span className="mt-1 block text-xs text-slate-500">{hint}</span>}
-    </label>
-  );
-}
+import { DarkField, darkInput } from '../components/auth/AuthControls.jsx';
 
 const HIGHLIGHTS = [
   { value: 'PDF · DOCX · PPTX', label: 'documents you already have' },
@@ -83,9 +67,6 @@ export default function AuthPage() {
             <h1 className="text-lg font-bold tracking-tight">StudyFlow</h1>
           </div>
           <nav className="flex items-center gap-2">
-            <a href="#sf-features-title" className="hidden rounded-lg px-3 py-2 text-sm text-slate-300 transition-colors hover:text-white sm:block">
-              Features
-            </a>
             <button
               type="button"
               onClick={() => switchMode('login')}
@@ -108,10 +89,6 @@ export default function AuthPage() {
       <main className="relative z-10">
         <div className="mx-auto grid max-w-6xl items-center gap-10 px-5 pb-10 pt-10 sm:px-8 lg:grid-cols-[1.05fr_1fr] lg:pt-16">
           <div className="order-2 lg:order-1">
-            <span className="sf-enter mb-5 inline-flex items-center gap-2 rounded-full border border-[#b5d77a]/30 bg-[#b5d77a]/10 px-3 py-1 text-xs font-medium text-[#dcebc0]">
-              <Sparkles aria-hidden className="size-3.5" />
-              Your personal AI study workspace
-            </span>
             <h2 className="sf-enter text-4xl font-extrabold leading-[1.05] tracking-tight sm:text-5xl lg:text-6xl" style={{ animationDelay: '80ms' }}>
               Turn your notes into <span className="sf-gradient-text">a study plan that works</span>
             </h2>

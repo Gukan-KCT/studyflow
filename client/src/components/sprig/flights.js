@@ -10,7 +10,8 @@
  *
  * Positions are px offsets from the corner (negative y is up), like every
  * other movement in motion.js. Each flight starts where Sprig was let go and
- * ends at exactly { 0, 0 }, so nothing is left over to drift.
+ * ends at exactly its resting spot (`home`: the corner { 0, 0 }, or its perch
+ * on the open chat's top edge), so nothing is left over to drift.
  * Pure functions, so every frame can be tested.
  */
 
@@ -70,11 +71,13 @@ function plan(f) {
  * window's edges as offsets (motion.js boundsFor); the flight is planned so
  * the canopy or the flames stay inside them.
  */
-export function planFlight(mode, from, { size, bounds }) {
-  const minY = bounds ? bounds.minY : -Infinity;
-  const maxX = bounds ? bounds.maxX : Infinity;
-  const maxY = bounds ? bounds.maxY : Infinity;
-  const f = { mode, from: { ...from }, size };
+export function planFlight(mode, at, { size, bounds, home = { x: 0, y: 0 } }) {
+  // Planned around its resting spot: positions below are measured from there
+  const from = { x: at.x - home.x, y: at.y - home.y };
+  const minY = bounds ? bounds.minY - home.y : -Infinity;
+  const maxX = bounds ? bounds.maxX - home.x : Infinity;
+  const maxY = bounds ? bounds.maxY - home.y : Infinity;
+  const f = { mode, from, size, home: { ...home } };
   if (mode === MODE.PARACHUTE) {
     // The canopy needs room above Sprig: if it was let go near the top, it drops a little while the canopy opens
     f.open = { x: from.x, y: Math.max(from.y, minY + size * CANOPY_RISE) };
@@ -176,5 +179,6 @@ export function flightAt(f, ms) {
     }
   }
   const done = name === PHASE.RETURNING;
-  return { phase: name, ...(done ? REST : p), done };
+  const q = done ? REST : p;
+  return { phase: name, ...q, x: q.x + f.home.x, y: q.y + f.home.y, done };
 }

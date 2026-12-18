@@ -3,7 +3,7 @@
 /** How long each action plays, in ms. The CSS reads the same number. */
 export const ACTION_MS = {
   jump: 900, spin: 950, wave: 1900, wobble: 1000, stretch: 1900, look: 2400, hop: 700, nod: 650, dance: 1800,
-  point: 4200, cheer: 2000, celebrate: 2900, evolve: 3400,
+  point: 4200, cheer: 2000, celebrate: 2900, evolve: 3400, peek: 1700,
 };
 
 /**
