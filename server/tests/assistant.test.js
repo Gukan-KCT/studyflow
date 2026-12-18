@@ -45,9 +45,12 @@ describe('Companion assistant — the app guide', () => {
     expect(pageOf('/tree', '?tab=tasks')).toMatchObject({ key: 'TREE', tab: 'My tasks' });
     expect(pageOf('/documents/abc', '?tab=flashcards')).toMatchObject({ key: 'DOCUMENT', documentId: 'abc', tab: 'Flashcards' });
     expect(pageOf('/library/abc', '')).toMatchObject({ key: 'DOCUMENT', documentId: 'abc' });
-    for (const p of ['/library', '/review', '/progress', '/usage', '/settings']) expect(pageOf(p, '').key).not.toBe('OTHER');
+    for (const p of ['/library', '/progress', '/usage', '/settings']) expect(pageOf(p, '').key).not.toBe('OTHER');
     expect(pageOf('/somewhere', '').key).toBe('OTHER');
-    expect(PAGES.map((p) => p.key)).toEqual(expect.arrayContaining(['DASHBOARD', 'TREE', 'LIBRARY', 'DOCUMENT', 'REVIEW', 'PROGRESS', 'USAGE', 'SETTINGS']));
+    expect(PAGES.map((p) => p.key)).toEqual(expect.arrayContaining(['DASHBOARD', 'TREE', 'LIBRARY', 'DOCUMENT', 'PROGRESS', 'USAGE', 'SETTINGS']));
+    // There is no separate Review page any more: flashcards are studied in a document's Flashcards tab
+    expect(PAGES.map((p) => p.key)).not.toContain('REVIEW');
+    expect(guideText()).not.toMatch(/sidebar: [^)]*Review/);
   });
 
   it('explains how to do things with the real labels, compactly', () => {

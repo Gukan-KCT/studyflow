@@ -226,7 +226,7 @@ export default function ModelPapersTab({ document: doc }) {
       )}
 
       {/* ── PART 1: SAMPLE QUESTION PAPERS LIBRARY (SOURCE B) ───────────────── */}
-      <Card className="p-6">
+      <Card className="p-6" data-tour="papers-samples">
         <div className="flex flex-wrap items-start justify-between gap-4 mb-4 border-b border-slate-100 pb-4">
           <div>
             <div className="flex items-center gap-2">
@@ -364,7 +364,7 @@ export default function ModelPapersTab({ document: doc }) {
       </Card>
 
       {/* ── PART 2: EXAMINATION BLUEPRINT & PATTERN ─────────────────────────── */}
-      <Card className="p-6">
+      <Card className="p-6" data-tour="papers-blueprint">
         <div className="flex flex-wrap items-start justify-between gap-4 mb-4 border-b border-slate-100 pb-4">
           <div>
             <div className="flex items-center gap-2">
@@ -503,7 +503,7 @@ export default function ModelPapersTab({ document: doc }) {
       </Card>
 
       {/* ── PART 3: GENERATED MODEL QUESTION PAPERS (SOURCE A) ──────────────── */}
-      <Card className="p-6">
+      <Card className="p-6" data-tour="papers-generated">
         <div className="flex flex-wrap items-start justify-between gap-4 mb-4 border-b border-slate-100 pb-4">
           <div>
             <div className="flex items-center gap-2">

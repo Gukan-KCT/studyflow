@@ -52,7 +52,7 @@ export function finishedTasks(before, after) {
 export const moodFor = ({ tasks }) => (tasks && tasks.length > 0 && !tasks.some((t) => t.status === 'PENDING') ? 'relaxed' : 'happy');
 
 /** Pages where the student reads or answers. */
-export const isStudyPage = (path) => path === '/review' || /^\/(library|documents)\/[^/]+/.test(path);
+export const isStudyPage = (path) => /^\/(library|documents)\/[^/]+/.test(path);
 
 const pick = (list, rng) => list[Math.min(list.length - 1, Math.floor(rng() * list.length))];
 /** A random entry that differs from the last one, so nothing repeats back to back. */
@@ -90,7 +90,6 @@ export function clampOffset({ x, y }, view, { size, gap }, margin = 6) {
 const PAGE_LABELS = [
   [/^\/(library|documents)\/[^/]+/, 'DOCUMENT', 'Document'],
   [/^\/library\/?$/, 'LIBRARY', 'Library'],
-  [/^\/review\/?$/, 'REVIEW', 'Review'],
   [/^\/progress\/?$/, 'PROGRESS', 'Progress'],
   [/^\/usage\/?$/, 'USAGE', 'Usage'],
   [/^\/settings\/?$/, 'SETTINGS', 'Settings'],
@@ -109,7 +108,6 @@ export function suggestionsFor(pathname) {
   const first = {
     DOCUMENT: 'What can I do with this document?',
     LIBRARY: 'Are all my documents processed?',
-    REVIEW: 'How does Review work?',
     PROGRESS: 'How am I doing?',
     USAGE: 'How much AI have I used this month?',
     SETTINGS: 'How do I change my theme?',

@@ -1,15 +1,13 @@
 import { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
 import { AuthProvider, useAuth } from './auth.jsx';
-import { api } from './api.js';
 import AppLayout from './components/AppLayout.jsx';
 import { PageLoader } from './components/ui.jsx';
 import AuthPage from './pages/AuthPage.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Library from './pages/Library.jsx';
 import DocumentPage from './pages/DocumentPage.jsx';
-import Review from './pages/Review.jsx';
+import DueFlashcards from './pages/DueFlashcards.jsx';
 import Progress from './pages/Progress.jsx';
 import Usage from './pages/Usage.jsx';
 import Settings from './pages/Settings.jsx';
@@ -28,12 +26,7 @@ function RequireAuth({ children }) {
 }
 
 function Shell() {
-  const { data: due } = useQuery({
-    queryKey: ['due-count'],
-    queryFn: () => api.get('/decks/due/count'),
-    refetchInterval: 60_000,
-  });
-  return <AppLayout dueCount={due?.count ?? 0} />;
+  return <AppLayout />;
 }
 
 export default function App() {
@@ -49,7 +42,9 @@ export default function App() {
           <Route path="/library" element={<Library />} />
           <Route path="/library/:documentId" element={<DocumentPage />} />
           <Route path="/documents/:documentId" element={<DocumentPage />} />
-          <Route path="/review" element={<Review />} />
+          <Route path="/flashcards/due" element={<DueFlashcards />} />
+          {/* The separate Review page is gone: old links and bookmarks open the due flashcards */}
+          <Route path="/review" element={<DueFlashcards />} />
           <Route path="/progress" element={<Progress />} />
           <Route path="/usage" element={<Usage />} />
           <Route path="/settings" element={<Settings />} />

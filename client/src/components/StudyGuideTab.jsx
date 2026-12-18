@@ -300,7 +300,7 @@ export default function StudyGuideTab({ document }) {
   return (
     <div>
       {/* Header */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3" data-tour="guide-header">
         <button onClick={() => navigate('/library')} className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-indigo-600">
           <ArrowLeft aria-hidden className="size-4" /> Back
         </button>
@@ -340,7 +340,7 @@ export default function StudyGuideTab({ document }) {
 
       {/* No guide yet: generation entry point */}
       {noGuide && (
-        <Card className="flex flex-col items-center gap-3 p-10 text-center">
+        <Card className="flex flex-col items-center gap-3 p-10 text-center" data-tour="guide-body">
           <div className="grid size-12 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
             <Sparkles aria-hidden className="size-6" />
           </div>
@@ -358,7 +358,7 @@ export default function StudyGuideTab({ document }) {
 
       {/* Guide with progressive layout */}
       {guide && (
-        <div className="grid gap-6 lg:grid-cols-[230px_1fr]">
+        <div className="grid gap-6 lg:grid-cols-[230px_1fr]" data-tour="guide-body">
           {/* Contents — sidebar on desktop, collapsible on mobile */}
           <Card className="h-fit p-3 lg:sticky lg:top-24">
             <h3 className="mb-2 px-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Contents</h3>

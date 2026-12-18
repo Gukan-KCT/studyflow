@@ -99,7 +99,7 @@ async function executeJob(job, signal) {
         signal,
         jobId,
       });
-      result = { deckId: deck.id, cardCount: deck.cards?.length ?? 0 };
+      result = { deckId: deck.id, cardCount: deck.cards?.length ?? 0, requested: deck.requested ?? null };
       timing = {
         ...deck.timing,
         queueWaitMs,
@@ -115,7 +115,7 @@ async function executeJob(job, signal) {
         signal,
         jobId,
       });
-      result = { quizId: quiz.id, questionCount: quiz.questions?.length ?? 0 };
+      result = { quizId: quiz.id, questionCount: quiz.questions?.length ?? 0, requested: quiz.requested ?? null };
       timing = {
         ...quiz.timing,
         queueWaitMs,

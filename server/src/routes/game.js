@@ -6,7 +6,7 @@ import { badRequest, conflict, notFound } from '../errors.js';
 import { syncActivity } from '../services/game/activity.js';
 import { AVATARS, ITEM_BY_KEY, SLOTS, onSale, ownsItem } from '../services/game/catalog.js';
 import { buildInsights, suggestBreakdown } from '../services/game/coach.js';
-import { finishFocus, focusOverview, publicSession, startFocus } from '../services/game/focus.js';
+import { FOCUS_TITLE_MAX, cleanFocusTitle, finishFocus, focusOverview, publicSession, startFocus } from '../services/game/focus.js';
 import { growthHistory } from '../services/game/growth.js';
 import { buildOverview, buildShop, ownership, publicProfile } from '../services/game/index.js';
 import { buildLeaderboard } from '../services/game/leaderboard.js';
@@ -118,6 +118,9 @@ gameRouter.get('/game/focus', handle((req) => withProfile(req.user.id, (tx) => f
 gameRouter.post('/game/focus', handle(async (req) => {
   const data = z.object({
     taskId: z.string().uuid().nullish(),
+    // Anything the student is focusing on, in their own words
+    title: z.string().nullish().transform((v) => cleanFocusTitle(v))
+      .refine((v) => v == null || v.length <= FOCUS_TITLE_MAX, { message: `Keep the session name to ${FOCUS_TITLE_MAX} characters or fewer.` }),
     minutes: z.number().int().min(MIN_FOCUS_MINUTES).max(MAX_FOCUS_MINUTES),
   }).parse(req.body ?? {});
   return { session: publicSession(await withProfile(req.user.id, (tx, profile) => startFocus(tx, profile, data))), serverNow: new Date() };

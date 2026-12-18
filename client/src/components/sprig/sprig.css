@@ -39,7 +39,7 @@
 .sg-sprite:focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 3px; }
 /* Lifted a little while held; the shadow eases back down on the way home */
 .sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.05); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.28)); }
-.sg-return .sg-sprite, .sg-jump .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
+.sg-return .sg-sprite, .sg-jump .sg-sprite, .sg-travel .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
 /* The parachute jump (parachute.js): squashed from the feet, the canopy never takes a click */
 .sg-squash { transform-box: fill-box; transform-origin: 50% 100%; }
 .sg-chute { pointer-events: none; }

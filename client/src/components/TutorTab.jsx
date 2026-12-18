@@ -412,7 +412,7 @@ export default function TutorTab({ document, onJumpToPage }) {
   return (
     <Card className="flex h-[calc(100vh-330px)] min-h-[520px] flex-col overflow-hidden !p-0">
       {/* Session bar */}
-      <div className="flex items-center gap-2 border-b border-slate-100 px-4 py-2.5">
+      <div className="flex items-center gap-2 border-b border-slate-100 px-4 py-2.5" data-tour="tutor-sessions">
         <MessageSquareText aria-hidden className="size-4 text-indigo-500" />
         <span className="text-sm font-semibold text-slate-700">AI Tutor</span>
         <Badge tone="slate">grounded in this document</Badge>
@@ -449,7 +449,7 @@ export default function TutorTab({ document, onJumpToPage }) {
       </div>
 
       {/* Messages */}
-      <div ref={scrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-slate-50/60 px-4 py-4">
+      <div ref={scrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-slate-50/60 px-4 py-4" data-tour="tutor-messages">
         {messages.length === 0 && !isSending && (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <div className="rounded-full bg-indigo-50 p-3 text-indigo-400">
@@ -501,7 +501,7 @@ export default function TutorTab({ document, onJumpToPage }) {
       </div>
 
       {/* Composer */}
-      <form onSubmit={submit} className="border-t border-slate-100 bg-white p-3">
+      <form onSubmit={submit} className="border-t border-slate-100 bg-white p-3" data-tour="tutor-ask">
         {error && (
           <div role="alert" className="mb-2 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
             {error}

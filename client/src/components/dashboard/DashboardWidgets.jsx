@@ -7,9 +7,9 @@ import { CountUp } from './motion.jsx';
 /* Dashboard-only building blocks. They reuse the shared Card but add no
    styles to it, so other pages are unaffected. */
 
-export function Panel({ title, description, action, className, children, style }) {
+export function Panel({ title, description, action, className, children, style, tour }) {
   return (
-    <Card className={clsx('sfd-enter flex flex-col', className)} style={style}>
+    <Card className={clsx('sfd-enter flex flex-col', className)} style={style} data-tour={tour}>
       <div className="flex items-start justify-between gap-3 px-5 pb-1 pt-5">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
@@ -65,7 +65,7 @@ export function Overview({ overview }) {
   const avg = overview.avgScore;
   return (
     <section aria-label="Learning overview" className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-4">
-      <Metric to="/review" icon={Brain} label="Due for review" value={overview.dueCount} emphasis={overview.dueCount > 0}
+      <Metric to="/flashcards/due" icon={Brain} label="Due for review" value={overview.dueCount} emphasis={overview.dueCount > 0}
         detail={`${overview.cards} ${plural(overview.cards, 'card')} in ${overview.decks} ${plural(overview.decks, 'deck')}`} />
       <Metric to="/progress" icon={Flame} label="Review streak" value={overview.streak} suffix={` ${plural(overview.streak, 'day')}`}
         detail={`${reviews14} ${plural(reviews14, 'review')} in 14 days`} />

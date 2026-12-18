@@ -45,13 +45,13 @@ export default function Progress() {
       description="Your study activity and performance"
       actions={
         d.dueCount > 0 && (
-          <Link to="/review">
+          <Link to="/flashcards/due">
             <Button><Brain aria-hidden className="size-4" /> Review {d.dueCount} due cards</Button>
           </Link>
         )
       }
     >
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4" data-tour="progress-stats">
         <StatCard icon={Flame} label="Review streak" value={`${d.streak} day${d.streak === 1 ? '' : 's'}`} sub={`${d.totalReviews} total reviews`} tone="amber" />
         <StatCard icon={FileText} label="Documents" value={d.documents.total} sub={`${d.documents.ready} ready${d.documents.failed ? ` · ${d.documents.failed} failed` : ''}`} />
         <StatCard icon={Layers} label="Flashcards" value={d.cards} sub={`${d.decks} deck${d.decks === 1 ? '' : 's'} · ${d.dueCount} due`} tone="green" />
@@ -59,7 +59,7 @@ export default function Progress() {
       </div>
 
       {/* 14-day activity */}
-      <Card className="mt-6">
+      <Card className="mt-6" data-tour="progress-activity">
         <CardHeader title="Review activity" description="Flashcard reviews per day, last 14 days" />
         <div className="px-5 pb-5 pt-3">
           <div className="flex h-32 items-end gap-1.5" role="img" aria-label="Daily review counts for the last 14 days">
@@ -81,7 +81,7 @@ export default function Progress() {
       </Card>
 
       {/* Recent quiz attempts */}
-      <Card className="mt-6">
+      <Card className="mt-6" data-tour="progress-attempts">
         <CardHeader
           title="Recent quiz attempts"
           description="Your latest saved scores"

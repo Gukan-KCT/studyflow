@@ -5,12 +5,13 @@ import { prisma } from '../lib/prisma.js';
 import { config } from '../config.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { uploadLimiter } from '../middleware/rateLimit.js';
-import { notFound, badRequest, payloadTooLarge } from '../errors.js';
+import { notFound, badRequest, payloadTooLarge, unprocessable } from '../errors.js';
 import { storage, generateStorageKey } from '../services/storage.js';
 import { detectKind, SUPPORTED_EXTENSIONS, MIME_BY_EXT, EXT_BY_MIME } from '../services/extract/index.js';
 import { queueDocumentProcessing, reprocessDocument } from '../services/documents.js';
 import { prepareDocumentMarkdown } from '../services/markdownPrep.js';
 import { purgeOcrCache, hashBytes } from '../services/ocr/index.js';
+import { previewKind, slidesInfo, slidePage, docxPage } from '../services/preview/index.js';
 
 export const documentsRouter = Router();
 documentsRouter.use(attachUser, requireAuth);
@@ -277,19 +278,124 @@ documentsRouter.post('/documents/:id/reprocess', async (req, res, next) => {
   }
 });
 
-/** Authenticated file download/stream (owner-scoped, storage-provider independent). */
+/** One byte range from a Range header ("bytes=a-b", "bytes=a-", "bytes=-n"), or null for the whole file. */
+export function parseByteRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header ?? '').trim());
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  let start;
+  let end;
+  if (m[1] === '') {
+    start = Math.max(0, size - Number(m[2]));
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  }
+  if (start > end || start >= size) return { unsatisfiable: true };
+  return { start, end };
+}
+
+/**
+ * Authenticated file download/stream (owner-scoped, storage-provider independent).
+ * Answers byte ranges, so the PDF viewer fetches only the pages being read;
+ * ?download=1 saves the file instead of opening it.
+ */
 documentsRouter.get('/documents/:id/file', async (req, res, next) => {
   try {
     const doc = await findOwnedDocument(req);
     const buffer = await storage.get(doc.storageKey);
     res.setHeader('Content-Type', doc.mimeType);
-    res.setHeader('Content-Length', buffer.length);
     res.setHeader(
       'Content-Disposition',
-      `inline; filename*=UTF-8''${encodeURIComponent(doc.originalFilename)}`
+      `${req.query.download === '1' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(doc.originalFilename)}`
     );
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.send(buffer);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, no-cache');
+    const range = req.headers.range ? parseByteRange(req.headers.range, buffer.length) : null;
+    if (range?.unsatisfiable) {
+      res.setHeader('Content-Range', `bytes */${buffer.length}`);
+      return res.status(416).end();
+    }
+    if (range) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${buffer.length}`);
+      res.setHeader('Content-Length', range.end - range.start + 1);
+      return res.end(buffer.subarray(range.start, range.end + 1));
+    }
+    res.setHeader('Content-Length', buffer.length);
+    res.end(buffer);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Previews are pages built from the user's own file: they may hold only inline
+// styles and data: pictures, and run in a sandbox even if opened directly.
+const PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox allow-popups allow-popups-to-escape-sandbox";
+
+function sendPreviewPage(res, html) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Security-Policy', PREVIEW_CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.send(html);
+}
+
+const previewFailed = (doc) =>
+  unprocessable(`This ${String(doc.fileExt).toUpperCase()} file can't be previewed here. Download it to open it in its own app.`);
+
+/** How the original file can be shown: its kind, and a deck's slide count and size. */
+documentsRouter.get('/documents/:id/preview', async (req, res, next) => {
+  try {
+    const doc = await findOwnedDocument(req);
+    const kind = previewKind(doc.fileExt);
+    if (kind !== 'slides') return res.json({ kind });
+    try {
+      res.json({ kind, ...(await slidesInfo(doc, () => storage.get(doc.storageKey))) });
+    } catch (err) {
+      if (err?.code === 'ENOENT') throw err;
+      res.json({ kind: 'none', reason: previewFailed(doc).message });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** One slide of a PowerPoint deck, drawn as it looks. */
+documentsRouter.get('/documents/:id/preview/slides/:n', async (req, res, next) => {
+  try {
+    const doc = await findOwnedDocument(req);
+    if (previewKind(doc.fileExt) !== 'slides') throw badRequest('This document has no slides.');
+    const n = Number(req.params.n);
+    if (!Number.isInteger(n) || n < 1) throw badRequest('Choose a slide number from 1.');
+    let html;
+    try {
+      html = await slidePage(doc, n, () => storage.get(doc.storageKey));
+    } catch (err) {
+      if (err instanceof RangeError) throw notFound(err.message);
+      if (err?.code === 'ENOENT') throw err;
+      throw previewFailed(doc);
+    }
+    sendPreviewPage(res, html);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** A Word document as a readable page. */
+documentsRouter.get('/documents/:id/preview/docx', async (req, res, next) => {
+  try {
+    const doc = await findOwnedDocument(req);
+    if (previewKind(doc.fileExt) !== 'docx') throw badRequest('This document is not a Word document.');
+    let html;
+    try {
+      html = await docxPage(doc, () => storage.get(doc.storageKey));
+    } catch (err) {
+      if (err?.code === 'ENOENT') throw err;
+      throw previewFailed(doc);
+    }
+    sendPreviewPage(res, html);
   } catch (err) {
     next(err);
   }

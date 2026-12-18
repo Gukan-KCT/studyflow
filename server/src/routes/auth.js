@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth, issueSessionToken, sessionCookieOptions, COOKIE_NAME } from '../middleware/auth.js';
 import { authLimiter } from '../middleware/rateLimit.js';
 import { unauthorized, conflict, badRequest } from '../errors.js';
+import { OnboardingSchema, cleanOnboarding, mergeOnboarding } from '../services/onboarding.js';
 
 export const authRouter = Router();
 authRouter.use(attachUser);
@@ -58,8 +59,27 @@ authRouter.post('/auth/logout', (req, res) => {
     .json({ ok: true });
 });
 
-authRouter.get('/auth/me', requireAuth, (req, res) => {
-  res.json({ user: req.user });
+authRouter.get('/auth/me', requireAuth, async (req, res, next) => {
+  try {
+    // The guide's progress rides along with the request every page load makes anyway
+    const row = await prisma.user.findUnique({ where: { id: req.user.id }, select: { onboarding: true } });
+    res.json({ user: { ...req.user, onboarding: cleanOnboarding(row?.onboarding) } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Save how far the first-run guide got. Merged with what is stored, never replacing it. */
+authRouter.put('/auth/onboarding', requireAuth, async (req, res, next) => {
+  try {
+    const incoming = OnboardingSchema.parse(req.body ?? {});
+    const row = await prisma.user.findUnique({ where: { id: req.user.id }, select: { onboarding: true } });
+    const onboarding = mergeOnboarding(cleanOnboarding(row?.onboarding), incoming);
+    await prisma.user.update({ where: { id: req.user.id }, data: { onboarding } });
+    res.json({ onboarding });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /** Change password: requires current password. */

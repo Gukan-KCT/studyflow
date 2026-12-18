@@ -280,7 +280,7 @@ export default function Settings() {
         <div className="space-y-6">
 
           {/* ── Active AI Model Banner ─────────────────────────────────── */}
-          <Card className="border-indigo-100 bg-gradient-to-br from-indigo-50/50 via-white to-slate-50/50 shadow-xs">
+          <Card className="border-indigo-100 bg-gradient-to-br from-indigo-50/50 via-white to-slate-50/50 shadow-xs" data-tour="settings-active">
             <CardHeader
               title={
                 <span className="flex items-center gap-2">
@@ -398,7 +398,7 @@ export default function Settings() {
           </Card>
 
           {/* ── Saved AI Models & Connections ─────────────────────────── */}
-          <Card>
+          <Card data-tour="settings-models">
             <CardHeader
               title={
                 <div className="flex items-center gap-2">
@@ -541,7 +541,7 @@ export default function Settings() {
 
         {/* ── Sidebar: Security & Account ──────────────────────────────── */}
         <div className="space-y-6">
-          <Card>
+          <Card data-tour="settings-account">
             <CardHeader title="Account" />
             <div className="space-y-2.5 p-5 text-sm">
               <div className="flex justify-between gap-2">

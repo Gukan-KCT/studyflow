@@ -36,7 +36,7 @@ const journey = {
       detail: { status: 'READY', fileExt: 'pdf', pageCount: 12 }, href: '/documents/doc1' },
   ],
   recommendations: [
-    { id: 'due-cards', kind: 'REVIEW_DUE', priority: 'HIGH', title: 'Review 4 due flashcards', reason: 'Due now.', href: '/review', action: 'Start review' },
+    { id: 'due-cards', kind: 'REVIEW_DUE', priority: 'HIGH', title: 'Review 4 due flashcards', reason: 'Due now.', href: '/flashcards/due', action: 'Start review' },
   ],
 };
 const metrics = [
@@ -78,13 +78,13 @@ describe('Learning Journey Dashboard', () => {
     setup();
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/Ada$/);
     expect(screen.getByRole('link', { name: /Upload document/ })).toHaveAttribute('href', '/library');
-    expect(await screen.findByRole('link', { name: /Start review\s*4/ })).toHaveAttribute('href', '/review');
+    expect(await screen.findByRole('link', { name: /Start review\s*4/ })).toHaveAttribute('href', '/flashcards/due');
   });
 
   it('shows the learning overview from /progress/overview', async () => {
     setup();
     const region = await screen.findByRole('region', { name: 'Learning overview' });
-    expect(within(region).getByText('Due for review').closest('a')).toHaveAttribute('href', '/review');
+    expect(within(region).getByText('Due for review').closest('a')).toHaveAttribute('href', '/flashcards/due');
     expect(within(region).getByText('10 cards in 1 deck')).toBeInTheDocument();
     expect(within(region).getByText('78 reviews in 14 days')).toBeInTheDocument();
     expect(within(region).getByText('from 3 attempts')).toBeInTheDocument();

@@ -7,8 +7,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api.js';
 import PageShell from '../components/PageShell.jsx';
-import PdfViewer from '../components/PdfViewer.jsx';
-import DocumentRenderer from '../components/DocumentRenderer.jsx';
+import OriginalViewer from '../components/OriginalViewer.jsx';
 import SummariesTab from '../components/SummariesTab.jsx';
 import FlashcardsTab from '../components/FlashcardsTab.jsx';
 import QuizzesTab from '../components/QuizzesTab.jsx';
@@ -18,27 +17,8 @@ import ModelPapersTab from '../components/ModelPapersTab.jsx';
 import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
 } from '../components/ui.jsx';
-import { formatBytes, formatDate, unitLabel, isImageType } from '../lib/format.js';
-
-const TAB_ALIASES = {
-  quizzes: 'quiz',
-  flashcard: 'flashcards',
-  cards: 'flashcards',
-  summaries: 'summary',
-  documents: 'content',
-  document: 'content',
-  'model-paper': 'model-papers',
-  modelpapers: 'model-papers',
-  papers: 'model-papers',
-  paper: 'model-papers',
-  model_papers: 'model-papers',
-};
-
-function normalizeTab(raw) {
-  if (!raw) return 'content';
-  const lower = raw.toLowerCase();
-  return TAB_ALIASES[lower] || lower;
-}
+import { formatBytes, formatDate, unitLabel } from '../lib/format.js';
+import { normalizeTab } from '../documentTabs.js';
 
 const STATUS_BADGE = {
   PENDING: { label: 'Queued', tone: 'slate' },
@@ -104,14 +84,6 @@ function ProcessingNotice({ document: doc, onReprocess }) {
     );
   }
   return null;
-}
-
-function OriginalImage({ document: doc }) {
-  return (
-    <div className="border-b border-slate-200 bg-slate-50 p-4">
-      <img src={`/api/documents/${doc.id}/file`} alt={doc.title} className="mx-auto max-h-[480px] max-w-full object-contain" />
-    </div>
-  );
 }
 
 export default function DocumentPage() {
@@ -183,14 +155,12 @@ export default function DocumentPage() {
   const doc = documentQuery.data.document;
   const badge = STATUS_BADGE[doc.status];
   const isReady = doc.status === 'READY';
-  const isPdf = doc.fileExt === 'pdf';
-  const isImage = isImageType(doc.fileExt);
   const canViewFile = doc.status !== 'PENDING' && doc.status !== 'PROCESSING';
 
   return (
     <PageShell className="!max-w-7xl" title={null}>
       {/* Header */}
-      <div className="mb-4">
+      <div className="mb-4" data-tour="doc-header">
         <Link to="/library" className="mb-2 inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-indigo-600">
           <ArrowLeft aria-hidden className="size-4" /> Back to library
         </Link>
@@ -229,6 +199,7 @@ export default function DocumentPage() {
 
       {/* Workspace tabs */}
       <Tabs
+        data-tour="doc-tabs"
         className="mb-4"
         value={tab}
         onChange={(newTab) => {
@@ -248,38 +219,17 @@ export default function DocumentPage() {
 
       <ErrorBoundary key={tab} title="Could not display tab">
         {tab === 'content' && (
-          <>
+          <div data-tour="doc-body">
             {!isReady && (
               <ProcessingNotice document={doc} onReprocess={() => reprocess.mutate()} />
             )}
-            {isReady && (
-              <Card className="overflow-hidden !p-0">
-                {isPdf ? (
-                  <div className="h-[calc(100vh-320px)] min-h-[480px]">
-                    <PdfViewer documentId={doc.id} jumpTo={jumpTarget} />
-                  </div>
-                ) : (
-                  <>
-                    {isImage && <OriginalImage document={doc} />}
-                    <DocumentRenderer document={doc} jumpTo={jumpTarget} />
-                  </>
-                )}
+            {/* The uploaded file as it looks; its extracted text is one click away */}
+            {canViewFile && (
+              <Card className={isReady ? 'overflow-hidden !p-0' : 'mt-4 overflow-hidden !p-0'}>
+                <OriginalViewer document={doc} jumpTo={jumpTarget} textAvailable={isReady} />
               </Card>
             )}
-            {!isReady && canViewFile && doc.status !== 'NEEDS_OCR' && null}
-            {doc.status === 'NEEDS_OCR' && isImage && (
-              <Card className="mt-4 overflow-hidden !p-0">
-                <OriginalImage document={doc} />
-              </Card>
-            )}
-            {doc.status === 'NEEDS_OCR' && isPdf && (
-              <Card className="mt-4 overflow-hidden !p-0">
-                <div className="h-[calc(100vh-420px)] min-h-[360px]">
-                  <PdfViewer documentId={doc.id} jumpTo={jumpTarget} />
-                </div>
-              </Card>
-            )}
-          </>
+          </div>
         )}
         {tab === 'guide' && isReady && <StudyGuideTab document={doc} />}
         {tab === 'summary' && isReady && <SummariesTab document={doc} />}

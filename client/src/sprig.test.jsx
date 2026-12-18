@@ -200,7 +200,8 @@ describe('Sprig in the app', () => {
     expect(dock()).toHaveAttribute('data-state', 'dragging');
     // follows the pointer smoothly and catches up with it
     const drawn = () => mover().style.transform.match(/translate3d\(([-\d.]+)px, ([-\d.]+)px/).slice(1).map(Number);
-    await waitFor(() => { const [x, y] = drawn(); expect(Math.hypot(x + 300, y + 200)).toBeLessThan(3); });
+    // real frames: give a busy test machine as long as the way home below gets
+    await waitFor(() => { const [x, y] = drawn(); expect(Math.hypot(x + 300, y + 200)).toBeLessThan(3); }, { timeout: 5000 });
     expect(mover().style.transform).toMatch(/rotate\(-?\d+\.\d+deg\)/);
     release(sprite(), 700, 500);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();

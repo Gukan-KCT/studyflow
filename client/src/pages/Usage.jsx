@@ -155,6 +155,7 @@ export default function Usage() {
 
   return (
     <PageShell
+      tour="usage-header"
       title="Usage"
       description="AI request and token analytics for your account"
       actions={
@@ -164,7 +165,7 @@ export default function Usage() {
       }
     >
       {/* Range + filters */}
-      <Card className="mb-6 p-4">
+      <Card className="mb-6 p-4" data-tour="usage-filters">
         <div className="flex flex-wrap items-end gap-3">
           <div className="flex rounded-lg bg-slate-100 p-1" role="tablist" aria-label="Date range">
             {RANGES.map((r) => (
@@ -211,7 +212,7 @@ export default function Usage() {
       {o && (
         <>
           {/* Stat cards */}
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4" data-tour="usage-stats">
             <StatCard icon={Layers} label="Total tokens" value={fmtTokens(o.totalTokens)} sub={`${fmtTokens(o.inputTokens)} in · ${fmtTokens(o.outputTokens)} out`} />
             <StatCard icon={Zap} label="AI requests" value={fmtTokens(o.requests)} sub={`avg ${o.avgLatencyMs != null ? `${o.avgLatencyMs}ms` : '—'} · ${fmtTokens(o.cachedTokens)} cached`} tone="violet" />
             <StatCard icon={CheckCircle2} label="Successful" value={fmtTokens(o.success)} tone="green" />

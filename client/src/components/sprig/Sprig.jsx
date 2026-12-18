@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'react-router-dom';
 import clsx from 'clsx';
@@ -8,7 +8,10 @@ import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
   ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import { STATE, boundsFor, createMotion, dragTo, grab, jumpPhase, land, launch, release, step } from './motion.js';
+import { STATE, boundsFor, createMotion, dragTo, grab, jumpPhase, land, launch, release } from './motion.js';
+import { PERCHED, WALKING, perchAt, stepWithGuide, walkTo } from '../guide/motion.js';
+import { useTour } from '../guide/useTour.js';
+import TourOverlay from '../guide/TourOverlay.jsx';
 import Parachute, { chuteFrame } from './Parachute.jsx';
 import { JUMP, RETRY_MS, canJump, jumpHeight, nextJumpDelay } from './parachute.js';
 import SprigChat from './SprigChat.jsx';
@@ -64,8 +67,11 @@ const BUBBLE_MS = 4200;
  * Its corner never changes: every movement is a passing transform. A click
  * opens the chat above it. The parachute belongs to this corner companion
  * only; the My Tree character and the previews never jump.
+ *
+ * It is also the first-run guide (components/guide): on a page the student has not
+ * toured yet it walks to each section in turn and explains it, then comes home.
  */
-function Stage({ overview, tasks }) {
+function Stage({ overview, tasks, user }) {
   const qc = useQueryClient();
   const { pathname } = useLocation();
   const reduced = useMedia('(prefers-reduced-motion: reduce)');
@@ -195,6 +201,7 @@ function Stage({ overview, tasks }) {
   limits.current = { view, size, gap };
   const relax = useRef(() => {});
   relax.current = () => { if (!busy.current) set({ mood: moodFor({ tasks: state.current.tasks }) }); };
+  const trip = useRef(null); // the guide's walk under way: { to, home, done: [resolve] }
 
   useEffect(() => {
     let id = 0;
@@ -205,7 +212,8 @@ function Stage({ overview, tasks }) {
       // Compared with what was last shown, so changes made outside the loop (a jump starting, a jump cut short) count too
       const before = shown.current;
       const { view: v, size: s, gap: g } = limits.current;
-      const at = step(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) });
+      // The guide's walk reports no jump: it is drawn at rest, canopy folded, no squash
+      const at = { jump: JUMP.IDLE, canopy: 0, sway: 0, sx: 1, sy: 1, ...stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) }) };
       if (at.state !== before) {
         shown.current = at.state;
         setPhase(at.state);
@@ -217,6 +225,11 @@ function Stage({ overview, tasks }) {
       if (at.jump !== jumpNow.current.phase) { jumpNow.current.phase = at.jump; setJump(at.jump); }
       const open = at.canopy > 0.001;
       if (open !== jumpNow.current.chute) { jumpNow.current.chute = open; setChuteOn(open); }
+      if (at.arrived) {
+        const done = trip.current;
+        trip.current = null;
+        done?.done.forEach((fn) => fn());
+      }
       const el = mover.current;
       if (el) el.style.transform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
       // The parachute and the squash of a jump: only this corner companion's own drawing
@@ -262,10 +275,54 @@ function Stage({ overview, tasks }) {
     return () => { cancelFrame(id); window.removeEventListener('pointermove', onMove); };
   }, [reduced]);
 
+  /* ── The guide's hold on Sprig: walk somewhere, stay there, come home, act ── */
+  const reducedRef = useRef(reduced);
+  reducedRef.current = reduced;
+  const avatar = useMemo(() => {
+    const endTrip = () => { const t = trip.current; trip.current = null; t?.done.forEach((fn) => fn()); };
+    const moveTo = (to, { home = false } = {}) => new Promise((resolve) => {
+      const m = motion.current;
+      const t = trip.current;
+      // Already on the way there: arrive together
+      if (t && t.home === home && Math.hypot(t.to.x - to.x, t.to.y - to.y) < 1) { t.done.push(resolve); return; }
+      endTrip(); // a walk somewhere else is over
+      const resting = home
+        ? m.state === STATE.IDLE || m.state === STATE.SETTLING
+        : m.state === PERCHED && Math.hypot(m.target.x - to.x, m.target.y - to.y) < 1;
+      if (resting) { resolve(); return; }
+      walkTo(m, to, { home, reduced: reducedRef.current });
+      trip.current = { to: { ...to }, home, done: [resolve] };
+      setPhase(WALKING);
+    });
+    return {
+      moveTo,
+      goHome: () => moveTo({ x: 0, y: 0 }, { home: true }),
+      /** Stand at a new spot straight away (the page scrolled under it). */
+      perchAt: (to) => {
+        perchAt(motion.current, to);
+        if (trip.current) trip.current.to = { ...to };
+      },
+      act(action, mood) {
+        const still = reducedRef.current;
+        set({ mood, action: still ? null : action, actionId: Date.now() });
+        if (!still) after(ACTION_MS[action] ?? 600, () => setLook((v) => (v.action === action ? { ...v, action: null } : v)));
+      },
+    };
+    // `set` is stable and `after` only uses refs, so the body is made once
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [set]);
+  const tour = useTour({ user, view, size, gap, reduced, chatOpen: chat.open, avatar });
+
   /* ── Click or drag ── */
   const press = useRef(null);
   const onPointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
+    if (tour.running) {
+      // During a tour Sprig is the guide: a click leads to its bubble, never the chat
+      e.preventDefault();
+      tour.focusBubble();
+      return;
+    }
     e.preventDefault(); // no text selection, no page drag, no scroll on touch
     e.currentTarget.setPointerCapture?.(e.pointerId);
     press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId };
@@ -311,6 +368,7 @@ function Stage({ overview, tasks }) {
   const onKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
+      if (tour.running) { tour.focusBubble(); return; }
       if (!chat.open) react({ kind: 'open' });
       toggleChat();
     }
@@ -321,6 +379,8 @@ function Stage({ overview, tasks }) {
   chatOpen.current = chat.open;
   const talking = useRef(false);
   talking.current = Boolean(look.bubble);
+  const touring = useRef(false);
+  touring.current = tour.running; // the guide's walk always comes first
   useEffect(() => {
     if (reduced) return undefined;
     let t;
@@ -330,7 +390,7 @@ function Stage({ overview, tasks }) {
       const { view: v, size: s, gap: g } = limits.current;
       const height = jumpHeight(v, { size: s, gap: g });
       const ok = canJump({
-        idle: m.state === STATE.IDLE, chatOpen: chatOpen.current, busy: busy.current || queue.current.length > 0,
+        idle: m.state === STATE.IDLE, chatOpen: chatOpen.current, busy: busy.current || queue.current.length > 0 || touring.current,
         pressed: Boolean(press.current), hidden: document.hidden, reduced, talking: talking.current, height,
       });
       if (ok && launch(m, { height, size: s }, reduced)) plan(nextJumpDelay(false));
@@ -353,9 +413,13 @@ function Stage({ overview, tasks }) {
     return () => main.classList.remove('sg-room');
   }, [size, gap]);
 
-  const moving = phase === STATE.DRAGGING ? 'drag' : phase === STATE.IDLE ? null : phase === STATE.PARACHUTE ? 'jump' : 'return';
+  const moving = phase === STATE.DRAGGING ? 'drag'
+    : phase === WALKING ? 'travel'
+      : phase === STATE.IDLE || phase === PERCHED ? null
+        : phase === STATE.PARACHUTE ? 'jump' : 'return';
   const jumping = jump !== JUMP.IDLE;
   return (
+    <>
     <div
       className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase} data-jump={jumping ? jump : undefined}
       style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig"
@@ -366,8 +430,10 @@ function Stage({ overview, tasks }) {
             role="button"
             tabIndex={0}
             aria-expanded={chat.open}
-            aria-label={`${name}, your StudyFlow assistant. Press Enter to ${chat.open ? 'close' : 'open'} the chat.`}
-            title={`${name} · click to chat, drag to play`}
+            aria-label={tour.running
+              ? `${name}, your StudyFlow guide. Press Enter to go to the tour.`
+              : `${name}, your StudyFlow assistant. Press Enter to ${chat.open ? 'close' : 'open'} the chat.`}
+            title={tour.running ? `${name} · showing you around` : `${name} · click to chat, drag to play`}
             className="sg-sprite"
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
@@ -387,11 +453,13 @@ function Stage({ overview, tasks }) {
               {look.burst && <Burst key={look.burst.id} kind={look.burst.kind} />}
             </svg>
           </div>
-          {look.bubble && !chat.open && !moving && (
+          {look.bubble && !chat.open && !moving && !tour.running && (
             <div className="sg-bubble" role="status">{look.bubble}</div>
           )}
         </div>
     </div>
+    <TourOverlay tour={tour} view={view} name={name} reduced={reduced} />
+    </>
   );
 }
 
@@ -445,7 +513,7 @@ export default function Sprig() {
         />
       )}
       {floating
-        ? <Stage overview={data} tasks={tasks.data?.tasks} />
+        ? <Stage key={user?.id ?? 'guest'} overview={data} tasks={tasks.data?.tasks} user={user} />
         : <CornerButton name={data.profile.companionName} form={data.companion.form} equipped={data.equipped} gap={gap} />}
     </>
   );
