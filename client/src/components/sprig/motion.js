@@ -11,15 +11,18 @@
  *                      ▲                     │             │             │
  *                      └──────── grab ───────┴─────────────┴─────────────┘
  *
- *   IDLE ──launch──▶ PARACHUTE ──lands──▶ SETTLING ──▶ IDLE     (parachute.js draws the jump)
- *                        │ cut short (land): RETURNING from where it is; grab: DRAGGING
+ * Only the student's own drag sends Sprig flying (flights.js); nothing starts on its own:
+ *
+ *   DRAGGING ──fly (dragged up: parachute, down: jetpack)──▶ FLYING ──lands──▶ SETTLING ──▶ IDLE
+ *                      │ cut short (land): RETURNING from where it is; grab: DRAGGING
+ *   DRAGGING ──release, dragged sideways (glide)──▶ RELEASED, leaning harder on its way home
  *
  * Pure functions with no DOM, so the motion can be tested frame by frame.
  */
 
-import { JUMP, jumpAt } from './parachute.js';
+import { PHASE, flightAt, planFlight } from './flights.js';
 
-export const STATE = { IDLE: 'idle', DRAGGING: 'dragging', RELEASED: 'released', RETURNING: 'returning', SETTLING: 'settling', PARACHUTE: 'parachute' };
+export const STATE = { IDLE: 'idle', DRAGGING: 'dragging', RELEASED: 'released', RETURNING: 'returning', SETTLING: 'settling', FLYING: 'flying' };
 
 const TAU = Math.PI * 2;
 
@@ -48,9 +51,11 @@ export const HOLD_MS = 280; // the pause where it was dropped
 const FLOAT_IN_MS = 1200; // floating fades back in over this long
 const TILT_MS = 120; // how quickly the tilt follows the movement
 const MAX_TILT = 6; // degrees
+const GLIDE_TILT = 11; // degrees, gliding home after a sideways drag
 const SETTLE_MAX_MS = 1800;
-const JUMP_SETTLE_MS = 350;
-const CANOPY_FOLD_MS = 280; // a canopy left open by a grab or a cut-short jump folds this fast
+const FLIGHT_SETTLE_MS = 350;
+const CANOPY_FOLD_MS = 280; // a canopy left open by a grab or a cut-short flight folds this fast
+const THRUST_FADE_MS = 220; // and the jetpack's flames die away this fast
 const MAX_DRIFT = 24; // px Sprig may slide on after a throw
 const MAX_RELEASE_SPEED = 500; // px/s carried past the release
 
@@ -68,10 +73,13 @@ export function createMotion(now = 0) {
     float: 1, // 0..1, how much idle floating is mixed in
     tilt: 0,
     path: null, // the way home: start, bend control point, sideways direction, duration
-    jump: null, // a parachute jump in progress: { height, size, base }
-    afterJump: false, // on its way home from a jump
+    flight: null, // a flight home in progress (flights.js planFlight)
+    flightPhase: null,
+    afterFlight: false, // on its way home from a flight
+    glide: null, // 'left' or 'right': gliding home after a sideways drag
     canopy: 0, // 0 folded … 1 open
     sway: 0,
+    thrust: 0, // the jetpack's flames, 0 off … 1 full
     scale: { x: 1, y: 1 },
   };
 }
@@ -93,8 +101,9 @@ const enter = (m, state) => { m.state = state; m.since = m.now; };
  */
 export function grab(m, reduced = false) {
   const at = pose(m, reduced);
-  m.jump = null; // a jump in the air ends here; the canopy folds away on its own
-  m.afterJump = false;
+  m.flight = null; // a flight ends here; the canopy folds and the flames die away on their own
+  m.afterFlight = false;
+  m.glide = null;
   m.p = { x: at.x, y: at.y };
   m.tilt = at.r;
   m.float = 0;
@@ -109,9 +118,13 @@ export function dragTo(m, target) {
   m.target = { x: target.x, y: target.y };
 }
 
-/** Let go: Sprig drifts on a little with the speed it had, then heads home. */
-export function release(m, reduced = false) {
+/**
+ * Let go: Sprig drifts on a little with the speed it had, then heads home.
+ * `glide` ('left' or 'right', from a sideways drag) makes it lean harder into the way home.
+ */
+export function release(m, reduced = false, { glide = null } = {}) {
   if (m.state !== STATE.DRAGGING) return;
+  m.glide = reduced ? null : glide;
   if (reduced) {
     startReturn(m, true);
     return;
@@ -128,35 +141,36 @@ export function release(m, reduced = false) {
 }
 
 /**
- * Start a parachute jump from where Sprig is drawn right now. Only from rest;
- * returns whether it started.
+ * Let go after a drag up (`mode` parachute) or down (jetpack): fly home from
+ * exactly where Sprig is drawn. Only from a drag, never under reduced motion;
+ * returns whether it took off (if not, `release` it as usual).
  */
-export function launch(m, { height, size }, reduced = false) {
-  if (m.state !== STATE.IDLE || reduced || !(height > 0)) return false;
+export function fly(m, mode, { size, bounds = null }, reduced = false) {
+  if (m.state !== STATE.DRAGGING || reduced) return false;
   const at = pose(m);
-  m.jump = { height, size, base: { x: at.x, y: at.y, r: at.r } };
   m.p = { x: at.x, y: at.y };
-  m.v = { x: 0, y: 0 };
   m.float = 0;
-  m.tilt = 0;
-  enter(m, STATE.PARACHUTE);
+  m.glide = null;
+  m.flight = planFlight(mode, m.p, { size, bounds });
+  m.flightPhase = m.flight.phases[0][0];
+  enter(m, STATE.FLYING);
   return true;
 }
 
-/** Cut a jump short (the chat opened, something more important happened): glide home from where it is. */
+/** Cut a flight short (the chat opened): glide home from where it is. */
 export function land(m) {
-  if (m.state !== STATE.PARACHUTE) return false;
-  m.jump = null;
-  m.afterJump = true;
+  if (m.state !== STATE.FLYING) return false;
+  m.flight = null;
+  m.afterFlight = true;
   startReturn(m, false);
   return true;
 }
 
-/** Where a jump stands: a JUMP phase name (IDLE when there is none). */
-export function jumpPhase(m) {
-  if (m.state === STATE.PARACHUTE) return m.jumpPhase ?? JUMP.PREPARING;
-  if (m.afterJump && (m.state === STATE.RETURNING || m.state === STATE.SETTLING)) return JUMP.RETURNING;
-  return JUMP.IDLE;
+/** Where a flight stands: a flights.js PHASE name (IDLE when there is none). */
+export function flightPhase(m) {
+  if (m.state === STATE.FLYING) return m.flightPhase ?? PHASE.IDLE;
+  if (m.afterFlight && (m.state === STATE.RETURNING || m.state === STATE.SETTLING)) return PHASE.RETURNING;
+  return PHASE.IDLE;
 }
 
 function startReturn(m, reduced) {
@@ -222,35 +236,40 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     m.v = { x: 0, y: 0 };
     m.canopy = 0;
     m.sway = 0;
+    m.thrust = 0;
     m.scale = { x: 1, y: 1 };
-    return { ...pose(m, true), state: m.state, jump: jumpPhase(m), canopy: 0, sway: 0, sx: 1, sy: 1 };
+    return { ...pose(m, true), state: m.state, mode: null, flight: flightPhase(m), canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1 };
   }
 
-  // A parachute jump is drawn from its own timeline; the spring takes over once it lands
-  if (m.state === STATE.PARACHUTE && m.jump) {
-    const j = jumpAt(sinceMs, m.jump);
+  // A flight is drawn from its own timeline; the spring takes over once it lands
+  if (m.state === STATE.FLYING && m.flight) {
+    const j = flightAt(m.flight, sinceMs);
     if (j.done) {
-      m.jump = null;
-      m.afterJump = true;
+      m.flight = null;
+      m.afterFlight = true;
       m.p = { x: 0, y: 0 };
       m.v = { x: 0, y: 0 };
       m.target = { x: 0, y: 0 };
       enter(m, STATE.SETTLING);
     } else {
-      // Keep its speed, so a grab or a cut-short jump carries on smoothly
+      // Keep its speed, so a grab or a cut-short flight carries on smoothly
       if (dtMs > 0) m.v = { x: ((j.x - m.p.x) * 1000) / dtMs, y: ((j.y - m.p.y) * 1000) / dtMs };
       m.p = { x: j.x, y: j.y };
       m.tilt = j.r;
-      m.jumpPhase = j.phase;
+      m.flightPhase = j.phase;
       m.canopy = j.canopy;
       m.sway = j.sway;
+      m.thrust = j.thrust;
       m.scale = { x: j.sx, y: j.sy };
       const at = pose(m);
       if (bounds) {
         at.x = clamp(at.x, bounds.minX, bounds.maxX);
         at.y = clamp(at.y, bounds.minY, bounds.maxY);
       }
-      return { ...at, state: m.state, jump: m.jumpPhase, canopy: m.canopy, sway: m.sway, sx: m.scale.x, sy: m.scale.y };
+      return {
+        ...at, state: m.state, mode: m.flight.mode, flight: m.flightPhase,
+        canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y,
+      };
     }
   }
 
@@ -267,8 +286,8 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
   if (m.state === STATE.SETTLING) {
     m.target = { x: 0, y: 0 };
     const still = Math.hypot(m.p.x, m.p.y) < 0.25 && Math.hypot(m.v.x, m.v.y) < 5;
-    // After a jump it lingers a moment while its usual float fades back in
-    const waited = !m.afterJump || now - m.since >= JUMP_SETTLE_MS;
+    // After a flight it lingers a moment while its usual float fades back in
+    const waited = !m.afterFlight || now - m.since >= FLIGHT_SETTLE_MS;
     if ((still && waited) || now - m.since > SETTLE_MAX_MS) finish(m);
   }
 
@@ -285,14 +304,17 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
 
   // Floating fades back in after a release, and stays through the way home and into idle
   if (m.state !== STATE.DRAGGING) m.float = Math.min(1, m.float + dtMs / FLOAT_IN_MS);
-  // Out of a jump the canopy folds away and any squash eases off, whatever happened
+  // Out of a flight the canopy folds away, the flames die and any squash eases off, whatever happened
   const ease = 1 - Math.exp(-dtMs / 90);
   m.canopy = Math.max(0, m.canopy - dtMs / CANOPY_FOLD_MS);
+  m.thrust = Math.max(0, m.thrust - dtMs / THRUST_FADE_MS);
   m.sway += (0 - m.sway) * ease;
   m.scale = { x: m.scale.x + (1 - m.scale.x) * ease, y: m.scale.y + (1 - m.scale.y) * ease };
   if (m.canopy === 0 && Math.abs(m.scale.x - 1) < 0.002 && Math.abs(m.scale.y - 1) < 0.002) m.scale = { x: 1, y: 1 };
-  // Lean a little into the direction of travel
-  const lean = m.state === STATE.IDLE ? 0 : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
+  // Lean a little into the direction of travel; gliding home after a sideways drag, a little more
+  const gliding = m.glide && (m.state === STATE.RELEASED || m.state === STATE.RETURNING);
+  const lean = m.state === STATE.IDLE ? 0
+    : gliding ? clamp(m.v.x * 0.016, -GLIDE_TILT, GLIDE_TILT) : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
   m.tilt += (lean - m.tilt) * (1 - Math.exp(-dtMs / TILT_MS));
 
   const at = pose(m);
@@ -300,7 +322,10 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     at.x = clamp(at.x, bounds.minX, bounds.maxX);
     at.y = clamp(at.y, bounds.minY, bounds.maxY);
   }
-  return { ...at, state: m.state, jump: jumpPhase(m), canopy: m.canopy, sway: m.sway, sx: m.scale.x, sy: m.scale.y };
+  return {
+    ...at, state: m.state, mode: null, flight: flightPhase(m), glide: gliding ? m.glide : null,
+    canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y,
+  };
 }
 
 /** Home: the last fraction of a pixel is dropped (invisible) and floating carries on. */
@@ -309,8 +334,9 @@ function finish(m) {
   m.v = { x: 0, y: 0 };
   m.target = { x: 0, y: 0 };
   m.path = null;
-  m.jump = null;
-  m.afterJump = false;
+  m.flight = null;
+  m.afterFlight = false;
+  m.glide = null;
   enter(m, STATE.IDLE);
 }
 

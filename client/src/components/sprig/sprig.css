@@ -39,10 +39,32 @@
 .sg-sprite:focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 3px; }
 /* Lifted a little while held; the shadow eases back down on the way home */
 .sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.05); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.28)); }
-.sg-return .sg-sprite, .sg-jump .sg-sprite, .sg-travel .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
-/* The parachute jump (parachute.js): squashed from the feet, the canopy never takes a click */
+.sg-return .sg-sprite, .sg-fly .sg-sprite, .sg-travel .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
+/* Flying home after a drag (flights.js): squashed from the feet; the canopy and the flames never take a click */
 .sg-squash { transform-box: fill-box; transform-origin: 50% 100%; }
-.sg-chute { pointer-events: none; }
+.sg-chute, .sg-jetpack { pointer-events: none; }
+/* The jetpack's fire flickers between two pixel frames; sparks drift down and fade */
+.sg-flame-a { animation: sg-flame-a 0.16s steps(1) infinite; }
+.sg-flame-b { animation: sg-flame-b 0.16s steps(1) infinite; }
+@keyframes sg-flame-a { 0% { opacity: 1; } 50% { opacity: 0; } }
+@keyframes sg-flame-b { 0% { opacity: 0; } 50% { opacity: 1; } }
+.sg-spark { animation: sg-spark 0.72s linear infinite; transform-box: fill-box; }
+@keyframes sg-spark { from { transform: translateY(0); opacity: 1; } to { transform: translateY(4px); opacity: 0; } }
+/* Gliding sideways: a few speed lines trail behind, on the side it comes from */
+.sg-streaks { position: absolute; top: 30%; width: 34%; height: 40%; pointer-events: none; opacity: 0; transition: opacity 160ms ease-out; }
+.sg-streaks i { position: absolute; height: 2px; border-radius: 1px; background: rgb(99 102 241 / 0.5); }
+.sg-streaks i:nth-child(1) { top: 10%; width: 70%; }
+.sg-streaks i:nth-child(2) { top: 45%; width: 100%; }
+.sg-streaks i:nth-child(3) { top: 80%; width: 55%; }
+.sg-dock[data-glide] .sg-streaks { opacity: 1; }
+.sg-dock[data-glide='left'] .sg-streaks { left: 88%; }
+.sg-dock[data-glide='left'] .sg-streaks i { left: 0; animation: sg-streak-l 0.36s ease-out infinite; }
+.sg-dock[data-glide='right'] .sg-streaks { right: 88%; }
+.sg-dock[data-glide='right'] .sg-streaks i { right: 0; animation: sg-streak-r 0.36s ease-out infinite; }
+.sg-streaks i:nth-child(2) { animation-delay: -0.12s !important; }
+.sg-streaks i:nth-child(3) { animation-delay: -0.24s !important; }
+@keyframes sg-streak-l { from { transform: translateX(-6px) scaleX(0.4); opacity: 0.9; } to { transform: translateX(6px); opacity: 0; } }
+@keyframes sg-streak-r { from { transform: translateX(6px) scaleX(0.4); opacity: 0.9; } to { transform: translateX(-6px); opacity: 0; } }
 .sg-figure { display: block; overflow: visible; pointer-events: none; }
 
 /* Room below the page content (set by Sprig.jsx), so nothing ends up under it */
@@ -163,6 +185,8 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 @media (prefers-reduced-motion: reduce) {
   .sg-face, .sg-sprite { transition: none !important; }
   .sg-body, .sg-snore, .sg-zzz text, .sg-arm-wave, .sg-arm-left, .sg-arm-right, .sg-arm-point, .sg-bubble { animation: none !important; }
+  .sg-flame, .sg-spark, .sg-streaks i { animation: none !important; }
+  .sg-streaks { display: none; }
   .sg-drag .sg-sprite { transform: none; }
   .sg-chat { animation: none; }
   .sg-bit { display: none; }

@@ -8,12 +8,13 @@ import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
   ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import { STATE, boundsFor, createMotion, dragTo, grab, jumpPhase, land, launch, release } from './motion.js';
+import { STATE, boundsFor, createMotion, dragTo, flightPhase, fly, grab, land, release } from './motion.js';
 import { PERCHED, WALKING, perchAt, stepWithGuide, walkTo } from '../guide/motion.js';
 import { useTour } from '../guide/useTour.js';
 import TourOverlay from '../guide/TourOverlay.jsx';
 import Parachute, { chuteFrame } from './Parachute.jsx';
-import { JUMP, RETRY_MS, canJump, jumpHeight, nextJumpDelay } from './parachute.js';
+import Jetpack, { jetFrame } from './Jetpack.jsx';
+import { MODE, PHASE, dragDirection } from './flights.js';
 import SprigChat from './SprigChat.jsx';
 import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, tellSprig, toggleChat, useChat, useFloating } from './store.js';
 import './sprig.css';
@@ -62,11 +63,13 @@ const BUBBLE_MS = 4200;
 
 /**
  * Sprig in the bottom-right corner of every page: it floats gently, can be
- * dragged anywhere and then bounces back home along a fading sine wave, and
- * now and then, when nothing else is going on, takes a little parachute jump.
- * Its corner never changes: every movement is a passing transform. A click
- * opens the chat above it. The parachute belongs to this corner companion
- * only; the My Tree character and the previews never jump.
+ * dragged anywhere and then comes home, and the way it was dragged picks how:
+ * dragged up, it parachutes down; dragged down, it flies back up on a jetpack;
+ * dragged sideways, it glides home leaning into the way it goes (flights.js).
+ * Nothing flies on its own. Its corner never changes: every movement is a
+ * passing transform. A click opens the chat above it. The parachute and the
+ * jetpack belong to this corner companion only; the My Tree character and the
+ * previews never fly.
  *
  * It is also the first-run guide (components/guide): on a page the student has not
  * toured yet it walks to each section in turn and explains it, then comes home.
@@ -102,8 +105,8 @@ function Stage({ overview, tasks, user }) {
   const motion = useRef(null);
   if (!motion.current) motion.current = createMotion(performance.now());
   const runNext = useCallback(() => {
-    // Reactions wait while a parachute jump is on its way home, then play one at a time
-    if (busy.current || jumpPhase(motion.current) !== JUMP.IDLE) return;
+    // Reactions wait while Sprig flies home, then play one at a time
+    if (busy.current || flightPhase(motion.current) !== PHASE.IDLE) return;
     queue.current.sort((a, b) => (REACTIONS[b.kind]?.priority ?? 0) - (REACTIONS[a.kind]?.priority ?? 0));
     const r = queue.current.shift();
     if (!r) return;
@@ -131,8 +134,7 @@ function Stage({ overview, tasks, user }) {
   const react = useCallback((r) => {
     if (!REACTIONS[r.kind] || queue.current.some((q) => q.kind === r.kind)) return;
     queue.current.push(r);
-    land(motion.current); // anything Sprig needs to say comes first: a jump in the air glides home
-    runNext();
+    runNext(); // after a flight the student started, once Sprig is home
   }, [runNext]);
 
   useEffect(() => {
@@ -189,12 +191,16 @@ function Stage({ overview, tasks, user }) {
   const sprite = useRef(null);
   const figure = useRef(null);
   const chute = useRef(null);
+  const jet = useRef(null);
   const pointer = useRef(null);
   const [phase, setPhase] = useState(STATE.IDLE); // changes only between states, never per frame
-  const [jump, setJump] = useState(JUMP.IDLE);
-  const [chuteOn, setChuteOn] = useState(false);
-  const jumpNow = useRef({ phase: JUMP.IDLE, chute: false });
+  // What the dock shows of a flight or a glide; like `phase`, set only when it changes
+  const [fx, setFx] = useState({ flight: PHASE.IDLE, mode: null, chute: false, jet: false, glide: null });
+  const fxNow = useRef(fx);
   const shown = useRef(STATE.IDLE);
+  // Every state shown outside the frame loop is noted too, so the loop reports the next change even
+  // when a press, a drag and a let-go all happen between two frames
+  const showPhase = useCallback((s) => { shown.current = s; setPhase(s); }, []);
   const home = useRef(() => {});
   home.current = runNext;
   const limits = useRef({ view, size, gap });
@@ -209,22 +215,33 @@ function Stage({ overview, tasks, user }) {
     const tick = () => {
       const now = performance.now(); // the same clock as every pointer event
       const m = motion.current;
-      // Compared with what was last shown, so changes made outside the loop (a jump starting, a jump cut short) count too
+      // Compared with what was last shown, so changes made outside the loop (a drag let go into a flight, a flight cut short) count too
       const before = shown.current;
       const { view: v, size: s, gap: g } = limits.current;
-      // The guide's walk reports no jump: it is drawn at rest, canopy folded, no squash
-      const at = { jump: JUMP.IDLE, canopy: 0, sway: 0, sx: 1, sy: 1, ...stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) }) };
+      // The guide's walk reports no flight: it is drawn at rest, canopy folded, flames off, no squash
+      const at = {
+        flight: PHASE.IDLE, mode: null, glide: null, canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1,
+        ...stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) }),
+      };
       if (at.state !== before) {
         shown.current = at.state;
         setPhase(at.state);
         if (at.state === STATE.IDLE) {
           relax.current(); // home again: back to its usual face
-          home.current(); // and anything that waited for a jump to finish
+          home.current(); // and anything that waited for a flight to finish
         }
       }
-      if (at.jump !== jumpNow.current.phase) { jumpNow.current.phase = at.jump; setJump(at.jump); }
+      // A flight's phase and kind, the canopy and flames, and a sideways glide (also while dragged fast sideways)
+      const was = fxNow.current;
       const open = at.canopy > 0.001;
-      if (open !== jumpNow.current.chute) { jumpNow.current.chute = open; setChuteOn(open); }
+      const mode = at.flight === PHASE.IDLE ? null : at.mode ?? was.mode;
+      const firing = mode === MODE.JETPACK || at.thrust > 0.01;
+      const sideways = at.state === STATE.DRAGGING && Math.abs(m.v.x) > 260 && Math.abs(m.v.x) > 1.2 * Math.abs(m.v.y);
+      const glide = at.glide ?? (sideways ? (m.v.x < 0 ? 'left' : 'right') : null);
+      if (at.flight !== was.flight || mode !== was.mode || open !== was.chute || firing !== was.jet || glide !== was.glide) {
+        fxNow.current = { flight: at.flight, mode, chute: open, jet: firing, glide };
+        setFx(fxNow.current);
+      }
       if (at.arrived) {
         const done = trip.current;
         trip.current = null;
@@ -232,12 +249,18 @@ function Stage({ overview, tasks, user }) {
       }
       const el = mover.current;
       if (el) el.style.transform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
-      // The parachute and the squash of a jump: only this corner companion's own drawing
+      // The parachute, the jetpack's flames and the squash of a flight: only this corner companion's own drawing
       const c = chute.current;
       if (c && open) {
         const f = chuteFrame(at);
         c.setAttribute('transform', f.transform);
         c.setAttribute('opacity', f.opacity);
+      }
+      const jt = jet.current;
+      if (jt) {
+        const f = jetFrame(at);
+        jt.setAttribute('transform', f.transform);
+        jt.setAttribute('opacity', f.opacity);
       }
       const fig = figure.current;
       if (fig) {
@@ -292,7 +315,7 @@ function Stage({ overview, tasks, user }) {
       if (resting) { resolve(); return; }
       walkTo(m, to, { home, reduced: reducedRef.current });
       trip.current = { to: { ...to }, home, done: [resolve] };
-      setPhase(WALKING);
+      showPhase(WALKING);
     });
     return {
       moveTo,
@@ -310,7 +333,7 @@ function Stage({ overview, tasks, user }) {
     };
     // `set` is stable and `after` only uses refs, so the body is made once
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [set]);
+  }, [set, showPhase]);
   const tour = useTour({ user, view, size, gap, reduced, chatOpen: chat.open, avatar });
 
   /* ── Click or drag ── */
@@ -338,23 +361,31 @@ function Stage({ overview, tasks, user }) {
       p.moved = true;
       // Picked up exactly where it is drawn, even mid-float or on its way home
       p.base = grab(m, reduced);
-      setPhase(STATE.DRAGGING);
+      showPhase(STATE.DRAGGING);
       if (!busy.current) set({ mood: 'excited' });
     }
     const { view: v, size: s, gap: g } = limits.current;
     dragTo(m, clampOffset({ x: p.base.x + dx, y: p.base.y + dy }, v, { size: s, gap: g }));
   };
-  const letGo = () => {
-    // A drag never opens the chat; the corner stays home and nothing is saved
-    release(motion.current, reduced);
-    setPhase(motion.current.state);
+  /**
+   * Let go after a drag: the way it was dragged picks the way home. Up: a parachute;
+   * down: a jetpack; sideways: a glide. A drag never opens the chat; the corner stays
+   * home and nothing is saved.
+   */
+  const letGo = (direction = null) => {
+    const m = motion.current;
+    const { view: v, size: s, gap: g } = limits.current;
+    const mode = direction === 'up' ? MODE.PARACHUTE : direction === 'down' ? MODE.JETPACK : null;
+    const flying = mode && fly(m, mode, { size: s, bounds: boundsFor(v, { size: s, gap: g }) }, reduced);
+    if (!flying) release(m, reduced, { glide: direction === 'left' || direction === 'right' ? direction : null });
+    showPhase(m.state);
   };
   const onPointerUp = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
     press.current = null;
     if (p.moved) {
-      letGo();
+      letGo(dragDirection(e.clientX - p.x, e.clientY - p.y)); // from the pointer's own travel
       return;
     }
     if (!chat.open) react({ kind: 'open' });
@@ -374,32 +405,7 @@ function Stage({ overview, tasks, user }) {
     }
   };
 
-  /* ── Now and then, a parachute jump (parachute.js): never while chatting, dragged, reacting or talking ── */
-  const chatOpen = useRef(chat.open);
-  chatOpen.current = chat.open;
-  const talking = useRef(false);
-  talking.current = Boolean(look.bubble);
-  const touring = useRef(false);
-  touring.current = tour.running; // the guide's walk always comes first
-  useEffect(() => {
-    if (reduced) return undefined;
-    let t;
-    const plan = (ms) => { t = setTimeout(tryJump, ms); };
-    const tryJump = () => {
-      const m = motion.current;
-      const { view: v, size: s, gap: g } = limits.current;
-      const height = jumpHeight(v, { size: s, gap: g });
-      const ok = canJump({
-        idle: m.state === STATE.IDLE, chatOpen: chatOpen.current, busy: busy.current || queue.current.length > 0 || touring.current,
-        pressed: Boolean(press.current), hidden: document.hidden, reduced, talking: talking.current, height,
-      });
-      if (ok && launch(m, { height, size: s }, reduced)) plan(nextJumpDelay(false));
-      else plan(RETRY_MS);
-    };
-    plan(nextJumpDelay(true));
-    return () => clearTimeout(t);
-  }, [reduced]);
-  // The chat opening (from anywhere) brings a jumping Sprig straight home
+  // The chat opening (from anywhere) brings a flying Sprig straight home
   useEffect(() => {
     if (chat.open) land(motion.current);
   }, [chat.open]);
@@ -416,12 +422,13 @@ function Stage({ overview, tasks, user }) {
   const moving = phase === STATE.DRAGGING ? 'drag'
     : phase === WALKING ? 'travel'
       : phase === STATE.IDLE || phase === PERCHED ? null
-        : phase === STATE.PARACHUTE ? 'jump' : 'return';
-  const jumping = jump !== JUMP.IDLE;
+        : phase === STATE.FLYING ? 'fly' : 'return';
+  const flying = fx.flight !== PHASE.IDLE;
   return (
     <>
     <div
-      className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase} data-jump={jumping ? jump : undefined}
+      className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase}
+      data-flight={flying ? fx.mode ?? undefined : undefined} data-flight-phase={flying ? fx.flight : undefined} data-glide={fx.glide ?? undefined}
       style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig"
     >
         <div ref={mover} className="sg-mover">
@@ -443,16 +450,21 @@ function Stage({ overview, tasks, user }) {
           >
             {/* The 32-pixel art drawn at a whole number of screen pixels per art pixel, so it stays sharp */}
             <svg viewBox="-24 -46.5 48 48" width={art} height={art} style={{ margin: (size - art) / 2 }} className="sg-figure" aria-hidden>
-              {chuteOn && <Parachute ref={chute} />}
+              {fx.chute && <Parachute ref={chute} />}
               <g ref={figure} className="sg-squash">
+                {/* The jetpack on its back, behind it; under a parachute it hangs on with both hands */}
+                {fx.jet && <Jetpack ref={jet} />}
                 <Companion
                   form={look.form ?? form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair}
-                  mood={jumping && !look.action ? 'excited' : look.mood} action={look.action} actionId={look.actionId}
+                  mood={flying && !look.action ? 'excited' : look.mood}
+                  action={fx.chute ? 'hang' : look.action} actionId={fx.chute ? -1 : look.actionId}
                 />
               </g>
               {look.burst && <Burst key={look.burst.id} kind={look.burst.kind} />}
             </svg>
           </div>
+          {/* Speed lines on the trailing side while it glides sideways */}
+          <div className="sg-streaks" aria-hidden><i /><i /><i /></div>
           {look.bubble && !chat.open && !moving && !tour.running && (
             <div className="sg-bubble" role="status">{look.bubble}</div>
           )}

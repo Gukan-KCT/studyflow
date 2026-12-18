@@ -3,8 +3,10 @@ import { PIXEL } from '../tree/Companion.jsx';
 
 /*
  * The corner companion's parachute, drawn in the same 32-pixel grid as the
- * character so its pixels match. Only Sprig.jsx's corner companion uses it.
- * Sprig.jsx opens, folds and sways it every frame through `ref`.
+ * character so its pixels match. Only Sprig.jsx's corner companion uses it,
+ * after the student drags it up and lets go (flights.js). Sprig.jsx opens,
+ * folds and sways it every frame through `ref`; the character hangs from it
+ * with both arms raised, holding the strings.
  */
 
 const TOP = -8; // grid row of the canopy's top (above the character's head)
@@ -15,8 +17,8 @@ const COLORS = ['#ff6b6b', '#ffd166', '#06d6a0', '#4d96ff', '#c77dff'];
 const SEAMS = ['#c94b55', '#d9a640', '#04a37a', '#2f6fcc', '#9455c9'];
 const OUTLINE = '#3a2c48';
 const STRING = '#5b4a3e';
-/** Where the strings meet the character: its shoulders. */
-export const HARNESS = Object.freeze({ left: { x: 11.5, y: 21 }, right: { x: 20.5, y: 21 } });
+/** Where the strings meet the character: its raised hands (pixelArt ARM_UP and its mirror). */
+export const HARNESS = Object.freeze({ left: { x: 5, y: 16.5 }, right: { x: 27, y: 16.5 } });
 /** The point the canopy opens and sways around, in the character's own drawing units. */
 export const PIVOT = Object.freeze({ x: 0, y: PIXEL * (HARNESS.left.y - 31) });
 
@@ -72,7 +74,7 @@ export default function Parachute({ ref }) {
   );
 }
 
-/** The canopy's transform and opacity for one frame: unfolds from the shoulders, sways around them. */
+/** The canopy's transform and opacity for one frame: unfolds from the hands, sways around them. */
 export function chuteFrame({ canopy, sway }) {
   const open = Math.max(0, Math.min(1.1, canopy));
   const sx = 0.3 + 0.7 * open;
