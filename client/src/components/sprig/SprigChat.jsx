@@ -23,6 +23,7 @@ export function useAsk() {
     const history = chat.messages.slice(-HISTORY).map(({ role, content }) => ({ role, content }));
     const sent = addMessage({ role: 'user', content: message });
     setPending(true);
+    tellSprig('sent'); // a small nod: it heard you
     try {
       const res = await api.post('/assistant/chat', {
         message,
@@ -45,7 +46,7 @@ export function useAsk() {
  * The chat with Sprig: a small window above it. The page behind stays open,
  * interactive and scrollable; only the message list scrolls inside the window.
  */
-export default function SprigChat({ name, level, formName, form, right, bottom, onClose }) {
+export default function SprigChat({ name, level, formName, form, equipped = {}, right, bottom, onClose }) {
   const chat = useChat();
   const ask = useAsk();
   const { pathname } = useLocation();
@@ -91,8 +92,8 @@ export default function SprigChat({ name, level, formName, form, right, bottom, 
       data-testid="sprig-chat"
     >
       <header className="flex shrink-0 items-center gap-2.5 border-b border-slate-200 px-3 py-2.5">
-        <svg viewBox="-30 -52 60 60" className="size-10 shrink-0 rounded-xl bg-indigo-50" aria-hidden>
-          <LiveCompanion form={form} onActivate={() => tellSprig('poke')} />
+        <svg viewBox="-15 -46.5 30 30" className="size-10 shrink-0 rounded-xl bg-indigo-50" aria-hidden>
+          <LiveCompanion form={form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair} onActivate={() => tellSprig('poke')} />
         </svg>
         <div className="min-w-0 flex-1">
           <h2 id={titleId} className="truncate text-sm font-bold text-slate-900">{name}</h2>

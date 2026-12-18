@@ -374,6 +374,57 @@ describe('Integration — productivity game', () => {
     expect((await u.call('post', '/game/shop/buy', { key: 'species:golden' })).status).toBe(400); // level lock
   });
 
+  test('saves each student’s companion outfit and colours, unlocking them only through levels, coins and achievements', async () => {
+    const a = await makeUser();
+    const b = await makeUser();
+    const first = await a.overview();
+    expect(first.equipped).toMatchObject({ outfit: 'student', hair: 'blue' });
+    expect(first.profile.companionName).toBe('Sprig');
+
+    // The wardrobe lists every look with how to get it
+    const shop = await a.ok('get', '/game/shop');
+    const outfits = shop.slots.find((s) => s.key === 'outfit');
+    expect(outfits.companion).toBe(true);
+    expect(outfits.items.filter((i) => i.section === 'variants')).toHaveLength(9);
+    expect(outfits.items.filter((i) => i.section === 'special')).toHaveLength(4);
+    expect(outfits.items.find((i) => i.id === 'student')).toMatchObject({ owned: true, price: 0 });
+    expect(outfits.items.find((i) => i.id === 'graduation')).toMatchObject({ owned: false, unlock: expect.stringContaining('Perfect Score') });
+    expect(outfits.items.some((i) => 'window' in i)).toBe(false);
+
+    // Locked looks cannot be worn: by level, by coins, by achievement
+    expect((await a.call('patch', '/game/equipped', { outfit: 'scholar' })).status).toBe(400);
+    expect((await a.call('patch', '/game/equipped', { outfit: 'hoodie' })).status).toBe(400);
+    expect((await a.call('patch', '/game/equipped', { outfit: 'graduation' })).status).toBe(400);
+    expect((await a.call('patch', '/game/equipped', { hair: 'white' })).status).toBe(400);
+    expect((await a.call('patch', '/game/equipped', { outfit: 'pyjamas' })).status).toBe(400);
+    expect((await a.call('post', '/game/shop/buy', { key: 'outfit:graduation' })).status).toBe(404); // earned, never sold
+    expect((await a.call('post', '/game/shop/buy', { key: 'outfit:wizard' })).status).toBe(400); // level 5 first
+
+    // Free looks are worn and kept; bought ones too
+    await a.ok('patch', '/game/equipped', { hair: 'brown' });
+    await db.coinTransaction.create({ data: { userId: a.id, amount: 40, reason: 'TEST', sourceKey: 'outfit' } });
+    await db.gameProfile.update({ where: { userId: a.id }, data: { coins: { increment: 40 } } });
+    await a.ok('post', '/game/shop/buy', { key: 'outfit:hoodie' });
+    const worn = await a.ok('patch', '/game/equipped', { outfit: 'hoodie' });
+    expect(worn.equipped).toMatchObject({ outfit: 'hoodie', hair: 'brown' });
+    await expectBalanced(a.id);
+
+    // Achievements unlock special looks for good
+    await db.userAchievement.create({ data: { userId: a.id, key: 'perfect-score' } });
+    await a.ok('patch', '/game/equipped', { outfit: 'graduation' });
+    const after = await a.overview();
+    expect(after.equipped).toMatchObject({ outfit: 'graduation', hair: 'brown' });
+    expect(after.level).toEqual(first.level);
+    expect(after.companion).toEqual(first.companion);
+    expect(after.profile.companionName).toBe('Sprig');
+    expect((await db.gameProfile.findUnique({ where: { userId: a.id } })).equipped).toMatchObject({ outfit: 'graduation', hair: 'brown' });
+
+    // Another student is not affected, and cannot wear what only the first one owns
+    expect((await b.overview()).equipped).toMatchObject({ outfit: 'student', hair: 'blue' });
+    expect((await b.call('patch', '/game/equipped', { outfit: 'hoodie' })).status).toBe(400);
+    expect((await b.call('patch', '/game/equipped', { outfit: 'graduation' })).status).toBe(400);
+  });
+
   test('rewards a focus session only after its time has really passed', async () => {
     const u = await makeUser();
     const task = await u.addTask({ title: 'Essay' });

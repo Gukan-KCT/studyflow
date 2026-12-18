@@ -6,12 +6,13 @@ import { useAuth } from '../../auth.jsx';
 import Companion from '../tree/Companion.jsx';
 import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
-  ACTION_MS, REACTIONS, bounceBack, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
+  ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import SprigChat from './SprigChat.jsx';
-import { poseOf, travelMs } from '../guide/motion.js';
+import { STATE, boundsFor, createMotion, dragTo, grab, release } from './motion.js';
+import { PERCHED, WALKING, perchAt, stepWithGuide, walkTo } from '../guide/motion.js';
 import { useTour } from '../guide/useTour.js';
 import TourOverlay from '../guide/TourOverlay.jsx';
+import SprigChat from './SprigChat.jsx';
 import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, toggleChat, useChat, useFloating } from './store.js';
 import './sprig.css';
 
@@ -74,6 +75,8 @@ function Stage({ overview, tasks, user }) {
   const { size, gap } = dockSize(view.w);
   const form = overview.companion.form;
   const name = overview.profile.companionName;
+  const { equipped } = overview;
+  const art = Math.max(1, Math.round(size / 32)) * 32;
 
   /* ── Reactions: one at a time, then still again ── */
   const [look, setLook] = useState({ mood: 'happy', action: null, actionId: 0, bubble: null, burst: null });
@@ -129,6 +132,7 @@ function Stage({ overview, tasks, user }) {
       if (type === 'poke') react({ kind: 'hello', text: `Hi! I’m ${name}.` });
       if (type === 'open') react({ kind: 'open' });
       if (type === 'reply') react({ kind: 'reply' });
+      if (type === 'sent') react({ kind: 'sent' });
       if (type === 'quiz') {
         react({ kind: 'quiz' });
         qc.invalidateQueries({ queryKey: ['game'] }); // the quiz earned XP
@@ -171,54 +175,66 @@ function Stage({ overview, tasks, user }) {
     if (query && Date.now() - query.dataUpdatedAt > 30_000) qc.invalidateQueries({ queryKey: ['game', 'overview'] });
   }, [pathname, qc]);
 
-  /* ── Motion: one animation loop for floating, dragging, the way home and the guide's walks ── */
+  /* ── Motion: one loop, one spring model (motion.js) for floating, dragging and the way home ── */
   const mover = useRef(null);
   const sprite = useRef(null);
-  const motion = useRef({ mode: 'idle', drag: { x: 0, y: 0 }, drop: null, releasedAt: 0, idleSince: 0, pointer: null, travel: null, perch: null });
-  const [moving, setMoving] = useState(null); // null | 'drag' | 'return' | 'travel'
+  const motion = useRef(null);
+  if (!motion.current) motion.current = createMotion(performance.now());
+  const pointer = useRef(null);
+  const [phase, setPhase] = useState(STATE.IDLE); // changes only between states, never per frame
   const limits = useRef({ view, size, gap });
   limits.current = { view, size, gap };
+  const relax = useRef(() => {});
+  relax.current = () => { if (!busy.current) set({ mood: moodFor({ tasks: state.current.tasks }) }); };
   const trip = useRef(null); // the guide's walk under way: { to, home, done: [resolve] }
 
   useEffect(() => {
     let id = 0;
+    let blinkAt = performance.now() + 2500;
     const tick = () => {
-      const now = performance.now(); // the same clock as the release time
+      const now = performance.now(); // the same clock as every pointer event
       const m = motion.current;
-      const pose = poseOf(m, now, { reduced });
-      const { x, y, squash } = pose;
-      if (m.mode === 'return' && pose.phase === 'done') {
-        m.mode = 'idle';
-        m.idleSince = now;
-        setMoving(null);
-      } else if (m.mode === 'travel' && pose.done) {
-        const { to, home } = m.travel;
-        m.travel = null;
-        m.mode = home ? 'idle' : 'perch';
-        m.perch = home ? null : to;
-        m.idleSince = now;
-        setMoving(null);
-        const arrived = trip.current;
+      const before = m.state;
+      const { view: v, size: s, gap: g } = limits.current;
+      const at = stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) });
+      if (at.state !== before) {
+        setPhase(at.state);
+        if (at.state === STATE.IDLE) relax.current(); // home again: back to its usual face
+      }
+      if (at.arrived) {
+        const done = trip.current;
         trip.current = null;
-        arrived?.done.forEach((fn) => fn());
+        done?.done.forEach((fn) => fn());
       }
       const el = mover.current;
-      if (el) el.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${(1 + squash * 0.06).toFixed(3)}, ${(1 - squash * 0.06).toFixed(3)})`;
+      if (el) el.style.transform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
+      const sp = sprite.current;
       // Eyes follow the pointer
-      const s = sprite.current;
-      if (s && m.pointer && !reduced) {
-        const box = s.getBoundingClientRect();
-        const dx = m.pointer.x - (box.left + box.width / 2);
-        const dy = m.pointer.y - (box.top + box.height * 0.45);
+      if (sp && pointer.current && !reduced) {
+        const box = sp.getBoundingClientRect();
+        const dx = pointer.current.x - (box.left + box.width / 2);
+        const dy = pointer.current.y - (box.top + box.height * 0.45);
         const d = Math.hypot(dx, dy) || 1;
-        s.style.setProperty('--look-x', `${((dx / d) * Math.min(1, d / 160) * 1.4).toFixed(2)}px`);
-        s.style.setProperty('--look-y', `${((dy / d) * Math.min(1, d / 160)).toFixed(2)}px`);
-        m.pointer = null;
+        // Whole art pixels only, so the eyes stay crisp
+        sp.style.setProperty('--look-x', `${Math.round((dx / d) * Math.min(1, d / 160) * 1.4)}px`);
+        sp.style.setProperty('--look-y', `${Math.round((dy / d) * Math.min(1, d / 160))}px`);
+        pointer.current = null;
+      }
+      // Blinks now and then, at uneven times, sometimes twice
+      if (sp && !reduced && now >= blinkAt) {
+        const twice = Math.random() < 0.18;
+        sp.setAttribute('data-blink', '');
+        setTimeout(() => sp.removeAttribute('data-blink'), 130);
+        if (twice) {
+          setTimeout(() => sp.setAttribute('data-blink', ''), 260);
+          setTimeout(() => sp.removeAttribute('data-blink'), 390);
+        }
+        blinkAt = now + 2600 + Math.random() * 4200;
       }
       id = frame(tick);
     };
     id = frame(tick);
-    const onMove = (e) => { motion.current.pointer = { x: e.clientX, y: e.clientY }; };
+    const onMove = (e) => { pointer.current = { x: e.clientX, y: e.clientY }; };
     window.addEventListener('pointermove', onMove, { passive: true });
     return () => { cancelFrame(id); window.removeEventListener('pointermove', onMove); };
   }, [reduced]);
@@ -233,29 +249,22 @@ function Stage({ overview, tasks, user }) {
       const t = trip.current;
       // Already on the way there: arrive together
       if (t && t.home === home && Math.hypot(t.to.x - to.x, t.to.y - to.y) < 1) { t.done.push(resolve); return; }
-      const now = performance.now();
-      const from = poseOf(m, now, { reduced: reducedRef.current });
       endTrip(); // a walk somewhere else is over
-      const distance = Math.hypot(to.x - from.x, to.y - from.y);
-      const resting = home ? m.mode === 'idle' : m.mode === 'perch';
-      if (distance < 1 && resting) { resolve(); return; }
-      m.travel = { from: { x: from.x, y: from.y }, to: { ...to }, start: now, ms: reducedRef.current ? 0 : travelMs(distance), home };
-      m.mode = 'travel';
+      const resting = home
+        ? m.state === STATE.IDLE || m.state === STATE.SETTLING
+        : m.state === PERCHED && Math.hypot(m.target.x - to.x, m.target.y - to.y) < 1;
+      if (resting) { resolve(); return; }
+      walkTo(m, to, { home, reduced: reducedRef.current });
       trip.current = { to: { ...to }, home, done: [resolve] };
-      setMoving('travel');
+      setPhase(WALKING);
     });
     return {
       moveTo,
       goHome: () => moveTo({ x: 0, y: 0 }, { home: true }),
       /** Stand at a new spot straight away (the page scrolled under it). */
-      perchAt(to) {
-        const m = motion.current;
-        if (m.mode === 'travel') {
-          m.travel.to = { ...to };
-          if (trip.current) trip.current.to = { ...to };
-        } else if (m.mode === 'perch') {
-          m.perch = { ...to };
-        }
+      perchAt: (to) => {
+        perchAt(motion.current, to);
+        if (trip.current) trip.current.to = { ...to };
       },
       act(action, mood) {
         const still = reducedRef.current;
@@ -273,58 +282,52 @@ function Stage({ overview, tasks, user }) {
   const onPointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     if (tour.running) {
-      // During a tour the avatar is the guide: a click leads to its bubble, never the chat
+      // During a tour Sprig is the guide: a click leads to its bubble, never the chat
       e.preventDefault();
       tour.focusBubble();
       return;
     }
     e.preventDefault(); // no text selection, no page drag, no scroll on touch
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    const m = motion.current;
-    // Grabbed on the way home: carry on from where it is now
-    const start = m.mode === 'return' ? bounceBack(m.drop, performance.now() - m.releasedAt, { reduced }) : { x: 0, y: 0 };
-    press.current = { x: e.clientX, y: e.clientY, start: { x: start.x, y: start.y }, moved: false, id: e.pointerId };
+    press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId };
   };
   const onPointerMove = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
     const dx = e.clientX - p.x;
     const dy = e.clientY - p.y;
-    if (!p.moved && !isDrag(dx, dy)) return;
+    if (!p.moved && !isDrag(dx, dy)) return; // a small wobble of the finger is still a click
+    const m = motion.current;
     if (!p.moved) {
       p.moved = true;
-      motion.current.mode = 'drag';
-      setMoving('drag');
+      // Picked up exactly where it is drawn, even mid-float or on its way home
+      p.base = grab(m, reduced);
+      setPhase(STATE.DRAGGING);
+      if (!busy.current) set({ mood: 'excited' });
     }
     const { view: v, size: s, gap: g } = limits.current;
-    motion.current.drag = clampOffset({ x: p.start.x + dx, y: p.start.y + dy }, v, { size: s, gap: g });
+    dragTo(m, clampOffset({ x: p.base.x + dx, y: p.base.y + dy }, v, { size: s, gap: g }));
+  };
+  const letGo = () => {
+    // A drag never opens the chat; the corner stays home and nothing is saved
+    release(motion.current, reduced);
+    setPhase(motion.current.state);
   };
   const onPointerUp = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
     press.current = null;
     if (p.moved) {
-      // A drag never opens the chat; the corner stays the home, nothing is saved
-      const m = motion.current;
-      if (m.mode !== 'drag') return; // the guide took over meanwhile
-      m.drop = { ...m.drag };
-      m.releasedAt = performance.now();
-      m.mode = 'return';
-      setMoving('return');
+      letGo();
       return;
     }
     if (!chat.open) react({ kind: 'open' });
     toggleChat();
   };
   const onPointerCancel = () => {
-    if (!press.current?.moved) { press.current = null; return; }
+    const moved = press.current?.moved;
     press.current = null;
-    const m = motion.current;
-    if (m.mode !== 'drag') return;
-    m.drop = { ...m.drag };
-    m.releasedAt = performance.now();
-    m.mode = 'return';
-    setMoving('return');
+    if (moved) letGo();
   };
   const onKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -344,9 +347,10 @@ function Stage({ overview, tasks, user }) {
     return () => main.classList.remove('sg-room');
   }, [size, gap]);
 
+  const moving = phase === STATE.DRAGGING ? 'drag' : phase === WALKING ? 'travel' : phase === STATE.IDLE || phase === PERCHED ? null : 'return';
   return (
     <>
-    <div className={clsx('sg-dock no-print', moving && `sg-${moving}`)} style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig">
+    <div className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase} style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig">
         <div ref={mover} className="sg-mover">
           <div
             ref={sprite}
@@ -364,8 +368,12 @@ function Stage({ overview, tasks, user }) {
             onPointerCancel={onPointerCancel}
             onKeyDown={onKeyDown}
           >
-            <svg viewBox="-24 -46 48 48" width={size} height={size} className="sg-figure" aria-hidden>
-              <Companion form={look.form ?? form} accessory={overview.equipped.accessory} mood={look.mood} action={look.action} actionId={look.actionId} />
+            {/* The 32-pixel art drawn at a whole number of screen pixels per art pixel, so it stays sharp */}
+            <svg viewBox="-24 -46.5 48 48" width={art} height={art} style={{ margin: (size - art) / 2 }} className="sg-figure" aria-hidden>
+              <Companion
+                form={look.form ?? form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair}
+                mood={look.mood} action={look.action} actionId={look.actionId}
+              />
               {look.burst && <Burst key={look.burst.id} kind={look.burst.kind} />}
             </svg>
           </div>
@@ -402,7 +410,7 @@ export default function Sprig() {
     <>
       {chat.open && (
         <SprigChat
-          name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form}
+          name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form} equipped={data.equipped}
           right={gap} bottom={floating ? gap + size + 12 : gap} onClose={close}
         />
       )}

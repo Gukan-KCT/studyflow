@@ -14,7 +14,8 @@ import {
 } from './components/guide/state.js';
 import { createSaver, storageKey } from './components/guide/persistence.js';
 import { box, homeBox, placeAvatar, placeBubble } from './components/guide/placement.js';
-import { travelMs, travelPose } from './components/guide/motion.js';
+import { PERCHED, stepWithGuide, travelMs, walkTo } from './components/guide/motion.js';
+import { STATE, createMotion } from './components/sprig/motion.js';
 
 vi.mock('./api.js', () => ({ api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() }, ApiError: class extends Error {} }));
 const auth = vi.hoisted(() => ({ user: null }));
@@ -170,15 +171,39 @@ describe('Guide: placement and motion', () => {
     expect(homeBox({ w: 1024, h: 768 }, 72, 22)).toMatchObject({ left: 930, top: 674 });
   });
 
-  it('walks there calmly, or arrives at once with reduced motion', () => {
-    const walk = { from: { x: 0, y: 0 }, to: { x: -300, y: -200 }, ms: travelMs(360) };
-    expect(walk.ms).toBeLessThanOrEqual(1100);
-    expect(travelPose(walk, 0)).toMatchObject({ x: 0, y: 0, done: false });
-    const mid = travelPose(walk, walk.ms / 2);
-    expect(mid.x).toBeLessThan(0);
+  it('walks there calmly on Sprig\'s spring, stays, and comes home to settle', () => {
+    expect(travelMs(360)).toBeLessThanOrEqual(1100);
+    // full motion, frame by frame
+    const n = createMotion(0);
+    walkTo(n, { x: -300, y: -200 });
+    let t = 0;
+    let at;
+    let arrived = 0;
+    let mid = null;
+    while (t < 3000) {
+      t += 16;
+      at = stepWithGuide(n, t);
+      if (at.arrived) arrived += 1;
+      if (!mid && t >= travelMs(360) / 2) mid = at;
+    }
+    expect(mid.x).toBeLessThan(-5);
     expect(mid.x).toBeGreaterThan(-300);
-    expect(travelPose(walk, walk.ms)).toEqual({ x: -300, y: -200, done: true });
-    expect(travelPose(walk, 0, { reduced: true })).toEqual({ x: -300, y: -200, done: true });
+    expect(arrived).toBe(1);
+    expect(n.state).toBe(PERCHED);
+    expect(Math.abs(at.x + 300)).toBeLessThan(6); // floating gently beside the section
+    expect(Math.abs(at.y + 200)).toBeLessThan(6);
+
+    walkTo(n, { x: 0, y: 0 }, { home: true });
+    for (let i = 0; i < 250; i += 1) { t += 16; stepWithGuide(n, t); }
+    expect(n.state).toBe(STATE.IDLE); // Sprig's own settling took over at home
+    expect(n.p).toEqual({ x: 0, y: 0 });
+  });
+
+  it('arrives at once with reduced motion', () => {
+    const m = createMotion(0);
+    walkTo(m, { x: -300, y: -200 }, { reduced: true });
+    const at = stepWithGuide(m, 16, { reduced: true });
+    expect(at).toMatchObject({ x: -300, y: -200, r: 0, state: PERCHED, arrived: true });
   });
 });
 
