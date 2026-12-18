@@ -1,25 +1,36 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
-import { fetchFile } from '../api.js';
+import { ChevronLeft, ChevronRight, MoveHorizontal, ZoomIn, ZoomOut } from 'lucide-react';
+import { ApiError } from '../api.js';
 import { Spinner, ErrorState, Button } from './ui.jsx';
+import useElementSize from '../lib/useElementSize.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 /**
  * Client-side PDF viewer: renders pages to canvas via pdfjs.
  * The file never leaves the owner's session (fetched with credentials,
- * owner-scoped server-side).
+ * owner-scoped server-side). pdf.js asks for byte ranges, so a long PDF opens
+ * without downloading the whole file first and pages arrive as they are read.
  */
-export default function PdfViewer({ documentId, jumpTo }) {
+export default function PdfViewer({ documentId, jumpTo, toolbarExtra = null }) {
   const canvasRef = useRef(null);
   const renderTaskRef = useRef(null);
   const [pdf, setPdf] = useState(null);
   const [error, setError] = useState(null);
   const [pageNum, setPageNum] = useState(1);
-  const [scale, setScale] = useState(1.2);
+  const [zoom, setZoom] = useState(1.2);
+  const [fit, setFit] = useState(true);
+  const [pageWidth, setPageWidth] = useState(null); // the page's width at 100%
   const [rendering, setRendering] = useState(false);
+  const [areaRef, { width: areaWidth }] = useElementSize();
+  // Fit: as wide as the viewer (less its padding), within the zoom limits
+  const scale = fit && pageWidth && areaWidth ? Math.min(3, Math.max(0.3, (areaWidth - 32) / pageWidth)) : zoom;
+  const changeZoom = (next) => {
+    setFit(false);
+    setZoom(Math.min(3, Math.max(0.5, +next.toFixed(1))));
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -29,14 +40,20 @@ export default function PdfViewer({ documentId, jumpTo }) {
     setPageNum(1);
     (async () => {
       try {
-        const blob = await fetchFile(`/documents/${documentId}/file`);
-        const data = await blob.arrayBuffer();
-        const task = pdfjsLib.getDocument({ data, isEvalSupported: false });
+        const task = pdfjsLib.getDocument({
+          url: `/api/documents/${documentId}/file`,
+          withCredentials: true,
+          isEvalSupported: false,
+          disableStream: true, // ranges only, not the whole file alongside them
+          disableAutoFetch: true,
+          rangeChunkSize: 256 * 1024,
+        });
         loaded = await task.promise;
         if (!cancelled) setPdf(loaded);
         else loaded.destroy();
       } catch (err) {
-        if (!cancelled) setError(err);
+        // pdf.js reports HTTP failures with the status; say it the app's way
+        if (!cancelled) setError(err?.status ? new ApiError(err.status, err.status === 404 ? 'This file is no longer available.' : 'Could not load the PDF.') : err);
       }
     })();
     return () => {
@@ -51,6 +68,7 @@ export default function PdfViewer({ documentId, jumpTo }) {
     setRendering(true);
     try {
       const page = await pdf.getPage(pageNum);
+      setPageWidth(page.getViewport({ scale: 1 }).width);
       const viewport = page.getViewport({ scale });
       const canvas = canvasRef.current;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -90,7 +108,6 @@ export default function PdfViewer({ documentId, jumpTo }) {
       const page = Number(e.detail);
       if (pdf && page >= 1 && page <= pdf.numPages) {
         setPageNum(page);
-        setScale((s) => Math.max(s, 1)); // keep current zoom
       }
     };
     window.addEventListener('sf:jump-page', onJump);
@@ -124,17 +141,21 @@ export default function PdfViewer({ documentId, jumpTo }) {
         </div>
         <div className="mx-2 h-5 w-px bg-slate-200" aria-hidden />
         <div className="flex items-center gap-1">
-          <Button variant="secondary" size="icon" aria-label="Zoom out" onClick={() => setScale((s) => Math.max(0.5, +(s - 0.2).toFixed(1)))}>
+          <Button variant="secondary" size="icon" aria-label="Zoom out" onClick={() => changeZoom(scale - 0.2)}>
             <ZoomOut aria-hidden className="size-4" />
           </Button>
-          <span className="w-12 text-center text-sm text-slate-600">{Math.round(scale * 100)}%</span>
-          <Button variant="secondary" size="icon" aria-label="Zoom in" onClick={() => setScale((s) => Math.min(3, +(s + 0.2).toFixed(1)))}>
+          <span className="w-12 text-center text-sm text-slate-600" aria-live="polite">{Math.round(scale * 100)}%</span>
+          <Button variant="secondary" size="icon" aria-label="Zoom in" onClick={() => changeZoom(scale + 0.2)}>
             <ZoomIn aria-hidden className="size-4" />
+          </Button>
+          <Button variant={fit ? 'primary' : 'secondary'} size="sm" aria-pressed={fit} onClick={() => setFit(true)} title="Fit the page to the width of the viewer">
+            <MoveHorizontal aria-hidden className="size-4" /> Fit width
           </Button>
         </div>
         {rendering && <span className="ml-2 text-xs text-slate-400">rendering…</span>}
+        {toolbarExtra}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto bg-slate-200 p-4">
+      <div ref={areaRef} className="min-h-0 flex-1 overflow-auto bg-slate-200 p-4">
         <div className="mx-auto w-fit shadow-lg">
           <canvas ref={canvasRef} className="bg-white" />
         </div>

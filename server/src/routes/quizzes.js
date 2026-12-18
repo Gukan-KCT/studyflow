@@ -6,11 +6,12 @@ import { prisma } from '../lib/prisma.js';
 import { resolveShareBaseUrl } from '../lib/network.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
-import { AppError, notFound } from '../errors.js';
+import { AppError, badRequest, notFound } from '../errors.js';
 import { logger } from '../logger.js';
 import { AiProviderError } from '../services/ai/provider.js';
 import { generateQuiz, gradeShortAnswer, isExactAnswerMatch } from '../services/ai/quiz.js';
 import { enqueueJob } from '../services/jobQueue.js';
+import { QUIZ_COUNT } from '../services/ai/limits.js';
 
 export const quizzesRouter = Router();
 
@@ -103,12 +104,16 @@ quizzesRouter.post('/documents/:id/quizzes/generate', aiLimiter, async (req, res
   try {
     const doc = await prisma.document.findUnique({ where: { id: req.params.id } });
     if (!doc || doc.userId !== req.user.id) throw notFound('Document not found');
-    const { questionCount, title } = z
+    const { questionCount: asked, title } = z
       .object({
-        questionCount: z.coerce.number().int().min(3).max(20).optional(),
+        questionCount: z.unknown().optional(),
         title: z.string().trim().max(140).optional(),
       })
       .parse(req.body ?? {});
+    const questionCount = asked == null || asked === '' ? undefined : Number(asked);
+    if (questionCount !== undefined && !(Number.isInteger(questionCount) && questionCount >= QUIZ_COUNT.min && questionCount <= QUIZ_COUNT.max)) {
+      throw badRequest(`Choose a whole number of questions from ${QUIZ_COUNT.min} to ${QUIZ_COUNT.max}.`);
+    }
     const job = await enqueueJob({
       userId: req.user.id,
       documentId: doc.id,

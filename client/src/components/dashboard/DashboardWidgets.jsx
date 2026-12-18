@@ -65,7 +65,7 @@ export function Overview({ overview }) {
   const avg = overview.avgScore;
   return (
     <section aria-label="Learning overview" className="grid grid-cols-2 gap-1 p-2 lg:grid-cols-4">
-      <Metric to="/review" icon={Brain} label="Due for review" value={overview.dueCount} emphasis={overview.dueCount > 0}
+      <Metric to="/flashcards/due" icon={Brain} label="Due for review" value={overview.dueCount} emphasis={overview.dueCount > 0}
         detail={`${overview.cards} ${plural(overview.cards, 'card')} in ${overview.decks} ${plural(overview.decks, 'deck')}`} />
       <Metric to="/progress" icon={Flame} label="Review streak" value={overview.streak} suffix={` ${plural(overview.streak, 'day')}`}
         detail={`${reviews14} ${plural(reviews14, 'review')} in 14 days`} />

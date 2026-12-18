@@ -6,7 +6,6 @@ const PAGES = {
   '/': 'dashboard',
   '/tree': 'tree',
   '/library': 'library',
-  '/review': 'review',
   '/progress': 'progress',
   '/usage': 'usage',
   '/settings': 'settings',

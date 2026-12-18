@@ -158,6 +158,31 @@ describe('My Tree', () => {
     expect(api.post).toHaveBeenCalledTimes(1);
   });
 
+  it('starts a focus session on anything, under the student’s own name, and keeps that name in view and in history', async () => {
+    const now = Date.now();
+    routes['/game/focus'] = {
+      active: null, serverNow: new Date(now), totals: { sessions: 1, minutes: 25 },
+      history: [{ id: 'f0', taskTitle: 'Reading research paper', plannedMinutes: 25, status: 'COMPLETED', startedAt: new Date(now - 86_400_000) }],
+    };
+    api.post.mockResolvedValue({ session: {}, serverNow: new Date(now) });
+    const { user } = open('focus');
+    const name = await screen.findByLabelText('What are you focusing on?');
+    expect(name).toHaveAttribute('maxlength', '80'); // long names are stopped at the server's limit
+    expect(screen.getByRole('button', { name: /Start “Focus time”/ })).toBeInTheDocument(); // the default when left empty
+    await user.type(name, '  DBMS   Revision ');
+    await user.click(screen.getByRole('button', { name: /Start “DBMS Revision”/ }));
+    expect(api.post).toHaveBeenCalledWith('/game/focus', { minutes: 25, taskId: null, title: 'DBMS Revision' });
+    expect(screen.getByText('Reading research paper')).toBeInTheDocument(); // earlier sessions keep their names
+  });
+
+  it('shows the session’s name prominently while it runs', async () => {
+    const now = Date.now();
+    routes['/game/focus'] = { active: { id: 'f1', taskTitle: 'Java Programming Practice', plannedMinutes: 25, status: 'ACTIVE', startedAt: new Date(now), endsAt: new Date(now + 25 * 60_000) }, serverNow: new Date(now), history: [], totals: { sessions: 0, minutes: 0 } };
+    open('focus');
+    expect(await screen.findByTestId('focus-name')).toHaveTextContent('Java Programming Practice');
+    expect(screen.getByRole('timer')).toBeInTheDocument();
+  });
+
   it('follows the server clock when the computer clock is wrong', async () => {
     const serverNow = Date.now() + 3_600_000;
     routes['/game/focus'] = { active: { id: 'f1', plannedMinutes: 25, status: 'ACTIVE', startedAt: new Date(serverNow), endsAt: new Date(serverNow + 25 * 60_000) }, serverNow: new Date(serverNow), history: [], totals: { sessions: 0, minutes: 0 } };

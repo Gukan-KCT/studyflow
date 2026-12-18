@@ -121,7 +121,7 @@ async function progress(userId, { now }) {
     `Quizzes: ${quizzes} made, ${attempts} attempts completed${avg != null ? `, average of the last ${scored.length}: ${avg}%` : ''}.`,
     ...recent.map((a) => `- “${a.quiz.title}”: ${a.score != null ? `${Math.round(a.score)}%` : 'being graded'} on ${a.finishedAt?.toISOString().slice(0, 10) ?? 'unknown date'}`),
   ];
-  return { lines, links: [{ label: 'Progress', to: '/progress' }, ...(due ? [{ label: 'Review', to: '/review' }] : [])] };
+  return { lines, links: [{ label: 'Progress', to: '/progress' }, ...(due ? [{ label: 'Review due cards', to: '/flashcards/due' }] : [])] };
 }
 
 async function usage(userId, { now }) {

@@ -38,7 +38,7 @@ describe('Guide: which page is open', () => {
     ['/library/abc', '?tab=quizzes', 'quizzes'],
     ['/library/abc', '?tab=papers', 'model-papers'],
     ['/library/abc', '?tab=tutor', 'ai-tutor'],
-    ['/review', '?deckId=1', 'review'],
+    ['/review', '?deckId=1', null], // the old Review page is gone: no tour
     ['/progress', '', 'progress'],
     ['/usage', '', 'usage'],
     ['/settings/', '', 'settings'],
@@ -61,7 +61,7 @@ describe('Guide: content', () => {
   const source = files.join('\n');
 
   it('has a short, written-in-advance tour for every page, each step pointing at a real marked section', () => {
-    expect(TOUR_KEYS).toHaveLength(14);
+    expect(TOUR_KEYS).toHaveLength(13); // every page and document tab; the separate Review page is gone
     for (const key of TOUR_KEYS) {
       const { steps } = TOURS[key];
       expect(steps.length, key).toBeGreaterThan(0);
@@ -78,10 +78,10 @@ describe('Guide: content', () => {
 describe('Guide: progress', () => {
   it('keeps every page separate: not started, in progress, completed', () => {
     let p = withStarted(emptyProgress(), new Date(T));
-    p = withStep(p, 'review', 'review-decks', 10);
+    p = withStep(p, 'progress', 'progress-activity', 10);
     p = withTabDone(p, 'library', TOUR_KEYS, new Date(T));
     expect(tabStatus(p, 'dashboard')).toBe('not-started');
-    expect(tabStatus(p, 'review')).toBe('in-progress');
+    expect(tabStatus(p, 'progress')).toBe('in-progress');
     expect(tabStatus(p, 'library')).toBe('completed');
     expect(p.completedAt).toBeNull();
     expect(withStep(p, 'library', 'library-docs')).toBe(p); // a completed page does not reopen
@@ -96,10 +96,10 @@ describe('Guide: progress', () => {
   });
 
   it('merges copies from other tabs and devices without losing anything', () => {
-    const a = { ...emptyProgress(), startedAt: T, tabs: { library: { done: true }, review: { step: 'review-header', at: 5 } } };
-    const b = { ...emptyProgress(), skippedAt: T, tabs: { library: { step: 'library-docs', at: 9 }, review: { step: 'review-decks', at: 6 } } };
+    const a = { ...emptyProgress(), startedAt: T, tabs: { library: { done: true }, progress: { step: 'progress-stats', at: 5 } } };
+    const b = { ...emptyProgress(), skippedAt: T, tabs: { library: { step: 'library-docs', at: 9 }, progress: { step: 'progress-activity', at: 6 } } };
     expect(mergeProgress(a, b)).toEqual({
-      startedAt: T, skippedAt: T, completedAt: null, tabs: { library: { done: true }, review: { step: 'review-decks', at: 6 } },
+      startedAt: T, skippedAt: T, completedAt: null, tabs: { library: { done: true }, progress: { step: 'progress-activity', at: 6 } },
     });
   });
 
@@ -116,9 +116,9 @@ describe('Guide: progress', () => {
       localStorage.clear();
       const send = vi.fn().mockResolvedValue({});
       const saver = createSaver('u9', { send, delay: 1500 });
-      saver.save(withStep(emptyProgress(), 'review', 'review-header', 1));
-      saver.save(withStep(emptyProgress(), 'review', 'review-decks', 2));
-      expect(JSON.parse(localStorage.getItem(storageKey('u9'))).tabs.review.step).toBe('review-decks');
+      saver.save(withStep(emptyProgress(), 'progress', 'progress-stats', 1));
+      saver.save(withStep(emptyProgress(), 'progress', 'progress-activity', 2));
+      expect(JSON.parse(localStorage.getItem(storageKey('u9'))).tabs.progress.step).toBe('progress-activity');
       expect(send).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1500);
       return Promise.resolve().then(() => {
@@ -127,7 +127,7 @@ describe('Guide: progress', () => {
         return Promise.resolve();
       }).then(() => {
         expect(send).toHaveBeenCalledTimes(2);
-        expect(send.mock.calls[1][0]).toMatchObject({ skippedAt: T, tabs: { review: { step: 'review-decks' } } });
+        expect(send.mock.calls[1][0]).toMatchObject({ skippedAt: T, tabs: { progress: { step: 'progress-activity' } } });
       });
     } finally {
       vi.useRealTimers();
@@ -228,7 +228,7 @@ describe('Guide in the app', () => {
     const { pathname, search } = useLocation();
     const go = useNavigate();
     const key = tourTabFor(pathname, search);
-    const links = { dashboard: '/', library: '/library', flashcards: '/library/d1?tab=flashcards', review: '/review', usage: '/usage', tutor: '/library/d1?tab=tutor' };
+    const links = { dashboard: '/', library: '/library', flashcards: '/library/d1?tab=flashcards', progress: '/progress', usage: '/usage', tutor: '/library/d1?tab=tutor' };
     return (
       <div>
         {(TOURS[key]?.steps ?? []).map((s) => <section key={s.id} data-tour={s.target}>{s.id}</section>)}
@@ -236,7 +236,7 @@ describe('Guide in the app', () => {
       </div>
     );
   }
-  const open = (path = '/') => renderWithProviders(<Routes><Route element={<AppLayout dueCount={0} />}><Route path="*" element={<Page />} /></Route></Routes>, { initialEntries: [path] });
+  const open = (path = '/') => renderWithProviders(<Routes><Route element={<AppLayout />}><Route path="*" element={<Page />} /></Route></Routes>, { initialEntries: [path] });
   const bubble = () => screen.queryByTestId('tour-bubble');
   const findBubble = () => screen.findByTestId('tour-bubble', {}, { timeout: 3000 });
   const text = () => bubble()?.querySelector('#tg-text .sr-only').textContent;
@@ -349,8 +349,8 @@ describe('Guide in the app', () => {
     const { user } = open('/library');
     await settle();
     expect(bubble()).toBeNull();
-    await user.click(screen.getByRole('button', { name: 'go review' }));
-    await showsStep(1, 2);
+    await user.click(screen.getByRole('button', { name: 'go progress' }));
+    await showsStep(1, 3);
     await user.click(screen.getByRole('button', { name: 'go library' }));
     await waitFor(() => expect(bubble()).toBeNull());
     await settle();
@@ -373,9 +373,9 @@ describe('Guide in the app', () => {
   });
 
   it('9: picks up from the server copy on another device', async () => {
-    auth.user.onboarding = { startedAt: T, tabs: { review: { step: 'review-decks', at: 1 } } };
-    open('/review');
-    await showsStep(2, 2, TOURS.review.steps[1].text);
+    auth.user.onboarding = { startedAt: T, tabs: { progress: { step: 'progress-activity', at: 1 } } };
+    open('/progress');
+    await showsStep(2, 3, TOURS.progress.steps[1].text);
   });
 
   it('12–13: skipping stops everything, goes home, and stays skipped after logging in again', async () => {
@@ -397,7 +397,7 @@ describe('Guide in the app', () => {
     // Log in again somewhere else: only the server copy is there
     auth.user = { ...auth.user, onboarding: lastSent() };
     localStorage.clear();
-    open('/review');
+    open('/progress');
     await settle();
     expect(bubble()).toBeNull();
   });
@@ -448,19 +448,19 @@ describe('Guide in the app', () => {
 
   it('pauses while the chat is open, the browser tab is hidden or another tab skipped it', async () => {
     auth.user.onboarding = { startedAt: T };
-    open('/review');
-    await showsStep(1, 2);
+    open('/progress');
+    await showsStep(1, 3);
     act(() => openChat());
     await waitFor(() => expect(bubble()).toBeNull());
     act(() => closeChat());
-    await showsStep(1, 2);
+    await showsStep(1, 3);
 
     visibility = 'hidden';
     act(() => document.dispatchEvent(new Event('visibilitychange')));
     await waitFor(() => expect(bubble()).toBeNull());
     visibility = 'visible';
     act(() => document.dispatchEvent(new Event('visibilitychange')));
-    await showsStep(1, 2);
+    await showsStep(1, 3);
 
     act(() => window.dispatchEvent(new StorageEvent('storage', { key: storageKey('u1'), newValue: JSON.stringify({ skippedAt: T, tabs: {} }) })));
     await waitFor(() => expect(bubble()).toBeNull());

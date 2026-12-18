@@ -2,10 +2,10 @@ import { lazy, Suspense, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import {
-  LayoutDashboard, LibraryBig, GraduationCap, Brain, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles, Sprout,
+  LayoutDashboard, LibraryBig, GraduationCap, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles, Sprout,
 } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
-import { Badge, ErrorBoundary } from './ui.jsx';
+import { ErrorBoundary } from './ui.jsx';
 import GenerationIndicator from './GenerationIndicator.jsx';
 
 // The companion is an extra: loaded after the app, and never able to break it
@@ -15,13 +15,12 @@ const nav = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/tree', label: 'My Tree', icon: Sprout },
   { to: '/library', label: 'Library', icon: LibraryBig },
-  { to: '/review', label: 'Review', icon: Brain },
   { to: '/progress', label: 'Progress', icon: ChartLine },
   { to: '/usage', label: 'Usage', icon: Gauge },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
-export default function AppLayout({ dueCount }) {
+export default function AppLayout() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -61,9 +60,6 @@ export default function AppLayout({ dueCount }) {
           >
             <Icon aria-hidden className="size-[18px]" />
             <span className="flex-1">{label}</span>
-            {label === 'Review' && dueCount > 0 && (
-              <Badge tone="indigo">{dueCount > 99 ? '99+' : dueCount}</Badge>
-            )}
           </NavLink>
         ))}
       </nav>
@@ -138,7 +134,7 @@ export default function AppLayout({ dueCount }) {
             <Outlet />
           </main>
           <ErrorBoundary fallback={<></>}>
-            <Suspense fallback={null}><Sprig dueCount={dueCount} /></Suspense>
+            <Suspense fallback={null}><Sprig /></Suspense>
           </ErrorBoundary>
         </div>
       </div>

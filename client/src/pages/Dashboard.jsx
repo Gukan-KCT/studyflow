@@ -83,7 +83,7 @@ export default function Dashboard() {
               <ChartLine aria-hidden className="size-4" /> Progress
             </Link>
             <Link
-              to="/review"
+              to="/flashcards/due"
               className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:bg-slate-50"
             >
               <Brain aria-hidden className="size-4" />

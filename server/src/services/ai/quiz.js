@@ -6,8 +6,11 @@ import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
 import { publishJobEvent } from '../jobStream.js';
+import { avoidList, topUp } from './topUp.js';
+import { QUIZ_COUNT } from './limits.js';
 
 export const MAX_QUIZ_PER_CALL = 6;
+export { QUIZ_COUNT };
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
 
 /** Normalize student and reference answer strings for deterministic matching. */
@@ -321,7 +324,14 @@ export function dedupeQuiz(questions) {
   return out;
 }
 
-export async function generateQuiz({ userId, documentId, questionCount = 8, title, onProgress, signal, jobId, explicitCfg }) {
+const exactly = (n) => `Create exactly ${n} question${n === 1 ? '' : 's'} — fewer only if the content cannot support that many distinct questions.`;
+
+/** Labels each chunk with its page or slide, as every generation prompt does. */
+const labelChunks = (list, unit) => list
+  .map((c) => (c.pageStart != null ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}` : c.content))
+  .join('\n\n---\n\n');
+
+export async function generateQuiz({ userId, documentId, questionCount = QUIZ_COUNT.default, title, onProgress, signal, jobId, explicitCfg }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
   const jobStart = Date.now();
@@ -342,7 +352,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
 
   const meta = { userId, feature: 'quizzes', operationId: jobId || newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
-  const target = Math.max(3, Math.min(20, questionCount));
+  const target = Math.max(QUIZ_COUNT.min, Math.min(QUIZ_COUNT.max, Math.round(Number(questionCount) || QUIZ_COUNT.default)));
 
   const maxBatchChars = effectiveMapCharLimit(cfg);
   const contentBatches = buildQuizBatches(chunks, maxBatchChars, target);
@@ -427,7 +437,7 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
           messages: [
             {
               role: 'user',
-              content: `${GENERATION_INSTRUCTION}\nCreate at most ${plannedCount} questions.\n\n<content>\n${labeled}\n</content>`,
+              content: `${GENERATION_INSTRUCTION}\n${exactly(plannedCount)}\n\n<content>\n${labeled}\n</content>`,
             },
           ],
           maxTokens: tokenBudget,
@@ -517,7 +527,39 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
     { signal }
   );
 
-  const pooled = dedupeQuiz(taskOutputs.flat());
+  // The student asked for `target`: top up a shortfall (a failed call, duplicates, a short reply)
+  // with a few bounded calls over other parts of the document, never by repeating questions
+  let topUpRound = 0;
+  const topped = await topUp({
+    have: dedupeQuiz(taskOutputs.flat()),
+    target,
+    // No bigger per call than the planned calls, so no bigger token budget either
+    perCall: Math.min(MAX_QUIZ_PER_CALL, Math.max(1, ...tasks.map((t) => t.plannedCount))),
+    signal,
+    dedupe: dedupeQuiz,
+    request: async (count, pool) => {
+      onProgress?.({ stage: `Writing ${count} more question${count === 1 ? '' : 's'} to reach ${target}`, percent: 86 });
+      const shift = Math.floor((chunks.length * (++topUpRound)) / 3) % Math.max(1, chunks.length);
+      const rotated = [...chunks.slice(shift), ...chunks.slice(0, shift)];
+      const res = await chatCompletion({
+        ...cfg,
+        system: 'You are an expert exam writer. Use only the provided content. Always reply with a single valid JSON object.',
+        messages: [{
+          role: 'user',
+          content: `${GENERATION_INSTRUCTION}\n${exactly(count)} They must be NEW: do not repeat or rephrase any of these existing questions:\n${avoidList(pool.map((q) => q.prompt))}\n\n<content>\n${labelChunks(sampleContextChunks(rotated, maxBatchChars), unit)}\n</content>`,
+        }],
+        maxTokens: calculateItemTokenBudget({ feature: 'quiz', itemCount: count, provider: cfg.provider, baseUrl: cfg.baseUrl, model: cfg.model }),
+        temperature: 0.7,
+        json: true,
+        meta,
+        reasoningEffort: 'low',
+        signal,
+      });
+      assertGrounded(res.text, 'quiz generation');
+      return parseOrRecoverQuiz(res.text, res.finishReason);
+    },
+  });
+  const pooled = topped.items;
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
   onProgress?.({ stage: 'Saving quiz', percent: 90 });
@@ -550,12 +592,12 @@ export async function generateQuiz({ userId, documentId, questionCount = 8, titl
   });
   timing.wallClockExecutionMs = Date.now() - executionStart;
   timing.queueWaitMs = totalQueueWaitMs;
-  timing.providerRequestsCount = tasks.length;
+  timing.providerRequestsCount = tasks.length + topped.calls;
   timing.persistMs = Date.now() - persistStart;
   timing.totalDurationMs = Date.now() - jobStart;
   timing.totalJobDurationMs = timing.totalDurationMs;
 
-  return { ...quiz, timing };
+  return { ...quiz, timing, requested: target };
 }
 
 const GradeSchema = z.object({

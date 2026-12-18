@@ -7,8 +7,10 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api.js';
 import { useDocumentJobs } from '../lib/useJobs.js';
+import { QUIZ_COUNT, parseCount } from '../lib/generationLimits.js';
+import CountPicker, { ShortfallNotice } from './CountPicker.jsx';
 import { useJobStream } from '../lib/useJobStream.js';
-import { Button, Card, Select, Badge, ProgressBar, Modal, ErrorState, Spinner, Input, Tabs } from './ui.jsx';
+import { Button, Card, Badge, ProgressBar, Modal, ErrorState, Spinner, Input, Tabs } from './ui.jsx';
 import QuizAttemptResult, { submitAttempt, useRefreshAttempts } from './QuizAttemptResult.jsx';
 import clsx from 'clsx';
 
@@ -810,7 +812,8 @@ function ActiveQuizJobCard({ job, onCancel, cancelling, onComplete }) {
 
 export default function QuizzesTab({ document }) {
   const queryClient = useQueryClient();
-  const [count, setCount] = useState('8');
+  const [count, setCount] = useState(String(QUIZ_COUNT.default));
+  const questionCount = parseCount(count, QUIZ_COUNT);
   const [runningQuizId, setRunningQuizId] = useState(null);
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -839,7 +842,7 @@ export default function QuizzesTab({ document }) {
 
   const generate = useMutation({
     mutationFn: () =>
-      api.post(`/documents/${document.id}/quizzes/generate`, { questionCount: Number(count) }),
+      api.post(`/documents/${document.id}/quizzes/generate`, { questionCount }),
     onSuccess: () => {
       setError('');
       setDismissedJobId(null);
@@ -892,9 +895,13 @@ export default function QuizzesTab({ document }) {
   const stage = progress.stage || (activeJob?.status === 'QUEUED' ? 'Queued for processing…' : 'Generating quiz questions…');
 
   const jobFailed = recentJob?.status === 'FAILED' && !activeJob && dismissedJobId !== recentJob.id;
+  const finished = recentJob?.status === 'COMPLETED' && !activeJob && dismissedJobId !== recentJob.id ? recentJob.result : null;
 
   return (
     <div className="space-y-4">
+      {finished && (
+        <ShortfallNotice made={finished.questionCount} requested={finished.requested} noun="question" onDismiss={() => setDismissedJobId(recentJob.id)} />
+      )}
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
@@ -933,12 +940,8 @@ export default function QuizzesTab({ document }) {
               <p className="text-sm text-slate-500">Multiple choice and short-answer questions from this document, graded automatically.</p>
             </div>
             <div className="flex items-center gap-2">
-              <Select value={count} onChange={(e) => setCount(e.target.value)} className="w-32" aria-label="Number of questions">
-                <option value="5">5 questions</option>
-                <option value="8">8 questions</option>
-                <option value="12">12 questions</option>
-              </Select>
-              <Button onClick={() => generate.mutate()} loading={generate.isPending}>
+              <CountPicker value={count} onChange={setCount} limits={QUIZ_COUNT} label="Number of questions" />
+              <Button onClick={() => generate.mutate()} loading={generate.isPending} disabled={questionCount === null}>
                 {!generate.isPending && <Sparkles aria-hidden className="size-4" />}
                 {generate.isPending ? 'Starting…' : 'Generate quiz'}
               </Button>

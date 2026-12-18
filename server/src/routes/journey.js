@@ -121,7 +121,7 @@ export async function buildJourney(userId, { tz = 0, now = new Date() } = {}, db
       id: `reviews-${key}`, type: 'CARDS_REVIEWED', at: day.at,
       title: `Reviewed ${day.count} flashcard${day.count === 1 ? '' : 's'}`,
       detail: { count: day.count, ratings: day.ratings, decks: [...day.decks.values()].slice(0, 5) },
-      href: '/review',
+      href: '/progress',
     });
   }
 
@@ -208,7 +208,7 @@ async function recommend(userId, now, db) {
       id: 'due-cards', kind: 'REVIEW_DUE', priority: 'HIGH',
       title: `Review ${dueCount} due flashcard${dueCount === 1 ? '' : 's'}`,
       reason: 'Spaced repetition works best when due cards are reviewed on time.',
-      href: '/review', action: 'Start review',
+      href: '/flashcards/due', action: 'Start review',
     });
   }
 

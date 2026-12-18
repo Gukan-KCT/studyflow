@@ -6,10 +6,13 @@ import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
 import { publishJobEvent } from '../jobStream.js';
+import { avoidList, topUp } from './topUp.js';
+import { FLASHCARD_COUNT } from './limits.js';
 
 const PAGE_LABEL = { pdf: 'page', pptx: 'slide' };
 
 export const MAX_CARDS_PER_CALL = 8;
+export { FLASHCARD_COUNT };
 
 export const CardItemSchema = z.object({
   front: z.string().trim().min(3, 'front too short').max(500),
@@ -282,7 +285,14 @@ export function dedupe(cards) {
   return out;
 }
 
-export async function generateFlashcards({ userId, documentId, deckName, cardCount = 12, onProgress, signal, jobId, explicitCfg }) {
+const exactly = (n) => `Create exactly ${n} card${n === 1 ? '' : 's'} — fewer only if the content cannot support that many distinct cards.`;
+
+/** Labels each chunk with its page or slide, as every generation prompt does. */
+const labelChunks = (list, unit) => list
+  .map((c) => (c.pageStart != null ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}` : c.content))
+  .join('\n\n---\n\n');
+
+export async function generateFlashcards({ userId, documentId, deckName, cardCount = FLASHCARD_COUNT.default, onProgress, signal, jobId, explicitCfg }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
   const jobStart = Date.now();
@@ -303,7 +313,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
 
   const meta = { userId, feature: 'flashcards', operationId: jobId || newOperationId() };
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
-  const target = Math.max(4, Math.min(30, cardCount));
+  const target = Math.max(FLASHCARD_COUNT.min, Math.min(FLASHCARD_COUNT.max, Math.round(Number(cardCount) || FLASHCARD_COUNT.default)));
 
   // Provider-aware batch size: Darkbloom gets 4,000 characters to prevent request drop
   const mapBatchCharLimit = effectiveMapCharLimit(cfg);
@@ -388,7 +398,7 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
           messages: [
             {
               role: 'user',
-              content: `${GENERATION_INSTRUCTION}\nCreate at most ${plannedCount} cards.\n\n<content>\n${labeled}\n</content>`,
+              content: `${GENERATION_INSTRUCTION}\n${exactly(plannedCount)}\n\n<content>\n${labeled}\n</content>`,
             },
           ],
           maxTokens: tokenBudget,
@@ -466,7 +476,39 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
     { signal }
   );
 
-  const pooled = dedupe(taskOutputs.flat());
+  // The student asked for `target`: top up a shortfall (a failed call, duplicates, a short reply)
+  // with a few bounded calls over other parts of the document, never by copying cards
+  let topUpRound = 0;
+  const topped = await topUp({
+    have: dedupe(taskOutputs.flat()),
+    target,
+    // No bigger per call than the planned calls, so no bigger token budget either
+    perCall: Math.min(MAX_CARDS_PER_CALL, Math.max(1, ...tasks.map((t) => t.plannedCount))),
+    signal,
+    dedupe,
+    request: async (count, pool) => {
+      onProgress?.({ stage: `Writing ${count} more card${count === 1 ? '' : 's'} to reach ${target}`, percent: 86 });
+      const shift = Math.floor((chunks.length * (++topUpRound)) / 3) % Math.max(1, chunks.length);
+      const rotated = [...chunks.slice(shift), ...chunks.slice(0, shift)];
+      const res = await chatCompletion({
+        ...cfg,
+        system: 'You are an expert study assistant creating flashcards. Use only the provided content. Always reply with a single valid JSON object.',
+        messages: [{
+          role: 'user',
+          content: `${GENERATION_INSTRUCTION}\n${exactly(count)} They must be NEW: do not repeat or rephrase any of these existing card fronts:\n${avoidList(pool.map((c) => c.front))}\n\n<content>\n${labelChunks(sampleContextChunks(rotated, mapBatchCharLimit), unit)}\n</content>`,
+        }],
+        maxTokens: calculateItemTokenBudget({ feature: 'flashcards', itemCount: count, provider: cfg.provider, baseUrl: cfg.baseUrl, model: cfg.model }),
+        temperature: 0.6,
+        json: true,
+        meta,
+        reasoningEffort: 'low',
+        signal,
+      });
+      assertGrounded(res.text, 'flashcard generation');
+      return parseOrRecoverCards(res.text, res.finishReason);
+    },
+  });
+  const pooled = topped.items;
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
   onProgress?.({ stage: 'Saving flashcard deck', percent: 90 });
@@ -489,11 +531,11 @@ export async function generateFlashcards({ userId, documentId, deckName, cardCou
   });
   timing.wallClockExecutionMs = Date.now() - executionStart;
   timing.queueWaitMs = totalQueueWaitMs;
-  timing.providerRequestsCount = tasks.length;
+  timing.providerRequestsCount = tasks.length + topped.calls;
   timing.persistMs = Date.now() - persistStart;
   timing.totalDurationMs = Date.now() - jobStart;
   timing.totalJobDurationMs = timing.totalDurationMs;
 
-  return { ...deck, timing };
+  return { ...deck, timing, requested: target };
 }
 //

@@ -66,11 +66,15 @@ function wrap(ui, { route = '/' } = {}) {
 
 beforeEach(() => {
   window.sessionStorage.clear();
+  // The original deck's slides, drawn by the server
+  fetchFile.mockReset();
+  fetchFile.mockImplementation(async (path) => ({ text: async () => `<p>${path.split('/').pop()}</p>` }));
   scrolledTo.length = 0;
   api.get.mockReset();
   api.get.mockImplementation((url) => {
     if (url === `/documents/${DOC_ID}`) return Promise.resolve({ document: deck });
     if (url === `/documents/${DOC_ID}/text`) return Promise.resolve({ markdown, chunks: [] });
+    if (url === `/documents/${DOC_ID}/preview`) return Promise.resolve({ kind: 'slides', slideCount: 3, width: 960, height: 540 });
     if (url.startsWith('/chat/sessions?')) return Promise.resolve({ sessions: [{ id: SESSION_ID, title: session.title, updatedAt: session.messages[1].createdAt }] });
     if (url === `/chat/sessions/${SESSION_ID}`) return Promise.resolve({ session });
     if (url.startsWith('/chat/sessions/')) return Promise.reject(new ApiError(404, 'Not found'));
@@ -81,14 +85,15 @@ beforeEach(() => {
 const activeTab = () => screen.getAllByRole('tab').find((t) => t.getAttribute('aria-selected') === 'true')?.textContent;
 
 describe('AI Tutor source navigation', () => {
-  it('first citation click opens the cited slide and keeps the conversation', async () => {
+  it('first citation click opens the cited slide of the original deck and keeps the conversation', async () => {
     const user = userEvent.setup();
     window.sessionStorage.setItem(`studyflow.tutor.${DOC_ID}.session`, SESSION_ID);
     wrap(<DocumentPage />, { route: `/library/${DOC_ID}?tab=tutor` });
 
     await user.click(await screen.findByRole('button', { name: /Slide 3 · Memory/ }));
-    await screen.findByText('Memory and tools');
-    await waitFor(() => expect(scrolledTo).toContain('page-3'));
+    expect(await screen.findByTitle('Slide 3 of 3')).toHaveAttribute('srcdoc', '<p>3</p>');
+    expect(screen.getByLabelText('Slide number')).toHaveValue('3');
+    expect(fetchFile).toHaveBeenCalledWith(`/documents/${DOC_ID}/preview/slides/3`);
     // the stale ?tab=tutor used to bounce the page straight back to the tutor
     await act(() => new Promise((r) => setTimeout(r, 50)));
     expect(activeTab()).toBe('Document');
@@ -99,11 +104,13 @@ describe('AI Tutor source navigation', () => {
     expect(screen.getByRole('combobox')).toHaveValue(SESSION_ID);
 
     // the second citation targets its own slide
-    scrolledTo.length = 0;
     await user.click(screen.getByRole('button', { name: /Slide 2 · Loop/ }));
-    await waitFor(() => expect(scrolledTo).toContain('page-2'));
-    expect(scrolledTo).not.toContain('page-3');
+    expect(await screen.findByTitle('Slide 2 of 3')).toHaveAttribute('srcdoc', '<p>2</p>');
     expect(api.post).not.toHaveBeenCalled();
+
+    // the extracted text is one click away, and its citations still land on their slide
+    await user.click(screen.getByRole('button', { name: 'Extracted text' }));
+    await screen.findByText('Memory and tools');
   });
 
   it('switching tabs keeps the conversation; only New conversation clears it', async () => {
@@ -136,19 +143,25 @@ describe('AI Tutor source navigation', () => {
 
   it('PDF viewer applies a citation jump once the file has loaded', async () => {
     let finishLoad;
-    fetchFile.mockReturnValue(new Promise((r) => { finishLoad = r; }));
     const page = { getViewport: () => ({ width: 100, height: 100 }), render: () => ({ promise: Promise.resolve(), cancel() {} }) };
-    pdfjs.getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 12, getPage: () => Promise.resolve(page), destroy() {} }) });
+    pdfjs.getDocument.mockReturnValue({ promise: new Promise((r) => { finishLoad = r; }) });
     HTMLCanvasElement.prototype.getContext = () => ({});
 
     render(<PdfViewer documentId="doc-pdf" jumpTo={{ page: 7, at: 1 }} />);
     // the jump arrives before the PDF exists (the old fixed timeout lost it here)
-    await act(async () => finishLoad({ arrayBuffer: async () => new ArrayBuffer(8) }));
+    await act(async () => finishLoad({ numPages: 12, getPage: () => Promise.resolve(page), destroy() {} }));
     await waitFor(() => expect(screen.getByLabelText('Page number')).toHaveValue('7'));
   });
 
+  it('PDF viewer reads the file in byte ranges, with the session cookie', () => {
+    pdfjs.getDocument.mockReturnValue({ promise: new Promise(() => {}) });
+    render(<PdfViewer documentId="doc-pdf" />);
+    expect(pdfjs.getDocument).toHaveBeenLastCalledWith(expect.objectContaining({
+      url: '/api/documents/doc-pdf/file', withCredentials: true, disableStream: true, disableAutoFetch: true, isEvalSupported: false,
+    }));
+  });
+
   it('PDF viewer ignores a page outside the document', async () => {
-    fetchFile.mockResolvedValue({ arrayBuffer: async () => new ArrayBuffer(8) });
     const page = { getViewport: () => ({ width: 100, height: 100 }), render: () => ({ promise: Promise.resolve(), cancel() {} }) };
     pdfjs.getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 12, getPage: () => Promise.resolve(page), destroy() {} }) });
     HTMLCanvasElement.prototype.getContext = () => ({});

@@ -45,7 +45,7 @@ export default function Progress() {
       description="Your study activity and performance"
       actions={
         d.dueCount > 0 && (
-          <Link to="/review">
+          <Link to="/flashcards/due">
             <Button><Brain aria-hidden className="size-4" /> Review {d.dueCount} due cards</Button>
           </Link>
         )

@@ -92,13 +92,6 @@ export const TOURS = {
       step('tutor-ask', 'Type your question here. Enter sends it; Shift+Enter starts a new line.'),
     ],
   },
-  review: {
-    label: 'Review',
-    steps: [
-      step('review-header', 'Review uses spaced repetition: cards come back just before you’d forget them. When some are due, start them all from here.'),
-      step('review-decks', 'Or pick a single deck. The cards you find easy come back less often.'),
-    ],
-  },
   progress: {
     label: 'Progress',
     steps: [
