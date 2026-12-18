@@ -7,7 +7,8 @@ import { reviewEvents, taskEvent } from '../src/services/game/activity.js';
 import { pickMissions } from '../src/services/game/missions.js';
 import { rank, rankingScore } from '../src/services/game/leaderboard.js';
 import { taskUrgency } from '../src/services/game/coach.js';
-import { ITEMS, SLOTS, resolveEquipped } from '../src/services/game/catalog.js';
+import { ITEMS, SLOTS, onSale, ownsItem, resolveEquipped } from '../src/services/game/catalog.js';
+import { ACHIEVEMENTS } from '../src/services/game/achievements.js';
 
 describe('game rules', () => {
   it('computes levels exactly at their boundaries', () => {
@@ -141,5 +142,44 @@ describe('game rules', () => {
       expect(ITEMS.find((i) => i.slot === slot && i.id === fallback)?.price).toBe(0);
     }
     expect(resolveEquipped({ species: 'bogus', season: 'winter' })).toMatchObject({ species: 'oak', season: 'winter' });
+  });
+
+  it('offers nine everyday outfits, four special ones and six colours, each unlocked by an existing system', () => {
+    const outfits = ITEMS.filter((i) => i.slot === 'outfit');
+    expect(outfits.filter((i) => i.section === 'variants').map((i) => i.id))
+      .toEqual(['student', 'scholar', 'hoodie', 'labcoat', 'jacket', 'uniform', 'wizard', 'headphones', 'backpack']);
+    expect(outfits.filter((i) => i.section === 'special').map((i) => i.id)).toEqual(['graduation', 'night', 'festival', 'limited']);
+    expect(ITEMS.filter((i) => i.slot === 'hair').map((i) => i.id)).toEqual(['blue', 'brown', 'teal', 'purple', 'red', 'white']);
+    const achievementKeys = new Set(ACHIEVEMENTS.map((a) => a.key));
+    for (const i of [...outfits, ...ITEMS.filter((x) => x.slot === 'hair')]) {
+      expect(i.description).toBeTruthy();
+      if (i.achievement) expect(achievementKeys.has(i.achievement)).toBe(true);
+      expect(i.window).toBeNull(); // nothing pretends to be time-limited
+    }
+    expect(resolveEquipped({})).toMatchObject({ outfit: 'student', hair: 'blue' });
+    expect(resolveEquipped({ outfit: 'pyjamas', hair: 'green' })).toMatchObject({ outfit: 'student', hair: 'blue' });
+  });
+
+  it('decides ownership from coins, levels and achievements, and keeps what was bought', () => {
+    const get = (key) => ITEMS.find((i) => i.key === key);
+    const fresh = { level: 1, bought: new Set(), earned: new Set() };
+    expect(ownsItem(get('outfit:student'), fresh)).toBe(true);
+    expect(ownsItem(get('outfit:scholar'), fresh)).toBe(false);
+    expect(ownsItem(get('outfit:scholar'), { ...fresh, level: 2 })).toBe(true);
+    expect(ownsItem(get('outfit:hoodie'), { ...fresh, level: 30 })).toBe(false); // coins, not levels
+    expect(ownsItem(get('outfit:hoodie'), { ...fresh, bought: new Set(['outfit:hoodie']) })).toBe(true);
+    expect(ownsItem(get('outfit:graduation'), { ...fresh, level: 30 })).toBe(false);
+    expect(ownsItem(get('outfit:graduation'), { ...fresh, earned: new Set(['perfect-score']) })).toBe(true);
+    expect(ownsItem(get('hair:white'), { ...fresh, level: 6 })).toBe(true);
+    expect(ownsItem(get('species:maple'), fresh)).toBe(false);
+    expect(ownsItem(get('species:oak'), fresh)).toBe(true);
+  });
+
+  it('only stops selling items that have a sale window', () => {
+    expect(onSale({ window: null })).toBe(true);
+    const window = { from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' };
+    expect(onSale({ window }, new Date('2026-12-18T00:00:00Z'))).toBe(true);
+    expect(onSale({ window }, new Date('2027-01-02T00:00:00Z'))).toBe(false);
+    expect(onSale({ window }, new Date('2026-11-30T00:00:00Z'))).toBe(false);
   });
 });

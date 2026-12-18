@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 import { renderWithProviders, screen, waitFor, within } from './test/test-utils.jsx';
 import {
-  bounceBack, clampOffset, dockSize, finishedTasks, idleOffset, isDrag, moodFor, pageKeyOf, pickOther, reactionsFor, returnMs, suggestionsFor, HOLD_MS, SETTLE_MS,
+  clampOffset, dockSize, finishedTasks, isDrag, moodFor, pageKeyOf, pickOther, reactionsFor, suggestionsFor,
 } from './components/sprig/behavior.js';
 import { closeChat, getLive, openChat, resetStore, setFloating, tellSprig, useChat } from './components/sprig/store.js';
 import Companion from './components/tree/Companion.jsx';
@@ -56,46 +56,7 @@ describe('Sprig’s rules', () => {
     expect(clampOffset({ x: -100, y: -40 }, view, dock)).toEqual({ x: -100, y: -40 });
   });
 
-  it('floats gently: mostly up and down, a little sideways, slowly', () => {
-    const samples = Array.from({ length: 400 }, (_, i) => idleOffset(i * 50));
-    const ys = samples.map((s) => s.y);
-    const xs = samples.map((s) => s.x);
-    expect(Math.max(...ys)).toBeGreaterThan(3.5);
-    expect(Math.max(...ys.map(Math.abs))).toBeLessThanOrEqual(4);
-    expect(Math.max(...xs.map(Math.abs))).toBeLessThanOrEqual(1.5);
-    // slow: within one frame it barely moves
-    expect(Math.abs(idleOffset(1016).y - idleOffset(1000).y)).toBeLessThan(0.15);
-  });
-
-  it('after a drag: pauses, swings back along a fading sine wave, settles, and ends exactly home', () => {
-    const drop = { x: -400, y: -300 };
-    expect(bounceBack(drop, 0)).toMatchObject({ ...drop, phase: 'hold' });
-    expect(bounceBack(drop, HOLD_MS - 1)).toMatchObject({ ...drop, phase: 'hold' });
-    const travel = returnMs(500);
-    // On the way, the sideways swing (off the straight line home) rises and falls, getting smaller
-    const off = (t) => {
-      const p = bounceBack(drop, HOLD_MS + t * travel);
-      expect(p.phase).toBe('return');
-      return (p.x * drop.y - p.y * drop.x) / 500; // distance from the line to the corner
-    };
-    const swings = [0.1, 0.3, 0.5, 0.7, 0.9].map((t) => Math.abs(off(t)));
-    expect(swings[0]).toBeGreaterThan(swings[4]);
-    expect(Math.max(...swings)).toBeLessThanOrEqual(22);
-    expect(Math.sign(off(0.1))).not.toBe(Math.sign(off(0.3))); // it goes back and forth
-    // Gets closer to home as it goes
-    const dist = (t) => { const p = bounceBack(drop, HOLD_MS + t * travel); return Math.hypot(p.x, p.y); };
-    expect(dist(0.2)).toBeGreaterThan(dist(0.6));
-    expect(dist(0.6)).toBeGreaterThan(dist(0.95));
-    expect(bounceBack(drop, HOLD_MS + travel + 10).phase).toBe('settle');
-    expect(bounceBack(drop, HOLD_MS + travel + SETTLE_MS + 1)).toEqual({ x: 0, y: 0, phase: 'done', squash: 0 });
-  });
-
-  it('with reduced motion goes straight home, quickly, without swinging', () => {
-    const drop = { x: -200, y: 0 };
-    expect(bounceBack(drop, 0, { reduced: true }).phase).toBe('return');
-    expect(bounceBack(drop, 125, { reduced: true })).toMatchObject({ x: -100, y: 0 });
-    expect(bounceBack(drop, 260, { reduced: true }).phase).toBe('done');
-  });
+  // Floating, dragging and the way home are tested frame by frame in sprig-motion.test.js
 
   it('knows the page it is on and suggests questions for it', () => {
     expect(pageKeyOf('/documents/abc').key).toBe('DOCUMENT');
@@ -107,14 +68,14 @@ describe('Sprig’s rules', () => {
     expect(suggestionsFor('/')).toContain('What are my pending tasks?');
   });
 
-  it('takes its colours from the active theme and keeps its face', () => {
+  it('is drawn as crisp pixels, with its evolution badge in theme colours, and keeps its face', () => {
     const { container } = render(<svg><Companion form="sprite" accessory="none" /></svg>);
     const skin = container.querySelector('.sg-skin');
     expect(skin).toHaveClass('sg-form-sprite');
-    const fills = [...container.querySelectorAll('path,circle,ellipse')].map((el) => el.getAttribute('fill'));
-    expect(fills).toContain('var(--sg-body)');
-    expect(fills).toContain('var(--sg-leaf)');
-    expect(fills.filter((f) => /^#(9ad77f|7fcf9a|63b88f|8fc7e8|4fa05e|6dbd72)$/i.test(f ?? ''))).toEqual([]);
+    expect(container.querySelector('[shape-rendering="crispEdges"]')).toBeTruthy();
+    expect(container.querySelectorAll('image, path, circle, ellipse')).toHaveLength(0);
+    const fills = [...container.querySelectorAll('rect')].map((el) => el.getAttribute('fill'));
+    expect(fills.some((f) => f?.startsWith('var(--sg-leaf'))).toBe(true);
     expect(container.querySelector('.sg-face')).toBeTruthy();
     expect(sprigCss).toMatch(/--sg-a: var\(--sf-accent/);
     expect(sprigCss).toMatch(/\[data-mode='light'\] \.sg-skin/);
@@ -236,14 +197,22 @@ describe('Sprig in the app', () => {
     expect(dock()).not.toHaveClass('sg-drag');
     move(sprite(), 700, 500);
     expect(dock()).toHaveClass('sg-drag');
-    await waitFor(() => expect(mover().style.transform).toMatch(/translate3d\(-300\.00px, -200\.00px/));
+    expect(dock()).toHaveAttribute('data-state', 'dragging');
+    // follows the pointer smoothly and catches up with it
+    const drawn = () => mover().style.transform.match(/translate3d\(([-\d.]+)px, ([-\d.]+)px/).slice(1).map(Number);
+    await waitFor(() => { const [x, y] = drawn(); expect(Math.hypot(x + 300, y + 200)).toBeLessThan(3); });
+    expect(mover().style.transform).toMatch(/rotate\(-?\d+\.\d+deg\)/);
     release(sprite(), 700, 500);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(dock()).toHaveClass('sg-return');
-    // ...and comes back on its own, then floats again
-    await waitFor(() => expect(dock()).not.toHaveClass('sg-return'), { timeout: 4000 });
-    const [x, y] = mover().style.transform.match(/-?\d+\.\d+/g).map(Number);
-    expect(Math.hypot(x, y)).toBeLessThan(1);
+    expect(dock()).toHaveAttribute('data-state', 'released');
+    // ...pauses, comes back on its own, settles, then floats again
+    const seen = new Set();
+    await waitFor(() => { seen.add(dock().dataset.state); expect(dock()).toHaveAttribute('data-state', 'idle'); }, { timeout: 5000, interval: 20 });
+    expect(seen).toContain('returning');
+    expect(dock()).not.toHaveClass('sg-return');
+    const [x, y] = drawn();
+    expect(Math.hypot(x, y)).toBeLessThan(5); // home, floating gently
     expect(dock().style.right).toBe('22px');
     expect(api.patch).not.toHaveBeenCalled();
     expect(Object.keys(localStorage).filter((k) => /position/i.test(k))).toEqual([]);
@@ -351,6 +320,26 @@ describe('Sprig in the app', () => {
     expect(screen.getByText('second')).toBeInTheDocument();
     expect(list.scrollTop).toBe(100);
   });
+
+  it('blinks now and then on its own, not on a fixed loop', async () => {
+    open();
+    await screen.findByTestId('sprig');
+    await waitFor(() => expect(sprite()).toHaveAttribute('data-blink'), { timeout: 4000, interval: 10 });
+    await waitFor(() => expect(sprite()).not.toHaveAttribute('data-blink'), { timeout: 1000, interval: 10 });
+    expect(sprigCss).toMatch(/\.sg-dock \.px-eyes, \.sg-dock \.px-shut \{ animation: none; \}/);
+    expect(sprigCss).toMatch(/\[data-blink\] \.px-shut \{ visibility: visible; \}/);
+    expect(sprite().querySelector('.px-shut')).toBeTruthy();
+  });
+
+  it('nods when a message is sent', async () => {
+    api.post.mockImplementation(() => new Promise(() => {}));
+    const { user } = open();
+    await screen.findByTestId('sprig');
+    click(sprite());
+    await user.type(await screen.findByLabelText('Message Pip'), 'hi{Enter}');
+    // after the hello and opening waves that are already queued
+    await waitFor(() => expect(getLive().action).toBe('nod'), { timeout: 8000, interval: 20 });
+  }, 12_000);
 
   it('reacts with a small wave when opened and a hop when it answers', async () => {
     open();

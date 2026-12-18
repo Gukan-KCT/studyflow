@@ -29,15 +29,17 @@
 
 /* ── The corner companion ── */
 .sg-dock { position: fixed; z-index: 30; touch-action: none; user-select: none; -webkit-user-select: none; }
-.sg-mover { position: relative; width: 100%; height: 100%; will-change: transform; transform-origin: 50% 100%; }
+/* Moved and tilted every frame by Sprig.jsx (motion.js); it sways around its middle, like something floating */
+.sg-mover { position: relative; width: 100%; height: 100%; will-change: transform; transform-origin: 50% 60%; }
 .sg-sprite {
   position: relative; width: 100%; height: 100%; border-radius: 9999px; cursor: grab; touch-action: none;
-  -webkit-tap-highlight-color: transparent; transition: transform 160ms ease, filter 160ms ease, opacity 300ms ease;
+  -webkit-tap-highlight-color: transparent; transition: transform 220ms cubic-bezier(0.3, 0.7, 0.4, 1), filter 220ms ease, opacity 300ms ease;
 }
 .sg-sprite:hover { filter: drop-shadow(0 6px 10px rgb(0 0 0 / 0.22)); }
 .sg-sprite:focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 3px; }
-.sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.08); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.3)); }
-.sg-return .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.22)); }
+/* Lifted a little while held; the shadow eases back down on the way home */
+.sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.05); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.28)); }
+.sg-return .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
 .sg-figure { display: block; overflow: visible; pointer-events: none; }
 
 /* Room below the page content (set by Sprig.jsx), so nothing ends up under it */
@@ -53,6 +55,31 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 .sg-arm-point { transform-origin: 0 50%; animation: sg-arm-point 620ms ease-in-out 6 alternate; }
 .sg-bit { opacity: 0; animation: sg-bit 1.5s cubic-bezier(0.15, 0.7, 0.3, 1) both; }
 
+/* ── The pixel-art student (Companion.jsx, pixelArt.js) ── */
+/* Blinking swaps to a shut-eye frame, so the pixels stay whole. In scenes it is a slow loop; in the
+   corner, Sprig.jsx blinks at uneven times by setting data-blink. */
+.px-shut { visibility: hidden; }
+.px-eyes, .px-shut { animation: px-blink 5.2s step-end infinite; }
+.px-shut { animation-name: px-blink-shut; }
+.sg-dock .px-eyes, .sg-dock .px-shut { animation: none; }
+.sg-dock .sg-sprite[data-blink] .px-eyes { visibility: hidden; }
+.sg-dock .sg-sprite[data-blink] .px-shut { visibility: visible; }
+
+/* Night mode glows softly; later forms get a faint halo in the theme's colour */
+.px-aura-night .px-figure { filter: drop-shadow(0 0 1.2px rgb(140 160 255 / 0.95)) drop-shadow(0 0 3px rgb(120 90 255 / 0.55)); }
+.px-aura-form .px-figure { filter: drop-shadow(0 0 1.5px var(--sg-glow)); }
+.sg-form-elder.px-aura-form .px-figure { filter: drop-shadow(0 0 1.5px var(--sg-glow)) drop-shadow(0 0 4px var(--sg-glow)); }
+
+/* Small outfit reactions, kept slow and one pixel big so they never distract */
+.px-head, .px-back, .px-tassel, .px-flutter, .px-sparkle, [data-layer='headwear'] { transform-box: fill-box; }
+.px-fx-headphones .px-head { animation: px-bob 1.3s step-end infinite; }
+.px-fx-backpack .px-back { animation: px-bob 2.4s step-end infinite; }
+.px-tassel { transform-origin: 0 0; animation: px-tassel 3s ease-in-out infinite; }
+.px-flutter { transform-origin: 0 0; animation: px-bob 1.6s step-end infinite reverse; }
+.px-sparkle { transform-origin: 50% 50%; animation: px-twinkle 2.2s ease-in-out infinite; }
+.px-fx-graduation .sg-a-cheer [data-layer='headwear'], .px-fx-graduation .sg-a-celebrate [data-layer='headwear'],
+.px-fx-graduation .sg-a-jump [data-layer='headwear'] { animation: px-cap 700ms ease-out 2; }
+
 .sg-a-jump { animation-name: sg-jump; }
 .sg-a-hop { animation-name: sg-hop; }
 .sg-a-spin { animation-name: sg-spin; }
@@ -61,6 +88,7 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 .sg-a-wobble { animation-name: sg-wobble; }
 .sg-a-stretch { animation-name: sg-stretch; }
 .sg-a-look { animation-name: sg-look; }
+.sg-a-nod { animation-name: sg-nod; }
 .sg-a-cheer { animation-name: sg-cheer; }
 .sg-a-celebrate { animation-name: sg-celebrate; }
 .sg-a-evolve { animation-name: sg-evolve; }
@@ -105,8 +133,15 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 @keyframes sg-sway { 0%, 100% { transform: none; } 25%, 70% { transform: rotate(-5deg); } 48% { transform: rotate(3deg); } }
 @keyframes sg-wobble { 0%, 100% { transform: none; } 15%, 55% { transform: rotate(-8deg) scale(1.03, 0.98); } 35%, 75% { transform: rotate(8deg) scale(0.98, 1.03); } }
 @keyframes sg-stretch { 0%, 100% { transform: none; } 30% { transform: scale(1.1, 0.88); } 55%, 75% { transform: scale(0.92, 1.12); } }
+@keyframes sg-nod { 0%, 100% { transform: none; } 35% { transform: translateY(1.5px) rotate(-3deg); } 70% { transform: translateY(-1px) rotate(1deg); } }
 @keyframes sg-look { 0%, 100% { transform: none; } 20%, 40% { transform: rotate(-9deg) translateX(-2px); } 60%, 80% { transform: rotate(9deg) translateX(2px); } }
 @keyframes sg-cheer { 0%, 33%, 66%, 100% { transform: scale(1.07, 0.92); } 16% { transform: translateY(-11px) rotate(-8deg); } 50% { transform: translateY(-13px) rotate(8deg); } 83% { transform: translateY(-8px); } }
+@keyframes px-blink { 0%, 96.5% { visibility: visible; } 97% { visibility: hidden; } 98.5% { visibility: visible; } }
+@keyframes px-blink-shut { 0%, 96.5% { visibility: hidden; } 97% { visibility: visible; } 98.5% { visibility: hidden; } }
+@keyframes px-bob { 0% { transform: none; } 50% { transform: translateY(1px); } }
+@keyframes px-tassel { 0%, 100% { transform: rotate(0deg); } 50% { transform: rotate(7deg); } }
+@keyframes px-twinkle { 0%, 100% { opacity: 0.15; transform: scale(0.6); } 45% { opacity: 1; transform: scale(1); } }
+@keyframes px-cap { 0%, 100% { transform: none; } 40% { transform: translateY(-3px) rotate(-6deg); } }
 @keyframes sg-celebrate {
   0%, 100% { transform: none; } 10% { transform: scale(1.12, 0.84); } 22% { transform: translateY(-14px) scaleX(-1); } 32% { transform: translateY(-14px) scaleX(1); }
   44% { transform: scale(1.1, 0.88); } 56% { transform: translateY(-11px) rotate(-12deg); } 68% { transform: scale(1.06, 0.94); } 80% { transform: translateY(-11px) rotate(12deg); } 92% { transform: scale(1.05, 0.94); }
@@ -123,4 +158,14 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
   .sg-drag .sg-sprite { transform: none; }
   .sg-chat { animation: none; }
   .sg-bit { display: none; }
+  .px-head, .px-back, .px-tassel, .px-flutter, .px-eyes, .px-shut, [data-layer='headwear'] { animation: none !important; }
+  .px-sparkle { animation: none !important; opacity: 0.8; }
+}
+
+/* The wardrobe's preview stage, tinted by the theme's accent */
+.px-stage {
+  background:
+    radial-gradient(110% 80% at 50% 100%, color-mix(in oklab, var(--sf-accent, #6366f1) 30%, transparent), transparent 72%),
+    color-mix(in oklab, var(--sf-accent, #6366f1) 9%, transparent);
+  border: 1px solid color-mix(in oklab, var(--sf-accent, #6366f1) 26%, transparent);
 }
