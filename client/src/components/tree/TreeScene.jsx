@@ -2,7 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { FIRST_TREE, GROUND_Y, buildPine, buildTree, noise } from './treeShape.js';
 import { prefersReducedMotion } from '../dashboard/motion.jsx';
-import LiveCompanion from '../sprig/LiveCompanion.jsx';
+import Companion from './Companion.jsx';
+import { BuddyAnchor } from './SceneBuddy.jsx';
 import { Land, Nature } from './Island.jsx';
 
 const FOLIAGE = {
@@ -231,8 +232,11 @@ export const growthOf = (tree) => tree.index + tree.progress;
 /**
  * The whole scene. `celebrate` is a counter: each new value plays the burst.
  * Nothing here is ever shown wilting; a pause simply leaves the tree as it is.
+ * `instant` shows the tree whole at once instead of growing it in; `still`
+ * also freezes the scene's motion (for small previews); `label` replaces the
+ * spoken name.
  */
-export default function TreeScene({ tree, equipped, companion, celebrate = 0, start, className }) {
+export default function TreeScene({ tree, equipped, companion, celebrate = 0, start, className, instant = false, still = false, label }) {
   const ids = useId().replace(/[^a-zA-Z0-9]/g, '');
   const { species, background, season, decoration, effect } = equipped;
   const colors = foliageFor(species, season);
@@ -254,7 +258,10 @@ export default function TreeScene({ tree, equipped, companion, celebrate = 0, st
   const burstY = shape ? (shape.top + GROUND_Y) / 2 - 20 : 220;
 
   return (
-    <svg viewBox="0 0 400 300" preserveAspectRatio="xMidYMax slice" role="img" aria-label={`Your tree: ${tree.name}`} className={clsx('block w-full', className)}>
+    <svg
+      viewBox="0 0 400 300" preserveAspectRatio="xMidYMax slice" role="img" aria-label={label ?? `Your tree: ${tree.name}`}
+      className={clsx('block w-full', (instant || still) && 'tr-instant', still && 'tr-still', className)} data-species={species} data-background={background} data-season={season} data-decoration={decoration} data-effect={effect}
+    >
       <defs>
         <linearGradient id={`${ids}-sky`} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor={(SKY[background] ?? SKY.meadow)[0]} /><stop offset="0.85" stopColor={(SKY[background] ?? SKY.meadow)[1]} /></linearGradient>
         <linearGradient id={`${ids}-ground`} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor={(GROUND[season] ?? GROUND.summer)[0]} /><stop offset="1" stopColor={(GROUND[season] ?? GROUND.summer)[1]} /></linearGradient>
@@ -273,7 +280,12 @@ export default function TreeScene({ tree, equipped, companion, celebrate = 0, st
       </g>
       <Nature reached={reached} layer="sky" />
       <Decoration kind={decoration} />
-      {companion && <LiveCompanion {...companion} celebrating={burst > 0} transform="translate(62 268)" />}
+      {companion && (
+        // The character lives on the island: it floats, dances and celebrates here (SceneBuddy.jsx)
+        <BuddyAnchor action={companion.action} actionId={companion.actionId}>
+          <Companion {...companion} />
+        </BuddyAnchor>
+      )}
       <Effect kind={effect} season={season} />
 
       {burst > 0 && (

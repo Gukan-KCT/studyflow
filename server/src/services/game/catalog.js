@@ -8,7 +8,7 @@ export const SLOTS = {
   season: { label: 'Seasons', fallback: 'summer' },
   decoration: { label: 'Decorations', fallback: 'none' },
   effect: { label: 'Visual effects', fallback: 'none' },
-  accessory: { label: 'Companion accessories', fallback: 'none' },
+  accessory: { label: 'Companion accessories', fallback: 'none', companion: true },
   outfit: { label: 'Companion outfits', fallback: 'student', companion: true },
   hair: { label: 'Companion colours', fallback: 'blue', companion: true },
 };
@@ -30,14 +30,14 @@ const look = (slot, id, name, { description, section = null, price = 0, minLevel
 export const ITEMS = [
   item('species', 'oak', 'Oak'),
   item('species', 'maple', 'Maple', 80),
-  item('species', 'cherry', 'Cherry blossom', 120),
+  item('species', 'cherry', 'Cherry Blossom', 120),
   item('species', 'pine', 'Pine', 120),
-  item('species', 'golden', 'Golden ginkgo', 300, 8),
+  item('species', 'golden', 'Golden Ginkgo', 300, 8),
 
   item('background', 'meadow', 'Meadow'),
   item('background', 'lake', 'Lakeside', 60),
   item('background', 'mountains', 'Mountains', 90),
-  item('background', 'night', 'Starry night', 120, 3),
+  item('background', 'night', 'Starry Night', 120, 3),
 
   item('season', 'summer', 'Summer'),
   item('season', 'spring', 'Spring', 50),
@@ -52,14 +52,14 @@ export const ITEMS = [
 
   item('effect', 'none', 'None'),
   item('effect', 'fireflies', 'Fireflies', 90),
-  item('effect', 'petals', 'Falling petals', 90),
+  item('effect', 'petals', 'Falling Petals', 90),
   item('effect', 'aurora', 'Aurora', 220, 6),
 
-  item('accessory', 'none', 'None'),
-  item('accessory', 'scarf', 'Scarf', 40),
-  item('accessory', 'glasses', 'Glasses', 50),
-  item('accessory', 'hat', 'Explorer hat', 70),
-  item('accessory', 'crown', 'Crown', 250, 10),
+  look('accessory', 'none', 'None', { description: 'Just the outfit.' }),
+  look('accessory', 'scarf', 'Scarf', { price: 40, description: 'A cosy red scarf.' }),
+  look('accessory', 'glasses', 'Glasses', { price: 50, description: 'Round study glasses.' }),
+  look('accessory', 'hat', 'Explorer Hat', { price: 70, description: 'A brown hat for curious minds.' }),
+  look('accessory', 'crown', 'Crown', { price: 250, minLevel: 10, description: 'A golden crown with gems.' }),
 
   look('outfit', 'student', 'Student', { section: 'variants', description: 'White shirt with blue accents and dark trousers.' }),
   look('outfit', 'scholar', 'Scholar', { section: 'variants', minLevel: 2, description: 'The student look with round study glasses.' }),

@@ -4,11 +4,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronLeft, ChevronRight, Lock, Sparkles } from 'lucide-react';
 import { api } from '../../api.js';
 import Companion from './Companion.jsx';
+import { compose } from '../sprig/pixelArt.js';
 import LiveCompanion from '../sprig/LiveCompanion.jsx';
 import { CoinAmount, Problem, Section } from './common.jsx';
 
-/** Change one equipped look at once everywhere (shop, My Tree, the corner), then save it. */
-function useWear() {
+/** Change one equipped item at once everywhere (shop, My Tree, the corner), then save it. */
+export function useWear() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (item) => api.patch('/game/equipped', { [item.slot]: item.id }),
@@ -38,6 +39,9 @@ export function stateOf(item, shop) {
 
 function Card({ item, look, form, inUse, state, onPick, crop }) {
   const locked = state === 'locked';
+  // An accessory the outfit already covers (a hat under a wizard hat) is kept but not drawn
+  const hidden = item.slot === 'accessory' && item.id !== 'none' && compose({ ...look, form }).accessory === 'none';
+  const note = locked ? item.unlock : hidden ? 'Hidden by this outfit’s own hat, glasses or scarf.' : item.description;
   const label = `${item.name}. ${inUse ? 'Selected' : state === 'owned' ? 'Owned' : state === 'buy' ? `Costs ${item.price} coins` : `Locked: ${item.unlock ?? ''}`}`;
   return (
     <li className="w-[7.5rem] shrink-0 snap-start sm:w-32">
@@ -60,7 +64,7 @@ function Card({ item, look, form, inUse, state, onPick, crop }) {
         {inUse && <span className="absolute right-1.5 top-1.5 grid size-5 place-items-center rounded-full bg-indigo-600 text-white"><Check aria-hidden className="size-3.5" /></span>}
         {locked && <span className="absolute right-1.5 top-1.5 grid size-5 place-items-center rounded-full bg-slate-700 text-white"><Lock aria-hidden className="size-3" /></span>}
         <span className="mt-1.5 text-[13px] font-semibold leading-tight text-slate-900">{item.name}</span>
-        <span className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-slate-500">{locked ? item.unlock : item.description}</span>
+        <span className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-slate-500">{note}</span>
         <span className="mt-auto pt-1.5 text-[11px] font-medium">
           {inUse ? <span className="text-indigo-700">Selected</span>
             : state === 'owned' ? <span className="text-slate-600">Wear</span>
@@ -104,10 +108,12 @@ function Shelf({ title, note, items, shop, form, onPick, look, special, crop }) 
 /**
  * The companion's wardrobe: everyday outfits, special ones and hair colours.
  * Owned looks are worn at once and saved to the profile; coin looks open the
- * shop dialog; locked ones say how to earn them and cannot be picked.
+ * shop dialog; locked ones say how to earn them and cannot be picked. Nothing
+ * here opens the chat: that is only the corner companion's job.
  */
-export default function Wardrobe({ shop, overview, onBuy }) {
-  const wear = useWear();
+export default function Wardrobe({ shop, overview, onBuy, wear: shared }) {
+  const own = useWear();
+  const wear = shared ?? own;
   const slot = (key) => shop.slots.find((s) => s.key === key)?.items ?? [];
   const outfits = slot('outfit');
   if (outfits.length === 0) return null;
@@ -144,6 +150,7 @@ export default function Wardrobe({ shop, overview, onBuy }) {
         <Shelf title="Outfit Variants" note="Everyday looks" items={outfits.filter((i) => i.section !== 'special')} {...shelf} />
         <Shelf title="Special / Seasonal" note="Earned with achievements or saved-up coins" items={outfits.filter((i) => i.section === 'special')} special {...shelf} />
         <Shelf title="Colour Themes" note="Hair and accents" items={slot('hair')} crop {...shelf} />
+        <Shelf title="Companion Accessories" note="Bought with coins" items={slot('accessory')} {...shelf} />
       </div>
     </Section>
   );

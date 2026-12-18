@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Award, Check, Flame, Heart, Lock, MessageCircle } from 'lucide-react';
+import { Award, Check, Flame, Heart, Lock } from 'lucide-react';
 import { Button, ProgressBar } from '../ui.jsx';
 import { DIFFICULTY_LABEL } from '../dashboard/TaskPanel.jsx';
-import { openChat, tellSprig } from '../sprig/store.js';
+
 import { unlockedAt } from './Island.jsx';
 import { Problem, QuestRow, Section } from './common.jsx';
 import TreeScene, { growthOf } from './TreeScene.jsx';
+import { SceneBubble, useSceneBuddy } from './SceneBuddy.jsx';
 import { count, formatDate, useGrowthHistory } from './useGame.js';
 
 const CAP_LABEL = { TASK: 'Tasks', REVIEW: 'Flashcard reviews', QUIZ: 'Quizzes', FOCUS: 'Focus sessions' };
@@ -145,26 +146,27 @@ export default function TreeTab({ overview, celebrate, onOpenTab }) {
   const [start] = useState(() => qc.getQueryData(['tree-shown']));
   useEffect(() => { qc.setQueryData(['tree-shown'], { growth: growthOf(tree), reached: tree.reached }); }, [qc, tree]);
   const latest = achievements.filter((a) => a.earnedAt).sort((a, b) => new Date(b.earnedAt) - new Date(a.earnedAt)).slice(0, 3);
+  const buddy = useSceneBuddy(overview, { enabled: profile.companionEnabled });
 
   return (
     <div className="grid gap-5 lg:grid-cols-12">
       <div className="min-w-0 space-y-5 lg:col-span-7">
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <TreeScene
-            tree={tree} equipped={equipped} celebrate={celebrate} start={start} className="aspect-[4/3]"
-            companion={profile.companionEnabled ? { form: companion.form, accessory: equipped.accessory, outfit: equipped.outfit, hair: equipped.hair } : null}
-          />
+          {/* The scene's own box: the character's moves and words stay inside it */}
+          <div className="tr-stage relative overflow-hidden" data-testid="tree-stage">
+            <TreeScene
+              tree={tree} equipped={equipped} celebrate={celebrate} start={start} className="aspect-[4/3]"
+              companion={profile.companionEnabled ? {
+                form: companion.form, accessory: equipped.accessory, outfit: equipped.outfit, hair: equipped.hair,
+                action: buddy.action, actionId: buddy.actionId, mood: buddy.mood,
+              } : null}
+            />
+            {profile.companionEnabled && <SceneBubble bubble={buddy.bubble} />}
+          </div>
           {profile.companionEnabled && (
             <p className="flex flex-wrap items-center gap-x-2 px-4 py-2.5 text-xs text-slate-700">
               <span className="flex items-center gap-1 font-semibold text-slate-900"><Heart aria-hidden className="size-3 text-rose-500" />{profile.companionName}</span>
               <span className="min-w-0 flex-1">{companionLine(overview)}</span>
-              <button
-                type="button"
-                onClick={() => { tellSprig('open'); openChat(); }}
-                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-indigo-700 hover:bg-indigo-50"
-              >
-                <MessageCircle aria-hidden className="size-3.5" />Ask {profile.companionName}
-              </button>
             </p>
           )}
         </div>

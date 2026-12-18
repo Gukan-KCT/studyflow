@@ -8,9 +8,11 @@ import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
   ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import { STATE, boundsFor, createMotion, dragTo, grab, release, step } from './motion.js';
+import { STATE, boundsFor, createMotion, dragTo, grab, jumpPhase, land, launch, release, step } from './motion.js';
+import Parachute, { chuteFrame } from './Parachute.jsx';
+import { JUMP, RETRY_MS, canJump, jumpHeight, nextJumpDelay } from './parachute.js';
 import SprigChat from './SprigChat.jsx';
-import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, toggleChat, useChat, useFloating } from './store.js';
+import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, tellSprig, toggleChat, useChat, useFloating } from './store.js';
 import './sprig.css';
 
 function useMedia(query) {
@@ -57,8 +59,11 @@ const BUBBLE_MS = 4200;
 
 /**
  * Sprig in the bottom-right corner of every page: it floats gently, can be
- * dragged anywhere and then bounces back home along a fading sine wave. Its
- * corner never changes. A click opens the chat above it.
+ * dragged anywhere and then bounces back home along a fading sine wave, and
+ * now and then, when nothing else is going on, takes a little parachute jump.
+ * Its corner never changes: every movement is a passing transform. A click
+ * opens the chat above it. The parachute belongs to this corner companion
+ * only; the My Tree character and the previews never jump.
  */
 function Stage({ overview, tasks }) {
   const qc = useQueryClient();
@@ -88,8 +93,11 @@ function Stage({ overview, tasks }) {
     if (Object.keys(shared).length) publishLive(shared);
   }, []);
 
+  const motion = useRef(null);
+  if (!motion.current) motion.current = createMotion(performance.now());
   const runNext = useCallback(() => {
-    if (busy.current) return;
+    // Reactions wait while a parachute jump is on its way home, then play one at a time
+    if (busy.current || jumpPhase(motion.current) !== JUMP.IDLE) return;
     queue.current.sort((a, b) => (REACTIONS[b.kind]?.priority ?? 0) - (REACTIONS[a.kind]?.priority ?? 0));
     const r = queue.current.shift();
     if (!r) return;
@@ -117,6 +125,7 @@ function Stage({ overview, tasks }) {
   const react = useCallback((r) => {
     if (!REACTIONS[r.kind] || queue.current.some((q) => q.kind === r.kind)) return;
     queue.current.push(r);
+    land(motion.current); // anything Sprig needs to say comes first: a jump in the air glides home
     runNext();
   }, [runNext]);
 
@@ -172,10 +181,16 @@ function Stage({ overview, tasks }) {
   /* ── Motion: one loop, one spring model (motion.js) for floating, dragging and the way home ── */
   const mover = useRef(null);
   const sprite = useRef(null);
-  const motion = useRef(null);
-  if (!motion.current) motion.current = createMotion(performance.now());
+  const figure = useRef(null);
+  const chute = useRef(null);
   const pointer = useRef(null);
   const [phase, setPhase] = useState(STATE.IDLE); // changes only between states, never per frame
+  const [jump, setJump] = useState(JUMP.IDLE);
+  const [chuteOn, setChuteOn] = useState(false);
+  const jumpNow = useRef({ phase: JUMP.IDLE, chute: false });
+  const shown = useRef(STATE.IDLE);
+  const home = useRef(() => {});
+  home.current = runNext;
   const limits = useRef({ view, size, gap });
   limits.current = { view, size, gap };
   const relax = useRef(() => {});
@@ -187,15 +202,35 @@ function Stage({ overview, tasks }) {
     const tick = () => {
       const now = performance.now(); // the same clock as every pointer event
       const m = motion.current;
-      const before = m.state;
+      // Compared with what was last shown, so changes made outside the loop (a jump starting, a jump cut short) count too
+      const before = shown.current;
       const { view: v, size: s, gap: g } = limits.current;
       const at = step(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) });
       if (at.state !== before) {
+        shown.current = at.state;
         setPhase(at.state);
-        if (at.state === STATE.IDLE) relax.current(); // home again: back to its usual face
+        if (at.state === STATE.IDLE) {
+          relax.current(); // home again: back to its usual face
+          home.current(); // and anything that waited for a jump to finish
+        }
       }
+      if (at.jump !== jumpNow.current.phase) { jumpNow.current.phase = at.jump; setJump(at.jump); }
+      const open = at.canopy > 0.001;
+      if (open !== jumpNow.current.chute) { jumpNow.current.chute = open; setChuteOn(open); }
       const el = mover.current;
       if (el) el.style.transform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
+      // The parachute and the squash of a jump: only this corner companion's own drawing
+      const c = chute.current;
+      if (c && open) {
+        const f = chuteFrame(at);
+        c.setAttribute('transform', f.transform);
+        c.setAttribute('opacity', f.opacity);
+      }
+      const fig = figure.current;
+      if (fig) {
+        const squash = at.sx === 1 && at.sy === 1 ? '' : `scale(${at.sx.toFixed(3)}, ${at.sy.toFixed(3)})`;
+        if (fig.style.transform !== squash) fig.style.transform = squash;
+      }
       const sp = sprite.current;
       // Eyes follow the pointer
       if (sp && pointer.current && !reduced) {
@@ -281,6 +316,34 @@ function Stage({ overview, tasks }) {
     }
   };
 
+  /* ── Now and then, a parachute jump (parachute.js): never while chatting, dragged, reacting or talking ── */
+  const chatOpen = useRef(chat.open);
+  chatOpen.current = chat.open;
+  const talking = useRef(false);
+  talking.current = Boolean(look.bubble);
+  useEffect(() => {
+    if (reduced) return undefined;
+    let t;
+    const plan = (ms) => { t = setTimeout(tryJump, ms); };
+    const tryJump = () => {
+      const m = motion.current;
+      const { view: v, size: s, gap: g } = limits.current;
+      const height = jumpHeight(v, { size: s, gap: g });
+      const ok = canJump({
+        idle: m.state === STATE.IDLE, chatOpen: chatOpen.current, busy: busy.current || queue.current.length > 0,
+        pressed: Boolean(press.current), hidden: document.hidden, reduced, talking: talking.current, height,
+      });
+      if (ok && launch(m, { height, size: s }, reduced)) plan(nextJumpDelay(false));
+      else plan(RETRY_MS);
+    };
+    plan(nextJumpDelay(true));
+    return () => clearTimeout(t);
+  }, [reduced]);
+  // The chat opening (from anywhere) brings a jumping Sprig straight home
+  useEffect(() => {
+    if (chat.open) land(motion.current);
+  }, [chat.open]);
+
   // Leave room under the page content, so the last buttons can scroll clear of Sprig
   useEffect(() => {
     const main = document.querySelector('main');
@@ -290,9 +353,13 @@ function Stage({ overview, tasks }) {
     return () => main.classList.remove('sg-room');
   }, [size, gap]);
 
-  const moving = phase === STATE.DRAGGING ? 'drag' : phase === STATE.IDLE ? null : 'return';
+  const moving = phase === STATE.DRAGGING ? 'drag' : phase === STATE.IDLE ? null : phase === STATE.PARACHUTE ? 'jump' : 'return';
+  const jumping = jump !== JUMP.IDLE;
   return (
-    <div className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase} style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig">
+    <div
+      className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase} data-jump={jumping ? jump : undefined}
+      style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig"
+    >
         <div ref={mover} className="sg-mover">
           <div
             ref={sprite}
@@ -310,10 +377,13 @@ function Stage({ overview, tasks }) {
           >
             {/* The 32-pixel art drawn at a whole number of screen pixels per art pixel, so it stays sharp */}
             <svg viewBox="-24 -46.5 48 48" width={art} height={art} style={{ margin: (size - art) / 2 }} className="sg-figure" aria-hidden>
-              <Companion
-                form={look.form ?? form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair}
-                mood={look.mood} action={look.action} actionId={look.actionId}
-              />
+              {chuteOn && <Parachute ref={chute} />}
+              <g ref={figure} className="sg-squash">
+                <Companion
+                  form={look.form ?? form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair}
+                  mood={jumping && !look.action ? 'excited' : look.mood} action={look.action} actionId={look.actionId}
+                />
+              </g>
               {look.burst && <Burst key={look.burst.id} kind={look.burst.kind} />}
             </svg>
           </div>
@@ -326,8 +396,30 @@ function Stage({ overview, tasks }) {
 }
 
 /**
- * The companion in the corner of every page (unless switched off in the
- * Companion settings) and its chat, which also opens from My Tree.
+ * When the floating companion is switched off, a small still button keeps its
+ * place in the corner, so the chat is always one click away.
+ */
+function CornerButton({ name, form, equipped, gap }) {
+  const chat = useChat();
+  return (
+    <button
+      type="button" className="sg-mini no-print" data-testid="sprig-mini" style={{ right: gap, bottom: gap }}
+      aria-expanded={chat.open} aria-label={`${name}, your StudyFlow assistant. ${chat.open ? 'Close' : 'Open'} the chat.`} title={`Chat with ${name}`}
+      onClick={() => { if (!chat.open) tellSprig('open'); toggleChat(); }}
+    >
+      {/* Head and shoulders: 20 art pixels on 40 screen pixels */}
+      <svg viewBox="-15 -46.5 30 30" width="40" height="40" aria-hidden>
+        <Companion form={form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair} />
+      </svg>
+    </button>
+  );
+}
+
+const MINI = 48;
+
+/**
+ * The companion in the corner of every page and its chat. Only this corner
+ * companion opens the chat: every other picture of it is just a picture.
  */
 export default function Sprig() {
   const { user } = useAuth() ?? {};
@@ -342,17 +434,19 @@ export default function Sprig() {
   const { size, gap } = dockSize(view.w);
   const close = () => {
     closeChat();
-    document.querySelector('[data-testid="sprig"] .sg-sprite')?.focus();
+    document.querySelector('[data-testid="sprig"] .sg-sprite, [data-testid="sprig-mini"]')?.focus();
   };
   return (
     <>
       {chat.open && (
         <SprigChat
           name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form} equipped={data.equipped}
-          right={gap} bottom={floating ? gap + size + 12 : gap} onClose={close}
+          right={gap} bottom={gap + (floating ? size : MINI) + 12} onClose={close}
         />
       )}
-      {floating && <Stage overview={data} tasks={tasks.data?.tasks} />}
+      {floating
+        ? <Stage overview={data} tasks={tasks.data?.tasks} />
+        : <CornerButton name={data.profile.companionName} form={data.companion.form} equipped={data.equipped} gap={gap} />}
     </>
   );
 }

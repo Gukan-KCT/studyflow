@@ -340,7 +340,7 @@ const ACCESSORIES = {
 
 /** Which arms an action shows. */
 export function poseFor(action) {
-  if (['cheer', 'celebrate', 'jump', 'stretch', 'evolve'].includes(action)) return 'up';
+  if (['cheer', 'celebrate', 'jump', 'stretch', 'evolve', 'dance'].includes(action)) return 'up';
   if (action === 'wave' || action === 'point') return 'wave';
   return 'down';
 }

@@ -11,6 +11,7 @@ import QuestsTab from '../components/tree/QuestsTab.jsx';
 import StatsTab from '../components/tree/StatsTab.jsx';
 import TasksTab from '../components/tree/TasksTab.jsx';
 import TreeTab from '../components/tree/TreeTab.jsx';
+import { useSceneBaseline } from '../components/tree/SceneBuddy.jsx';
 import { CoinAmount } from '../components/tree/common.jsx';
 import { count, useNews, useOverview } from '../components/tree/useGame.js';
 import '../components/dashboard/dashboard.css';
@@ -68,6 +69,7 @@ export default function MyTree() {
   const [params, setParams] = useSearchParams();
   const overview = useOverview();
   const { news, celebrate, dismiss } = useNews(overview.data);
+  useSceneBaseline(overview.data);
   const tab = TABS.find((t) => t.value === params.get('tab')) ?? TABS[0];
   // On phones the tab row scrolls: keep the open tab in view
   const row = useRef(null);

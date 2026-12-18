@@ -175,6 +175,17 @@ describe('game rules', () => {
     expect(ownsItem(get('species:oak'), fresh)).toBe(true);
   });
 
+  it('prices tree items and accessories exactly as listed', () => {
+    const table = (slot) => ITEMS.filter((i) => i.slot === slot).map((i) => [i.name, i.price, i.minLevel]);
+    expect(table('species')).toEqual([['Oak', 0, 1], ['Maple', 80, 1], ['Cherry Blossom', 120, 1], ['Pine', 120, 1], ['Golden Ginkgo', 300, 8]]);
+    expect(table('background')).toEqual([['Meadow', 0, 1], ['Lakeside', 60, 1], ['Mountains', 90, 1], ['Starry Night', 120, 3]]);
+    expect(table('season')).toEqual([['Summer', 0, 1], ['Spring', 50, 1], ['Autumn', 50, 1], ['Winter', 50, 1]]);
+    expect(table('decoration')).toEqual([['None', 0, 1], ['Mushrooms', 30, 1], ['Lanterns', 60, 1], ['Swing', 80, 1], ['Birdhouse', 80, 1]]);
+    expect(table('effect')).toEqual([['None', 0, 1], ['Fireflies', 90, 1], ['Falling Petals', 90, 1], ['Aurora', 220, 6]]);
+    expect(table('accessory').map(([n, p]) => [n, p])).toEqual([['None', 0], ['Scarf', 40], ['Glasses', 50], ['Explorer Hat', 70], ['Crown', 250]]);
+    expect(Object.entries(SLOTS).filter(([, s]) => s.companion).map(([k]) => k)).toEqual(['accessory', 'outfit', 'hair']);
+  });
+
   it('only stops selling items that have a sale window', () => {
     expect(onSale({ window: null })).toBe(true);
     const window = { from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' };

@@ -187,7 +187,7 @@ describe('Choosing an outfit', () => {
     <Routes><Route element={<AppLayout dueCount={0} />}><Route path="*" element={<MyTree />} /></Route></Routes>,
     { initialEntries: [tab ? `/tree?tab=${tab}` : '/tree'] },
   );
-  const openCollection = () => openTree('collection');
+  const openCollection = () => openTree('collection&set=avatar');
   const card = (slot, id) => screen.getByTestId(`look-${slot}-${id}`);
 
   it('shows Outfit Variants, Special / Seasonal and Colour Themes with clear selected and locked states', async () => {

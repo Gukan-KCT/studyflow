@@ -39,7 +39,10 @@
 .sg-sprite:focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 3px; }
 /* Lifted a little while held; the shadow eases back down on the way home */
 .sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.05); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.28)); }
-.sg-return .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
+.sg-return .sg-sprite, .sg-jump .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
+/* The parachute jump (parachute.js): squashed from the feet, the canopy never takes a click */
+.sg-squash { transform-box: fill-box; transform-origin: 50% 100%; }
+.sg-chute { pointer-events: none; }
 .sg-figure { display: block; overflow: visible; pointer-events: none; }
 
 /* Room below the page content (set by Sprig.jsx), so nothing ends up under it */
@@ -89,6 +92,7 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 .sg-a-stretch { animation-name: sg-stretch; }
 .sg-a-look { animation-name: sg-look; }
 .sg-a-nod { animation-name: sg-nod; }
+.sg-a-dance { animation-name: sg-dance; }
 .sg-a-cheer { animation-name: sg-cheer; }
 .sg-a-celebrate { animation-name: sg-celebrate; }
 .sg-a-evolve { animation-name: sg-evolve; }
@@ -133,6 +137,10 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 @keyframes sg-sway { 0%, 100% { transform: none; } 25%, 70% { transform: rotate(-5deg); } 48% { transform: rotate(3deg); } }
 @keyframes sg-wobble { 0%, 100% { transform: none; } 15%, 55% { transform: rotate(-8deg) scale(1.03, 0.98); } 35%, 75% { transform: rotate(8deg) scale(0.98, 1.03); } }
 @keyframes sg-stretch { 0%, 100% { transform: none; } 30% { transform: scale(1.1, 0.88); } 55%, 75% { transform: scale(0.92, 1.12); } }
+@keyframes sg-dance {
+  0%, 50%, 100% { transform: none; } 12.5%, 62.5% { transform: translateX(-3px) rotate(-8deg); } 25%, 75% { transform: translateY(-4px); }
+  37.5%, 87.5% { transform: translateX(3px) rotate(8deg); }
+}
 @keyframes sg-nod { 0%, 100% { transform: none; } 35% { transform: translateY(1.5px) rotate(-3deg); } 70% { transform: translateY(-1px) rotate(1deg); } }
 @keyframes sg-look { 0%, 100% { transform: none; } 20%, 40% { transform: rotate(-9deg) translateX(-2px); } 60%, 80% { transform: rotate(9deg) translateX(2px); } }
 @keyframes sg-cheer { 0%, 33%, 66%, 100% { transform: scale(1.07, 0.92); } 16% { transform: translateY(-11px) rotate(-8deg); } 50% { transform: translateY(-13px) rotate(8deg); } 83% { transform: translateY(-8px); } }
@@ -169,3 +177,13 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
     color-mix(in oklab, var(--sf-accent, #6366f1) 9%, transparent);
   border: 1px solid color-mix(in oklab, var(--sf-accent, #6366f1) 26%, transparent);
 }
+
+/* The small corner button used when the floating companion is switched off */
+.sg-mini {
+  position: fixed; z-index: 30; display: grid; place-items: center; width: 48px; height: 48px; border-radius: 9999px;
+  background: var(--color-white, #fff); border: 1px solid color-mix(in oklab, var(--sf-accent, #6366f1) 35%, transparent);
+  box-shadow: 0 6px 16px rgb(0 0 0 / 0.18); overflow: hidden; transition: transform 160ms ease;
+}
+.sg-mini:hover { transform: translateY(-2px); }
+.sg-mini:focus-visible { outline: 2px solid var(--color-indigo-500); outline-offset: 3px; }
+.sg-mini svg { margin-top: 6px; }

@@ -374,6 +374,38 @@ describe('Integration — productivity game', () => {
     expect((await u.call('post', '/game/shop/buy', { key: 'species:golden' })).status).toBe(400); // level lock
   });
 
+  test('sells tree items once, checks level and coins on the server, and switches owned items for free', async () => {
+    const a = await makeUser();
+    const b = await makeUser();
+    await a.overview();
+    const give = async (u, coins) => {
+      await db.coinTransaction.create({ data: { userId: u.id, amount: coins, reason: 'TEST', sourceKey: `tree-${coins}` } });
+      await db.gameProfile.update({ where: { userId: u.id }, data: { coins: { increment: coins } } });
+    };
+    await give(a, 500);
+    // Level locks hold even with enough coins
+    for (const key of ['background:night', 'effect:aurora', 'species:golden']) expect((await a.call('post', '/game/shop/buy', { key })).status).toBe(400);
+    // Exact prices come off once; a second buy of the same thing is refused
+    const twice = await Promise.all([a.call('post', '/game/shop/buy', { key: 'species:maple' }), a.call('post', '/game/shop/buy', { key: 'species:maple' })]);
+    expect(twice.map((r) => r.status).sort()).toEqual([200, 409]);
+    await a.ok('post', '/game/shop/buy', { key: 'decoration:lanterns' });
+    expect((await db.gameProfile.findUnique({ where: { userId: a.id } })).coins).toBe(500 - 80 - 60);
+    expect((await a.call('post', '/game/shop/buy', { key: 'decoration:lanterns' })).status).toBe(409);
+    await expectBalanced(a.id);
+    // Buying does not change what is worn; wearing and swapping back costs nothing
+    expect((await a.overview()).equipped).toMatchObject({ species: 'oak', decoration: 'none' });
+    await a.ok('patch', '/game/equipped', { species: 'maple', decoration: 'lanterns' });
+    await a.ok('patch', '/game/equipped', { species: 'oak' });
+    await a.ok('patch', '/game/equipped', { species: 'maple' });
+    const after = await a.overview();
+    expect(after.equipped).toMatchObject({ species: 'maple', decoration: 'lanterns', outfit: 'student', accessory: 'none' });
+    expect(after.profile.coins).toBe(360);
+    // Nothing reaches another student
+    expect((await b.overview()).equipped).toMatchObject({ species: 'oak', decoration: 'none' });
+    expect((await b.call('patch', '/game/equipped', { species: 'maple' })).status).toBe(400);
+    expect((await b.call('post', '/game/shop/buy', { key: 'species:maple' })).status).toBe(400); // no coins
+  });
+
   test('saves each student’s companion outfit and colours, unlocking them only through levels, coins and achievements', async () => {
     const a = await makeUser();
     const b = await makeUser();

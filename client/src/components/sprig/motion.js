@@ -11,10 +11,15 @@
  *                      ▲                     │             │             │
  *                      └──────── grab ───────┴─────────────┴─────────────┘
  *
+ *   IDLE ──launch──▶ PARACHUTE ──lands──▶ SETTLING ──▶ IDLE     (parachute.js draws the jump)
+ *                        │ cut short (land): RETURNING from where it is; grab: DRAGGING
+ *
  * Pure functions with no DOM, so the motion can be tested frame by frame.
  */
 
-export const STATE = { IDLE: 'idle', DRAGGING: 'dragging', RELEASED: 'released', RETURNING: 'returning', SETTLING: 'settling' };
+import { JUMP, jumpAt } from './parachute.js';
+
+export const STATE = { IDLE: 'idle', DRAGGING: 'dragging', RELEASED: 'released', RETURNING: 'returning', SETTLING: 'settling', PARACHUTE: 'parachute' };
 
 const TAU = Math.PI * 2;
 
@@ -44,6 +49,8 @@ const FLOAT_IN_MS = 1200; // floating fades back in over this long
 const TILT_MS = 120; // how quickly the tilt follows the movement
 const MAX_TILT = 6; // degrees
 const SETTLE_MAX_MS = 1800;
+const JUMP_SETTLE_MS = 350;
+const CANOPY_FOLD_MS = 280; // a canopy left open by a grab or a cut-short jump folds this fast
 const MAX_DRIFT = 24; // px Sprig may slide on after a throw
 const MAX_RELEASE_SPEED = 500; // px/s carried past the release
 
@@ -61,6 +68,11 @@ export function createMotion(now = 0) {
     float: 1, // 0..1, how much idle floating is mixed in
     tilt: 0,
     path: null, // the way home: start, bend control point, sideways direction, duration
+    jump: null, // a parachute jump in progress: { height, size, base }
+    afterJump: false, // on its way home from a jump
+    canopy: 0, // 0 folded … 1 open
+    sway: 0,
+    scale: { x: 1, y: 1 },
   };
 }
 
@@ -81,6 +93,8 @@ const enter = (m, state) => { m.state = state; m.since = m.now; };
  */
 export function grab(m, reduced = false) {
   const at = pose(m, reduced);
+  m.jump = null; // a jump in the air ends here; the canopy folds away on its own
+  m.afterJump = false;
   m.p = { x: at.x, y: at.y };
   m.tilt = at.r;
   m.float = 0;
@@ -111,6 +125,38 @@ export function release(m, reduced = false) {
   if (far > MAX_DRIFT) drift = { x: (drift.x / far) * MAX_DRIFT, y: (drift.y / far) * MAX_DRIFT };
   m.target = { x: m.p.x + drift.x, y: m.p.y + drift.y };
   enter(m, STATE.RELEASED);
+}
+
+/**
+ * Start a parachute jump from where Sprig is drawn right now. Only from rest;
+ * returns whether it started.
+ */
+export function launch(m, { height, size }, reduced = false) {
+  if (m.state !== STATE.IDLE || reduced || !(height > 0)) return false;
+  const at = pose(m);
+  m.jump = { height, size, base: { x: at.x, y: at.y, r: at.r } };
+  m.p = { x: at.x, y: at.y };
+  m.v = { x: 0, y: 0 };
+  m.float = 0;
+  m.tilt = 0;
+  enter(m, STATE.PARACHUTE);
+  return true;
+}
+
+/** Cut a jump short (the chat opened, something more important happened): glide home from where it is. */
+export function land(m) {
+  if (m.state !== STATE.PARACHUTE) return false;
+  m.jump = null;
+  m.afterJump = true;
+  startReturn(m, false);
+  return true;
+}
+
+/** Where a jump stands: a JUMP phase name (IDLE when there is none). */
+export function jumpPhase(m) {
+  if (m.state === STATE.PARACHUTE) return m.jumpPhase ?? JUMP.PREPARING;
+  if (m.afterJump && (m.state === STATE.RETURNING || m.state === STATE.SETTLING)) return JUMP.RETURNING;
+  return JUMP.IDLE;
 }
 
 function startReturn(m, reduced) {
@@ -174,7 +220,38 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
       if (u >= 1) finish(m);
     } else if (m.state !== STATE.IDLE) finish(m);
     m.v = { x: 0, y: 0 };
-    return { ...pose(m, true), state: m.state };
+    m.canopy = 0;
+    m.sway = 0;
+    m.scale = { x: 1, y: 1 };
+    return { ...pose(m, true), state: m.state, jump: jumpPhase(m), canopy: 0, sway: 0, sx: 1, sy: 1 };
+  }
+
+  // A parachute jump is drawn from its own timeline; the spring takes over once it lands
+  if (m.state === STATE.PARACHUTE && m.jump) {
+    const j = jumpAt(sinceMs, m.jump);
+    if (j.done) {
+      m.jump = null;
+      m.afterJump = true;
+      m.p = { x: 0, y: 0 };
+      m.v = { x: 0, y: 0 };
+      m.target = { x: 0, y: 0 };
+      enter(m, STATE.SETTLING);
+    } else {
+      // Keep its speed, so a grab or a cut-short jump carries on smoothly
+      if (dtMs > 0) m.v = { x: ((j.x - m.p.x) * 1000) / dtMs, y: ((j.y - m.p.y) * 1000) / dtMs };
+      m.p = { x: j.x, y: j.y };
+      m.tilt = j.r;
+      m.jumpPhase = j.phase;
+      m.canopy = j.canopy;
+      m.sway = j.sway;
+      m.scale = { x: j.sx, y: j.sy };
+      const at = pose(m);
+      if (bounds) {
+        at.x = clamp(at.x, bounds.minX, bounds.maxX);
+        at.y = clamp(at.y, bounds.minY, bounds.maxY);
+      }
+      return { ...at, state: m.state, jump: m.jumpPhase, canopy: m.canopy, sway: m.sway, sx: m.scale.x, sy: m.scale.y };
+    }
   }
 
   // State changes that depend on time and position
@@ -190,7 +267,9 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
   if (m.state === STATE.SETTLING) {
     m.target = { x: 0, y: 0 };
     const still = Math.hypot(m.p.x, m.p.y) < 0.25 && Math.hypot(m.v.x, m.v.y) < 5;
-    if (still || now - m.since > SETTLE_MAX_MS) finish(m);
+    // After a jump it lingers a moment while its usual float fades back in
+    const waited = !m.afterJump || now - m.since >= JUMP_SETTLE_MS;
+    if ((still && waited) || now - m.since > SETTLE_MAX_MS) finish(m);
   }
 
   // Physics, in small steps for stability
@@ -206,6 +285,12 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
 
   // Floating fades back in after a release, and stays through the way home and into idle
   if (m.state !== STATE.DRAGGING) m.float = Math.min(1, m.float + dtMs / FLOAT_IN_MS);
+  // Out of a jump the canopy folds away and any squash eases off, whatever happened
+  const ease = 1 - Math.exp(-dtMs / 90);
+  m.canopy = Math.max(0, m.canopy - dtMs / CANOPY_FOLD_MS);
+  m.sway += (0 - m.sway) * ease;
+  m.scale = { x: m.scale.x + (1 - m.scale.x) * ease, y: m.scale.y + (1 - m.scale.y) * ease };
+  if (m.canopy === 0 && Math.abs(m.scale.x - 1) < 0.002 && Math.abs(m.scale.y - 1) < 0.002) m.scale = { x: 1, y: 1 };
   // Lean a little into the direction of travel
   const lean = m.state === STATE.IDLE ? 0 : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
   m.tilt += (lean - m.tilt) * (1 - Math.exp(-dtMs / TILT_MS));
@@ -215,7 +300,7 @@ export function step(m, now, { reduced = false, bounds = null } = {}) {
     at.x = clamp(at.x, bounds.minX, bounds.maxX);
     at.y = clamp(at.y, bounds.minY, bounds.maxY);
   }
-  return { ...at, state: m.state };
+  return { ...at, state: m.state, jump: jumpPhase(m), canopy: m.canopy, sway: m.sway, sx: m.scale.x, sy: m.scale.y };
 }
 
 /** Home: the last fraction of a pixel is dropped (invisible) and floating carries on. */
@@ -224,6 +309,8 @@ function finish(m) {
   m.v = { x: 0, y: 0 };
   m.target = { x: 0, y: 0 };
   m.path = null;
+  m.jump = null;
+  m.afterJump = false;
   enter(m, STATE.IDLE);
 }
 
