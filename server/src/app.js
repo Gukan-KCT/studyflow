@@ -25,6 +25,7 @@ import { modelPapersRouter } from './routes/modelPapers.js';
 import { studyTasksRouter } from './routes/studyTasks.js';
 import { journeyRouter } from './routes/journey.js';
 import { gameRouter } from './routes/game.js';
+import { assistantRouter } from './routes/assistant.js';
 import { rewardSyncHook } from './services/game/activity.js';
 
 export function createApp() {
@@ -91,6 +92,7 @@ export function createApp() {
   app.use('/api', studyTasksRouter);
   app.use('/api', journeyRouter);
   app.use('/api', gameRouter);
+  app.use('/api', assistantRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

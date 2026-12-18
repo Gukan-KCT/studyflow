@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Award, Check, Flame, Heart, Lock } from 'lucide-react';
+import { Award, Check, Flame, Heart, Lock, MessageCircle } from 'lucide-react';
 import { Button, ProgressBar } from '../ui.jsx';
 import { DIFFICULTY_LABEL } from '../dashboard/TaskPanel.jsx';
+import { openChat, tellSprig } from '../sprig/store.js';
 import { unlockedAt } from './Island.jsx';
 import { Problem, QuestRow, Section } from './common.jsx';
 import TreeScene, { growthOf } from './TreeScene.jsx';
@@ -156,7 +157,14 @@ export default function TreeTab({ overview, celebrate, onOpenTab }) {
           {profile.companionEnabled && (
             <p className="flex flex-wrap items-center gap-x-2 px-4 py-2.5 text-xs text-slate-700">
               <span className="flex items-center gap-1 font-semibold text-slate-900"><Heart aria-hidden className="size-3 text-rose-500" />{profile.companionName}</span>
-              <span>{companionLine(overview)}</span>
+              <span className="min-w-0 flex-1">{companionLine(overview)}</span>
+              <button
+                type="button"
+                onClick={() => { tellSprig('open'); openChat(); }}
+                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-indigo-700 hover:bg-indigo-50"
+              >
+                <MessageCircle aria-hidden className="size-3.5" />Ask {profile.companionName}
+              </button>
             </p>
           )}
         </div>
