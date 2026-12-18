@@ -148,7 +148,7 @@ export function resolveShareBaseUrl({ req, configuredAppUrl, isTest = false, int
     return reqOriginUrl.origin;
   }
 
-  if (!isTest) {
+  if (!isTest && process.env.VERCEL !== '1') {
     const lanIp = getPrimaryLanIp(interfaces);
     if (lanIp) {
       const lanUrl = new URL(configuredUrl.toString());

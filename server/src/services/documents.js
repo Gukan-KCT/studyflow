@@ -4,6 +4,7 @@ import { storage } from './storage.js';
 import { extractDocument } from './extract/index.js';
 import { chunkText } from './chunker.js';
 import { notFound, forbidden, conflict, badRequest } from '../errors.js';
+import { registerBackgroundTask } from '../lib/serverless.js';
 
 const CHUNK_BATCH = 200;
 
@@ -168,18 +169,20 @@ const isPlainText = (fileExt) => fileExt === 'txt' || fileExt === 'md';
 
 /** Queue processing in the background so upload responses stay fast. */
 export function queueDocumentProcessing(documentId) {
-  enqueueDocument(documentId).catch((err) => {
-    // For example when the job-type migration has not been applied yet
-    logger.warn('job queue unavailable, processing document directly', { documentId, error: err?.message });
-    processDirectly(documentId);
-  });
+  registerBackgroundTask(
+    enqueueDocument(documentId).catch((err) => {
+      // For example when the job-type migration has not been applied yet
+      logger.warn('job queue unavailable, processing document directly', { documentId, error: err?.message });
+      return processDirectly(documentId);
+    })
+  );
 }
 
 async function enqueueDocument(documentId) {
   const doc = await prisma.document.findUnique({ where: { id: documentId } });
   if (!doc) return;
   if (isPlainText(doc.fileExt)) {
-    processDirectly(documentId);
+    await processDirectly(documentId);
     return;
   }
   const { enqueueJob } = await import('./jobQueue.js');
@@ -187,15 +190,17 @@ async function enqueueDocument(documentId) {
 }
 
 function processDirectly(documentId) {
-  processDocument(documentId).catch((err) => {
-    logger.error('unexpected processing crash', { documentId, error: err?.message });
-    prisma.document
-      .update({
-        where: { id: documentId },
-        data: { status: 'FAILED', errorMessage: 'Unexpected processing error' },
-      })
-      .catch(() => {});
-  });
+  return registerBackgroundTask(
+    processDocument(documentId).catch((err) => {
+      logger.error('unexpected processing crash', { documentId, error: err?.message });
+      return prisma.document
+        .update({
+          where: { id: documentId },
+          data: { status: 'FAILED', errorMessage: 'Unexpected processing error' },
+        })
+        .catch(() => {});
+    })
+  );
 }
 
 /**

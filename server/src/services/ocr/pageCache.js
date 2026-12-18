@@ -22,7 +22,8 @@ const stats = { hits: 0, misses: 0 };
 function cacheRoot() {
   if (process.env.OCR_CACHE_DIR) return path.resolve(process.env.OCR_CACHE_DIR);
   if (process.env.NODE_ENV === 'test') return null;
-  return path.resolve(process.env.STORAGE_LOCAL_PATH || './storage', 'ocr-cache');
+  const fallback = process.env.VERCEL === '1' ? '/tmp/studyflow-storage' : './storage';
+  return path.resolve(process.env.STORAGE_LOCAL_PATH || fallback, 'ocr-cache');
 }
 
 const isScope = (scope) => /^[0-9a-f]{64}$/.test(scope ?? '');

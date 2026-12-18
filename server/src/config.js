@@ -12,15 +12,20 @@ try {
   /* no .env — rely on real environment */
 }
 
+const isVercel = process.env.VERCEL === '1';
+const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+const defaultAppUrl = vercelHost ? `https://${vercelHost}` : 'http://localhost:5173';
+const defaultStoragePath = isVercel ? '/tmp/studyflow-storage' : './storage';
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
-  APP_URL: z.string().url().default('http://localhost:5173'),
+  APP_URL: z.string().url().default(defaultAppUrl),
   JWT_SECRET: z.string().min(16).optional(),
   APP_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/, 'APP_ENCRYPTION_KEY must be 64 hex chars').optional(),
   STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
-  STORAGE_LOCAL_PATH: z.string().default('./storage'),
+  STORAGE_LOCAL_PATH: z.string().default(defaultStoragePath),
   S3_ENDPOINT: z.string().optional().default(''),
   S3_REGION: z.string().default('us-east-1'),
   S3_BUCKET: z.string().optional().default(''),

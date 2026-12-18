@@ -8,6 +8,7 @@ import { generateModelPaper } from './ai/modelPaper.js';
 import { prepareDocumentMarkdown } from './markdownPrep.js';
 import { notFound, forbidden } from '../errors.js';
 import { publishJobEvent } from './jobStream.js';
+import { isVercel, registerBackgroundTask } from '../lib/serverless.js';
 
 const MAX_CONCURRENT_JOBS = 2;
 let activeWorkers = 0;
@@ -219,7 +220,7 @@ async function executeJob(job, signal) {
 /**
  * Worker loop: picks up queued jobs and processes them with bounded concurrency.
  */
-export async function processNextJob() {
+export async function processNextJob({ waitForCompletion = false } = {}) {
   if (activeWorkers >= MAX_CONCURRENT_JOBS) {
     return;
   }
@@ -269,7 +270,7 @@ export async function processNextJob() {
   activeJobControllers.set(nextJob.id, controller);
 
   // Execute asynchronously so worker loop doesn't block
-  (async () => {
+  const runPromise = (async () => {
     try {
       await executeJob(nextJob, controller.signal);
     } catch (err) {
@@ -278,12 +279,14 @@ export async function processNextJob() {
       activeJobControllers.delete(nextJob.id);
       activeWorkers--;
       if (isDocumentJob) documentJobActive = false;
-      triggerWorker();
+      if (!isVercel()) triggerWorker();
     }
   })();
 
-  // If there's still concurrency capacity, check for more queued jobs immediately
-  if (activeWorkers < MAX_CONCURRENT_JOBS) {
+  if (waitForCompletion) {
+    await runPromise;
+  } else if (activeWorkers < MAX_CONCURRENT_JOBS) {
+    // If there's still concurrency capacity, check for more queued jobs immediately
     triggerWorker();
   }
 }
@@ -316,7 +319,11 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
   });
 
   if (existing) {
-    triggerWorker();
+    if (isVercel()) {
+      registerBackgroundTask(processNextJob({ waitForCompletion: true }));
+    } else {
+      triggerWorker();
+    }
     return existing;
   }
 
@@ -363,7 +370,11 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
     },
   });
 
-  triggerWorker();
+  if (isVercel()) {
+    registerBackgroundTask(processNextJob({ waitForCompletion: true }));
+  } else {
+    triggerWorker();
+  }
   return job;
 }
 

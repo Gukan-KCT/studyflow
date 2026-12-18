@@ -40,7 +40,13 @@ export function createApp() {
     })
   );
 
-  const allow = [config.appUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'];
+  const allow = [
+    config.appUrl.replace(/\/+$/, ''),
+    ...(process.env.VERCEL_URL ? [`https://${process.env.VERCEL_URL}`] : []),
+    ...(process.env.VERCEL_PROJECT_PRODUCTION_URL ? [`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`] : []),
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ];
   app.use(
     cors({
       origin(origin, cb) {
