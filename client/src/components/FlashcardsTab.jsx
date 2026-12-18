@@ -673,7 +673,7 @@ export default function FlashcardsTab({ document }) {
           }}
         />
       ) : (
-        <Card className="p-5">
+        <Card className="p-5" data-tour="flash-generate">
           <div className="flex flex-wrap items-center gap-3">
             <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
               <Sparkles aria-hidden className="size-5" />
@@ -698,6 +698,7 @@ export default function FlashcardsTab({ document }) {
         </Card>
       )}
 
+      <div className="space-y-4" data-tour="flash-decks">
       {decksQuery.status === 'pending' && (
         <Card className="p-10 text-center"><Loader2 aria-hidden className="mx-auto size-6 animate-spin text-indigo-500" /></Card>
       )}
@@ -712,6 +713,7 @@ export default function FlashcardsTab({ document }) {
       {decksQuery.status === 'success' && decksQuery.data.decks.map((deck) => (
         <DeckPanel key={deck.id} deck={deck} />
       ))}
+      </div>
     </div>
   );
 }

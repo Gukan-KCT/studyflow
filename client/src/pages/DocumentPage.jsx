@@ -19,26 +19,7 @@ import {
   Card, Button, Spinner, ErrorState, EmptyState, Badge, Tabs, Modal, ErrorBoundary,
 } from '../components/ui.jsx';
 import { formatBytes, formatDate, unitLabel, isImageType } from '../lib/format.js';
-
-const TAB_ALIASES = {
-  quizzes: 'quiz',
-  flashcard: 'flashcards',
-  cards: 'flashcards',
-  summaries: 'summary',
-  documents: 'content',
-  document: 'content',
-  'model-paper': 'model-papers',
-  modelpapers: 'model-papers',
-  papers: 'model-papers',
-  paper: 'model-papers',
-  model_papers: 'model-papers',
-};
-
-function normalizeTab(raw) {
-  if (!raw) return 'content';
-  const lower = raw.toLowerCase();
-  return TAB_ALIASES[lower] || lower;
-}
+import { normalizeTab } from '../documentTabs.js';
 
 const STATUS_BADGE = {
   PENDING: { label: 'Queued', tone: 'slate' },
@@ -190,7 +171,7 @@ export default function DocumentPage() {
   return (
     <PageShell className="!max-w-7xl" title={null}>
       {/* Header */}
-      <div className="mb-4">
+      <div className="mb-4" data-tour="doc-header">
         <Link to="/library" className="mb-2 inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-indigo-600">
           <ArrowLeft aria-hidden className="size-4" /> Back to library
         </Link>
@@ -229,6 +210,7 @@ export default function DocumentPage() {
 
       {/* Workspace tabs */}
       <Tabs
+        data-tour="doc-tabs"
         className="mb-4"
         value={tab}
         onChange={(newTab) => {
@@ -248,7 +230,7 @@ export default function DocumentPage() {
 
       <ErrorBoundary key={tab} title="Could not display tab">
         {tab === 'content' && (
-          <>
+          <div data-tour="doc-body">
             {!isReady && (
               <ProcessingNotice document={doc} onReprocess={() => reprocess.mutate()} />
             )}
@@ -279,7 +261,7 @@ export default function DocumentPage() {
                 </div>
               </Card>
             )}
-          </>
+          </div>
         )}
         {tab === 'guide' && isReady && <StudyGuideTab document={doc} />}
         {tab === 'summary' && isReady && <SummariesTab document={doc} />}

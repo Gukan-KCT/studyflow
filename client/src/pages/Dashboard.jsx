@@ -65,7 +65,7 @@ export default function Dashboard() {
         </div>
 
         {/* ── Header ─────────────────────────────────────────────────── */}
-        <header className="sfd-enter relative flex flex-wrap items-end justify-between gap-4">
+        <header className="sfd-enter relative flex flex-wrap items-end justify-between gap-4" data-tour="dash-header">
           <div className="min-w-0">
             <p className="text-xs font-medium uppercase tracking-wider text-slate-500">{today}</p>
             <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-900 sm:text-[28px]">
@@ -100,7 +100,7 @@ export default function Dashboard() {
         </header>
 
         {/* ── Learning overview ──────────────────────────────────────── */}
-        <Card className="sfd-enter relative mt-6" style={{ '--sfd-delay': '60ms' }}>
+        <Card className="sfd-enter relative mt-6" style={{ '--sfd-delay': '60ms' }} data-tour="dash-overview">
           {overview.status === 'error' ? (
             <ErrorState title="Couldn’t load your stats" error={overview.error} onRetry={overview.refetch} />
           ) : (
@@ -123,6 +123,7 @@ export default function Dashboard() {
         <div className="min-w-0 space-y-4 lg:col-span-7">
           <Panel
             title="Learning journey"
+            tour="dash-journey"
             description={`Everything you’ve studied in the last ${journey.data?.windowDays ?? 30} days`}
             action={<PanelLink to="/library">Library</PanelLink>}
             style={{ '--sfd-delay': '120ms' }}
@@ -144,11 +145,11 @@ export default function Dashboard() {
 
         {/* ── Tasks + recommendations ─────────────────────────────────── */}
         <div className="order-first min-w-0 space-y-4 lg:order-none lg:col-span-5">
-          <Panel title="Study tasks" description="Tick tasks off when you finish them" action={<PanelLink to="/tree">My Tree</PanelLink>} style={{ '--sfd-delay': '160ms' }}>
+          <Panel tour="dash-tasks" title="Study tasks" description="Tick tasks off when you finish them" action={<PanelLink to="/tree">My Tree</PanelLink>} style={{ '--sfd-delay': '160ms' }}>
             <TaskPanel data={tasks.data} isLoading={tasks.status === 'pending'} isError={tasks.status === 'error'} onRetry={tasks.refetch} />
           </Panel>
 
-          <Panel title="Up next" description="Suggestions based on your own activity" style={{ '--sfd-delay': '220ms' }}>
+          <Panel tour="dash-upnext" title="Up next" description="Suggestions based on your own activity" style={{ '--sfd-delay': '220ms' }}>
             {journey.status === 'error' ? (
               <p className="text-xs text-slate-500">Suggestions are unavailable right now.</p>
             ) : (

@@ -298,6 +298,7 @@ export default function Review() {
 
   return (
     <PageShell
+      tour="review-header"
       title="Review"
       description="Spaced repetition keeps your memory sharp"
       actions={
@@ -312,7 +313,7 @@ export default function Review() {
       {decks.status === 'error' && <ErrorState error={decks.error} onRetry={decks.refetch} />}
       {decks.status === 'success' && (
         decks.data.decks.length === 0 ? (
-          <Card>
+          <Card data-tour="review-decks">
             <EmptyState
               icon={Layers}
               title="No decks yet"
@@ -327,7 +328,7 @@ export default function Review() {
             />
           </Card>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" data-tour="review-decks">
             {decks.data.decks.map((deck) => (
               <Card key={deck.id} className="flex flex-col p-5">
                 <div className="flex items-start justify-between gap-2">

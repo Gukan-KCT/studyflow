@@ -923,7 +923,7 @@ export default function QuizzesTab({ document }) {
       )}
 
       {!runningQuiz && !activeJob && (
-        <Card className="p-5">
+        <Card className="p-5" data-tour="quiz-generate">
           <div className="flex flex-wrap items-center gap-3">
             <div className="grid size-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
               <Sparkles aria-hidden className="size-5" />
@@ -963,11 +963,11 @@ export default function QuizzesTab({ document }) {
       )}
 
       {!runningQuiz && quizzesQuery.status === 'success' && quizzes.length === 0 && (
-        <Card className="p-8 text-center text-sm text-slate-400">No quizzes for this document yet — generate one above.</Card>
+        <Card className="p-8 text-center text-sm text-slate-400" data-tour="quiz-list">No quizzes for this document yet — generate one above.</Card>
       )}
 
       {!runningQuiz && quizzesQuery.status === 'success' && quizzes.length > 0 && (
-        <ul className="space-y-3">
+        <ul className="space-y-3" data-tour="quiz-list">
           {quizzes.map((quiz) => (
             <li key={quiz.id}>
               <Card className="flex flex-wrap items-center gap-3 p-5">

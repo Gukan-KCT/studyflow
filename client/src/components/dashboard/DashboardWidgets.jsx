@@ -7,9 +7,9 @@ import { CountUp } from './motion.jsx';
 /* Dashboard-only building blocks. They reuse the shared Card but add no
    styles to it, so other pages are unaffected. */
 
-export function Panel({ title, description, action, className, children, style }) {
+export function Panel({ title, description, action, className, children, style, tour }) {
   return (
-    <Card className={clsx('sfd-enter flex flex-col', className)} style={style}>
+    <Card className={clsx('sfd-enter flex flex-col', className)} style={style} data-tour={tour}>
       <div className="flex items-start justify-between gap-3 px-5 pb-1 pt-5">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
