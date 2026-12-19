@@ -6,6 +6,7 @@ import { api } from '../../api.js';
 import { useTheme } from '../../theme/ThemeContext.jsx';
 import MarkdownLite from '../MarkdownLite.jsx';
 import LiveCompanion from './LiveCompanion.jsx';
+import MiniCompanion, { useChatMood } from './MiniCompanion.jsx';
 import { suggestionsFor } from './behavior.js';
 import {
   addMessage,
@@ -206,6 +207,12 @@ const ChatMessage = memo(function ChatMessage({ message: m }) {
   );
 });
 
+/** Bud on the message box. It follows the chat by itself, so a streaming reply redraws Bud and not the box. */
+function Bud({ text }) {
+  const { pending, messages, error } = useChat();
+  return <MiniCompanion mood={useChatMood({ text, pending, messages, error })} />;
+}
+
 const ChatComposer = memo(function ChatComposer({ name, pending, onSend }) {
   const [text, setText] = useState('');
   const input = useRef(null);
@@ -221,13 +228,16 @@ const ChatComposer = memo(function ChatComposer({ name, pending, onSend }) {
   return (
     <form className="flex shrink-0 items-end gap-2 border-t border-slate-200 p-2.5" onSubmit={(e) => { e.preventDefault(); submit(); }}>
       <label htmlFor={inputId} className="sr-only">Message {name}</label>
-      <textarea
-        id={inputId} ref={input} rows={1} value={text} maxLength={1000}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
-        placeholder={`Ask ${name}…`}
-        className="max-h-24 min-h-9 flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-      />
+      <div className="sg-input">
+        <Bud text={text} />
+        <textarea
+          id={inputId} ref={input} rows={1} value={text} maxLength={1000}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
+          placeholder={`Ask ${name}…`}
+          className="max-h-24 min-h-9 w-full flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+        />
+      </div>
       <button type="submit" disabled={pending || !text.trim()} aria-label="Send" className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50">
         {pending ? <Loader2 aria-hidden className="size-4 animate-spin" /> : <Send aria-hidden className="size-4" />}
       </button>

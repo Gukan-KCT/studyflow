@@ -28,11 +28,16 @@ export async function attachUser(req, _res, next) {
   if (!token) return next();
   try {
     const payload = jwt.verify(token, config.jwtSecret, { issuer: 'studyflow' });
-    const user = await prisma.user.findUnique({
+    const found = await prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, email: true, name: true, createdAt: true },
+      select: { id: true, email: true, name: true, createdAt: true, passwordChangedAt: true },
     });
-    if (user) req.user = user;
+    if (found) {
+      const { passwordChangedAt, ...user } = found;
+      // A session from before the last password reset no longer counts
+      const stale = passwordChangedAt && payload.iat < Math.floor(new Date(passwordChangedAt).getTime() / 1000);
+      if (!stale) req.user = user;
+    }
   } catch {
     // invalid/expired token — treated as anonymous
   }

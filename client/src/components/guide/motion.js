@@ -1,4 +1,4 @@
-import { STATE, pose, step } from '../sprig/motion.js';
+import { STATE, pose, step, stopHop } from '../sprig/motion.js';
 
 /**
  * The guide's moves, on top of Sprig's own spring model (sprig/motion.js).
@@ -39,6 +39,8 @@ export function walkTo(m, to, { home = false, reduced = false } = {}) {
   m.tilt = reduced ? 0 : at.r;
   m.float = 0; // the floating it was doing is now part of its position
   m.path = null;
+  m.flight = null; // the guide comes first: a flight round the screen ends here
+  m.afterFlight = false;
   m.walk = { from, to: { ...to }, home, ms: reduced ? 0 : travelMs(distance), lift: reduced ? 0 : Math.min(16, distance * 0.05) };
   m.state = WALKING;
   m.since = m.now;
@@ -67,8 +69,9 @@ function spring(m, { k, zeta }, dtMs) {
  * One frame. Like Sprig's `step`, plus `arrived`: true on the frame a walk ends
  * (beside the section, or close enough to home that Sprig's settling takes over).
  */
-export function stepWithGuide(m, now, { reduced = false, bounds = null } = {}) {
-  if (!isGuided(m)) return { ...step(m, now, { reduced, bounds }), arrived: false };
+export function stepWithGuide(m, now, { reduced = false, bounds = null, ...rest } = {}) {
+  if (!isGuided(m)) return { ...step(m, now, { reduced, bounds, ...rest }), arrived: false };
+  stopHop(m, now); // the guide's walks and perches come first
   const dtMs = clamp(now - m.now, 0, 100);
   m.now = now;
   let arrived = false;

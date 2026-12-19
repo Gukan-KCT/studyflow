@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
-  Gauge, ArrowDownToLine, Coins, Timer, CheckCircle2, XCircle, Cpu, Zap, Layers, ChevronLeft, ChevronRight,
+  Gauge, Coins, Timer, CheckCircle2, XCircle, Cpu, Zap, Layers, ChevronLeft, ChevronRight,
 } from 'lucide-react';
 import { api } from '../api.js';
 import PageShell from '../components/PageShell.jsx';
@@ -132,17 +132,6 @@ export default function Usage() {
     queryFn: () => api.get(`/usage/history?${baseQuery}&page=${page}&pageSize=15`),
   });
 
-  const exportCsv = async () => {
-    const res = await fetch(`/api/usage/export.csv?${baseQuery}`, { credentials: 'same-origin' });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `studyflow-usage-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
 
   const o = overview.data?.overview;
   const pricing = overview.data?.pricing;
@@ -158,11 +147,6 @@ export default function Usage() {
       tour="usage-header"
       title="Usage"
       description="AI request and token analytics for your account"
-      actions={
-        <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading}>
-          <ArrowDownToLine aria-hidden className="size-4" /> Export CSV
-        </Button>
-      }
     >
       {/* Range + filters */}
       <Card className="mb-6 p-4" data-tour="usage-filters">

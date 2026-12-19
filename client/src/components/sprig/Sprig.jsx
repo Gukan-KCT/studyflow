@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'react-router-dom';
 import clsx from 'clsx';
@@ -8,13 +8,15 @@ import { newsBetween, useOverview, useTasks } from '../tree/useGame.js';
 import {
   ACTION_MS, REACTIONS, clampOffset, dockSize, finishedTasks, isDrag, isStudyPage, moodFor, pickOther, reactionsFor,
 } from './behavior.js';
-import { STATE, boundsFor, createMotion, dragTo, flightPhase, fly, grab, land, release } from './motion.js';
+import { STATE, boundsFor, createMotion, dragTo, flightPhase, fly, grab, land, release, replan, setHome } from './motion.js';
+import { HOP, hopHeight } from './hop.js';
+import { PERCH_ALONG, nextStroll, perchSpot, strollTo } from './perch.js';
 import { PERCHED, WALKING, perchAt, stepWithGuide, walkTo } from '../guide/motion.js';
 import { useTour } from '../guide/useTour.js';
 import TourOverlay from '../guide/TourOverlay.jsx';
 import Parachute, { chuteFrame } from './Parachute.jsx';
 import Jetpack, { jetFrame } from './Jetpack.jsx';
-import { MODE, PHASE, dragDirection } from './flights.js';
+import { PHASE } from './flights.js';
 import SprigChat from './SprigChat.jsx';
 import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, tellSprig, toggleChat, useChatOpen, useFloating } from './store.js';
 import './sprig.css';
@@ -73,14 +75,14 @@ function Burst({ kind }) {
 const BUBBLE_MS = 4200;
 
 /**
- * Sprig in the bottom-right corner of every page: it floats gently, can be
- * dragged anywhere and then comes home, and the way it was dragged picks how:
- * dragged up, it parachutes down; dragged down, it flies back up on a jetpack;
- * dragged sideways, it glides home leaning into the way it goes (flights.js).
- * Nothing flies on its own. Its corner never changes: every movement is a
- * passing transform. A click opens the chat above it. The parachute and the
- * jetpack belong to this corner companion only; the My Tree character and the
- * previews never fly.
+ * Sprig in the bottom-right corner of every page: it floats gently and can be
+ * dragged anywhere. Let go, it flies round the whole screen from there, up on a
+ * jetpack and down under a parachute, and then home to its corner on the jetpack
+ * again (flights.js). It cannot be dragged while it flies, and nothing flies on
+ * its own. Its corner never changes: every movement is a passing transform, so
+ * nothing on the page moves. A click opens the chat. The parachute and the
+ * jetpack belong to this companion only; the My Tree character and the previews
+ * never fly.
  *
  * It is also the first-run guide (components/guide): on a page the student has not
  * toured yet it walks to each section in turn and explains it, then comes home.
@@ -205,7 +207,7 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
   const pointer = useRef(null);
   const [phase, setPhase] = useState(STATE.IDLE); // changes only between states, never per frame
   // What the dock shows of a flight or a glide; like `phase`, set only when it changes
-  const [fx, setFx] = useState({ flight: PHASE.IDLE, mode: null, chute: false, jet: false, glide: null });
+  const [fx, setFx] = useState({ flight: PHASE.IDLE, chute: false, jet: false, glide: null });
   const fxNow = useRef(fx);
   const shown = useRef(STATE.IDLE);
   // Every state shown outside the frame loop is noted too, so the loop reports the next change even
@@ -215,9 +217,13 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
   home.current = runNext;
   const limits = useRef({ view, size, gap });
   limits.current = { view, size, gap };
+
   const relax = useRef(() => {});
   relax.current = () => { if (!busy.current) set({ mood: moodFor({ tasks: state.current.tasks }) }); };
   const trip = useRef(null); // the guide's walk under way: { to, home, done: [resolve] }
+  // Hops now and then only while nothing else is going on: no reaction, dance, tour or hand on it
+  const calm = useRef(true);
+  const hopShown = useRef(HOP.RESTING);
 
   useEffect(() => {
     let id = 0;
@@ -239,9 +245,20 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
       const { view: v, size: s, gap: g } = limits.current;
       // The guide's walk reports no flight: it is drawn at rest, canopy folded, flames off, no squash
       const at = {
-        flight: PHASE.IDLE, mode: null, glide: null, canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1,
-        ...stepWithGuide(m, now, { reduced, bounds: boundsFor(v, { size: s, gap: g }) }),
+        flight: PHASE.IDLE, canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1, hop: HOP.RESTING,
+        ...stepWithGuide(m, now, {
+          reduced,
+          bounds: boundsFor(v, { size: s, gap: g }),
+          hop: !reduced && calm.current && !busy.current && !press.current,
+          hopHeight: hopHeight(s),
+        }),
       };
+      if (at.hop !== hopShown.current && mover.current) {
+        hopShown.current = at.hop;
+        const dockEl = mover.current.closest('.sg-dock');
+        if (at.hop === HOP.RESTING) dockEl?.removeAttribute('data-hop');
+        else dockEl?.setAttribute('data-hop', at.hop);
+      }
       if (at.state !== before) {
         shown.current = at.state;
         setPhase(at.state);
@@ -250,15 +267,14 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
           home.current(); // and anything that waited for a flight to finish
         }
       }
-      // A flight's phase and kind, the canopy and flames, and a sideways glide (also while dragged fast sideways)
+      // A flight's phase, the canopy, the jetpack (worn for the whole flight), and speed lines when it goes fast sideways
       const was = fxNow.current;
       const open = at.canopy > 0.001;
-      const mode = at.flight === PHASE.IDLE ? null : at.mode ?? was.mode;
-      const firing = mode === MODE.JETPACK || at.thrust > 0.01;
-      const sideways = at.state === STATE.DRAGGING && Math.abs(m.v.x) > 260 && Math.abs(m.v.x) > 1.2 * Math.abs(m.v.y);
-      const glide = at.glide ?? (sideways ? (m.v.x < 0 ? 'left' : 'right') : null);
-      if (at.flight !== was.flight || mode !== was.mode || open !== was.chute || firing !== was.jet || glide !== was.glide) {
-        fxNow.current = { flight: at.flight, mode, chute: open, jet: firing, glide };
+      const pack = at.flight !== PHASE.IDLE || at.thrust > 0.01;
+      const quick = at.state === STATE.DRAGGING ? 260 : at.flight === PHASE.FLYING ? 520 : Infinity;
+      const glide = Math.abs(m.v.x) > quick && Math.abs(m.v.x) > 1.2 * Math.abs(m.v.y) ? (m.v.x < 0 ? 'left' : 'right') : null;
+      if (at.flight !== was.flight || open !== was.chute || pack !== was.jet || glide !== was.glide) {
+        fxNow.current = { flight: at.flight, chute: open, jet: pack, glide };
         setFx(fxNow.current);
       }
       if (at.arrived) {
@@ -382,6 +398,7 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [set, showPhase]);
   const tour = useTour({ user, view, size, gap, reduced, chatOpen, avatar });
+  calm.current = !tour.running && !look.action && !look.bubble;
 
   /* ── Click or drag ── */
   const press = useRef(null);
@@ -394,15 +411,46 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
       return;
     }
     e.preventDefault(); // no text selection, no page drag, no scroll on touch
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId };
+    // While it flies it cannot be dragged (`locked`), only clicked, until it is back in its corner
+    press.current = { x: e.clientX, y: e.clientY, base: null, moved: false, id: e.pointerId, locked: motion.current.state === STATE.FLYING };
+    // Capture keeps the drag going when the pointer leaves the small sprite. Some pens,
+    // touch screens and very quick taps refuse it (the pointer is already gone): then
+    // follow the pointer on the window instead, so the drag, and the flight after it,
+    // still work.
+    let captured = false;
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      captured = e.currentTarget.hasPointerCapture?.(e.pointerId) ?? true;
+    } catch {
+      captured = false;
+    }
+    if (!captured) followOnWindow(e.pointerId);
   };
+  const unfollow = useRef(null);
+  const followOnWindow = (id) => {
+    unfollow.current?.();
+    const move = (ev) => { if (ev.pointerId === id) handlers.current.move(ev); };
+    const up = (ev) => { if (ev.pointerId === id) { handlers.current.up(ev); stop(); } };
+    const cancel = (ev) => { if (ev.pointerId === id) { handlers.current.cancel(ev); stop(); } };
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      unfollow.current = null;
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+    unfollow.current = stop;
+  };
+  useEffect(() => () => unfollow.current?.(), []);
   const onPointerMove = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
     const dx = e.clientX - p.x;
     const dy = e.clientY - p.y;
     if (!p.moved && !isDrag(dx, dy)) return; // a small wobble of the finger is still a click
+    if (p.locked) { p.moved = true; return; } // not a click any more, and not a drag either
     const m = motion.current;
     if (!p.moved) {
       p.moved = true;
@@ -415,34 +463,48 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
     dragTo(m, clampOffset({ x: p.base.x + dx, y: p.base.y + dy }, v, { size: s, gap: g }));
   };
   /**
-   * Let go after a drag: the way it was dragged picks the way home. Up: a parachute;
-   * down: a jetpack; sideways: a glide. A drag never opens the chat; the corner stays
-   * home and nothing is saved.
+   * Let go after a drag: it flies round the screen from here and home to its corner.
+   * A drag never opens the chat, and where it was dragged is not kept.
    */
-  const letGo = (direction = null) => {
+  const letGo = () => {
     const m = motion.current;
+    if (m.state !== STATE.DRAGGING) return; // something else (the guide) has taken over meanwhile
     const { view: v, size: s, gap: g } = limits.current;
-    const mode = direction === 'up' ? MODE.PARACHUTE : direction === 'down' ? MODE.JETPACK : null;
-    const flying = mode && fly(m, mode, { size: s, bounds: boundsFor(v, { size: s, gap: g }) }, reduced);
-    if (!flying) release(m, reduced, { glide: direction === 'left' || direction === 'right' ? direction : null });
-    showPhase(m.state);
+    if (!fly(m, { size: s, bounds: boundsFor(v, { size: s, gap: g }) }, reduced)) release(m, reduced);
+    showPhase(m.state === STATE.FLYING ? flightPhase(m) : m.state);
   };
   const onPointerUp = (e) => {
     const p = press.current;
     if (!p || p.id !== e.pointerId) return;
+    onPointerMove(e); // let go exactly where the pointer is, even without a last move
     press.current = null;
     if (p.moved) {
-      letGo(dragDirection(e.clientX - p.x, e.clientY - p.y)); // from the pointer's own travel
+      if (!p.locked) letGo();
       return;
     }
     if (!chatOpen) react({ kind: 'open' });
     toggleChat();
   };
   const onPointerCancel = () => {
-    const moved = press.current?.moved;
+    const p = press.current;
     press.current = null;
-    if (moved) letGo();
+    if (p?.moved && !p.locked) letGo();
   };
+  /**
+   * The browser took the pointer away mid-drag (an alert, a gesture, the window
+   * losing focus) and no pointerup will come: let go from where it was last
+   * dragged, so it never stays stuck in the air. After a normal pointerup the
+   * press is already over and this does nothing.
+   */
+  const onLostPointerCapture = (e) => {
+    const p = press.current;
+    if (!p || p.id !== e.pointerId || unfollow.current) return;
+    press.current = null;
+    if (p.moved && !p.locked) letGo();
+  };
+  // The window listeners call the handlers of the latest render
+  const handlers = useRef(null);
+  handlers.current = { move: onPointerMove, up: onPointerUp, cancel: onPointerCancel };
   const onKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -452,10 +514,79 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
     }
   };
 
+  // The window changed size mid-flight: round the new window, and home to where its corner is now
+  const corner = useRef(null);
+  useLayoutEffect(() => {
+    const was = corner.current;
+    const now = { x: view.w - gap - size, y: view.h - gap - size };
+    corner.current = now;
+    if (!was || (was.x === now.x && was.y === now.y)) return;
+    replan(motion.current, { size, bounds: boundsFor(view, { size, gap }), shift: { x: now.x - was.x, y: now.y - was.y } });
+  }, [view, size, gap]);
+
   // The chat opening (from anywhere) brings a flying Sprig straight home
   useEffect(() => {
     if (chatOpen) land(motion.current);
   }, [chatOpen]);
+
+  /* ── With the chat open it stands on the chat's top edge (perch.js), strolls along it now and then and peeks over ── */
+  const along = useRef(PERCH_ALONG);
+  const [perched, setPerched] = useState(false);
+  const perchOn = chatOpen && !tour.running; // the guide's walks come first
+  useEffect(() => {
+    const m = motion.current;
+    if (!perchOn) {
+      along.current = PERCH_ALONG;
+      if (m.home.x || m.home.y || m.standing) setHome(m, { x: 0, y: 0 }, { reduced }); // back to its corner
+      setPerched(false);
+      return undefined;
+    }
+    const chatBox = () => document.querySelector('[data-testid="sprig-chat"]');
+    const place = () => {
+
+      const el = chatBox();
+      const { view: v, size: s, gap: g } = limits.current;
+      const spot = el ? perchSpot(el.getBoundingClientRect(), v, { size: s, gap: g }, along.current) : null;
+      const to = spot ?? { x: 0, y: 0 }; // no room above the chat: it stays in its corner
+      const mm = motion.current;
+      if (Math.hypot(to.x - mm.home.x, to.y - mm.home.y) >= 1 || mm.standing !== Boolean(spot)) {
+        setHome(mm, to, { standing: Boolean(spot), reduced });
+      }
+      setPerched(Boolean(spot));
+    };
+    place();
+    const settled = setTimeout(place, 260); // again once the chat has finished sliding in
+    const el = chatBox();
+    const watcher = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null;
+    watcher?.observe(el);
+    window.addEventListener('resize', place);
+    let stroll;
+    const plan = () => {
+      stroll = setTimeout(() => {
+        const mm = motion.current;
+        // Only while it stands there with nothing else going on
+        if (mm.state === STATE.IDLE && mm.standing && !busy.current && !press.current && !document.hidden) {
+          if (Math.random() < 0.35) {
+            setLook((v) => ({ ...v, action: 'peek', actionId: Date.now() })); // a look over the edge
+            after(ACTION_MS.peek, () => setLook((v) => (v.action === 'peek' ? { ...v, action: null } : v)));
+          } else {
+            along.current = strollTo(along.current);
+            place();
+          }
+        }
+        plan();
+      }, nextStroll());
+    };
+    if (!reduced) plan();
+    return () => {
+      clearTimeout(settled);
+      clearTimeout(stroll);
+      watcher?.disconnect();
+      window.removeEventListener('resize', place);
+    };
+    // `after` only uses refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [perchOn, reduced]);
 
   // Leave room under the page content, so the last buttons can scroll clear of Sprig
   useEffect(() => {
@@ -466,16 +597,18 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
     return () => main.classList.remove('sg-room');
   }, [size, gap]);
 
+  const flying = fx.flight !== PHASE.IDLE || [PHASE.JETPACK, PHASE.FLYING, PHASE.PARACHUTE, PHASE.DESCENDING].includes(phase);
   const moving = phase === STATE.DRAGGING ? 'drag'
     : phase === WALKING ? 'travel'
       : phase === STATE.IDLE || phase === PERCHED ? null
-        : phase === STATE.FLYING ? 'fly' : 'return';
-  const flying = fx.flight !== PHASE.IDLE;
+        : flying ? 'fly' : 'return';
+
   return (
     <>
     <div
       className={clsx('sg-dock no-print', moving && `sg-${moving}`)} data-state={phase}
-      data-flight={flying ? fx.mode ?? undefined : undefined} data-flight-phase={flying ? fx.flight : undefined} data-glide={fx.glide ?? undefined}
+      data-flight={flying ? (fx.flight === PHASE.IDLE ? phase : fx.flight) : undefined} data-glide={fx.glide ?? undefined}
+      data-perch={perched ? 'chat' : undefined}
       style={{ right: gap, bottom: gap, width: size, height: size }} data-testid="sprig"
     >
         <div ref={mover} className="sg-mover">
@@ -493,6 +626,7 @@ const Stage = memo(function Stage({ overview, tasks, user, view }) {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerCancel}
+            onLostPointerCapture={onLostPointerCapture}
             onKeyDown={onKeyDown}
           >
             {/* The 32-pixel art drawn at a whole number of screen pixels per art pixel, so it stays sharp */}
@@ -568,7 +702,7 @@ export default function Sprig() {
       {chatOpen && (
         <SprigChat
           name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form} equipped={data.equipped}
-          right={gap} bottom={gap + (floating ? size : MINI) + 12} onClose={close}
+          right={gap} bottom={floating ? gap : gap + MINI + 12} onClose={close}
         />
       )}
       {floating

@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './auth.jsx';
 import AppLayout from './components/AppLayout.jsx';
 import { PageLoader } from './components/ui.jsx';
 import AuthPage from './pages/AuthPage.jsx';
+import { ForgotPasswordPage, ResetPasswordPage } from './pages/PasswordRecovery.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Library from './pages/Library.jsx';
 import DocumentPage from './pages/DocumentPage.jsx';
@@ -35,6 +36,8 @@ export default function App() {
     <AuthProvider>
       <Routes>
         <Route path="/login" element={<AuthPage />} />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/shared/quiz/:token" element={<WorkspaceTheme><SharedQuizPage /></WorkspaceTheme>} />
         <Route element={<WorkspaceTheme><RequireAuth><Shell /></RequireAuth></WorkspaceTheme>}>
           <Route path="/" element={<Dashboard />} />

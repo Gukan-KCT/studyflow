@@ -189,7 +189,7 @@ describe('Sprig in the app', () => {
     expect(screen.getByRole('button', { name: 'count 2' })).toBeInTheDocument();
   });
 
-  it('is dragged by mouse or touch, never opens the chat from a drag, and bounces back home without saving anything', async () => {
+  it('is dragged by mouse or touch, never opens the chat from a drag, and flies home to its corner', async () => {
     open();
     await screen.findByTestId('sprig');
     press(sprite(), 1000, 700);
@@ -205,38 +205,37 @@ describe('Sprig in the app', () => {
     expect(mover().style.transform).toMatch(/rotate\(-?\d+\.\d+deg\)/);
     release(sprite(), 700, 500);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(dock()).toHaveClass('sg-return');
-    expect(dock()).toHaveAttribute('data-state', 'released');
-    // ...pauses, comes back on its own, settles, then floats again
-    const seen = new Set();
-    await waitFor(() => { seen.add(dock().dataset.state); expect(dock()).toHaveAttribute('data-state', 'idle'); }, { timeout: 5000, interval: 20 });
-    expect(seen).toContain('returning');
-    expect(dock()).not.toHaveClass('sg-return');
+    expect(dock()).toHaveClass('sg-fly');
+    expect(dock()).toHaveAttribute('data-state', 'jetpack');
+    // ...flies round the screen in real time, then floats in its corner again
+    await waitFor(() => expect(dock()).toHaveAttribute('data-state', 'idle'), { timeout: 20_000, interval: 50 });
+    expect(dock()).not.toHaveClass('sg-fly');
     const [x, y] = drawn();
     expect(Math.hypot(x, y)).toBeLessThan(5); // home, floating gently
-    expect(dock().style.right).toBe('22px');
+    expect(dock().style.right).toBe('22px'); // its corner never changes
     expect(api.patch).not.toHaveBeenCalled();
-    expect(Object.keys(localStorage).filter((k) => /position/i.test(k))).toEqual([]);
     // A touch drag works the same way and never opens the chat
     press(sprite(), 1000, 700, 7);
     move(sprite(), 900, 650, 7);
     release(sprite(), 900, 650, 7);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(dock()).toHaveClass('sg-return');
-  }, 10_000);
+    expect(dock()).toHaveClass('sg-fly');
+  }, 30_000);
 
-  it('can be grabbed again on its way home, and a drag while the chat is open leaves the chat alone', async () => {
+  it('can be grabbed on its way to the chat but not while it flies, and a drag while the chat is open leaves the chat alone', async () => {
     open();
     await screen.findByTestId('sprig');
     click(sprite());
     await screen.findByRole('dialog');
     press(sprite(), 1000, 700);
     move(sprite(), 800, 600);
+    expect(dock()).toHaveClass('sg-drag');
     release(sprite(), 800, 600);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     press(sprite(), 800, 600);
     move(sprite(), 850, 650);
-    expect(dock()).toHaveClass('sg-drag');
+    expect(dock()).not.toHaveClass('sg-drag');
+    expect(dock()).toHaveClass('sg-fly');
     release(sprite(), 850, 650);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });

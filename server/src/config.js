@@ -36,6 +36,15 @@ const EnvSchema = z.object({
   AI_API_KEY: z.string().optional().default(''),
   AI_MODEL: z.string().optional().default(''),
   AI_BASE_URL: z.string().optional().default(''),
+  // Outgoing email (password reset links). Leave SMTP_HOST empty in development to
+  // write emails to <STORAGE_LOCAL_PATH>/dev-mail instead of sending them.
+  SMTP_HOST: z.string().optional().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_SECURE: z.enum(['true', 'false']).optional(),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASS: z.string().optional().default(''),
+  MAIL_FROM: z.string().optional().default(''),
+  PASSWORD_RESET_TTL_MINUTES: z.coerce.number().int().min(5).max(24 * 60).default(30),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
@@ -86,6 +95,16 @@ export const config = {
     },
   },
   maxUploadBytes: env.MAX_UPLOAD_MB * 1024 * 1024,
+
+  mail: {
+    host: env.SMTP_HOST || undefined,
+    port: env.SMTP_PORT,
+    secure: env.SMTP_SECURE ? env.SMTP_SECURE === 'true' : env.SMTP_PORT === 465,
+    user: env.SMTP_USER || undefined,
+    pass: env.SMTP_PASS || undefined,
+    from: env.MAIL_FROM || 'StudyFlow <no-reply@studyflow.local>',
+  },
+  passwordResetTtlMs: env.PASSWORD_RESET_TTL_MINUTES * 60_000,
 
   aiDefaults: {
     provider: env.AI_PROVIDER || undefined,
