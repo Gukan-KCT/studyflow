@@ -1,13 +1,15 @@
+import { useId } from 'react';
 import { GRID } from './pixelArt.js';
 import { PIXEL } from '../tree/Companion.jsx';
 
 /*
  * The corner companion's jetpack, drawn in the same 32-pixel grid as the
  * character so its pixels match. Only Sprig.jsx's corner companion uses it,
- * after the student drags it down and lets go (flights.js).
+ * on its flight round the screen after a drag (flights.js).
  *
  * Two tanks on its back peek out either side of the body, drawn behind the
- * character; flames and sparks pour from their nozzles. Sprig.jsx sets the
+ * character; flames, a warm glow, sparks and puffs of smoke pour from their
+ * nozzles. Sprig.jsx sets the
  * flames' size every frame through `ref` (jetFrame), from the flight's thrust.
  */
 
@@ -59,7 +61,11 @@ const FLAME_B = [
 /** Sparks drifting down from each nozzle, at staggered times (CSS). */
 const SPARKS = [[-1.4, 0], [0.6, 0.18], [-0.4, 0.36], [1.1, 0.54]];
 
+/** Puffs of smoke that grow and fade below the flames: [x, delay]. */
+const PUFFS = [[-1.2, 0], [0.4, 0.3], [-0.6, 0.6]];
+
 export default function Jetpack({ ref }) {
+  const glow = `${useId()}-glow`;
   return (
     <g className="sg-jetpack" data-testid="sprig-jetpack">
       <g transform={`scale(${PIXEL}) translate(${-GRID / 2} -31)`}>
@@ -67,6 +73,12 @@ export default function Jetpack({ ref }) {
           {TANKS.map((r) => <rect key={`${r.x},${r.y}`} x={r.x} y={r.y} width="1" height="1" fill={r.fill} />)}
         </g>
         <g ref={ref} className="sg-flames" data-testid="sprig-flames" opacity="0">
+          <radialGradient id={glow}>
+            <stop offset="0" stopColor="#ffb347" stopOpacity="0.75" />
+            <stop offset="0.5" stopColor="#ff7b35" stopOpacity="0.32" />
+            <stop offset="1" stopColor="#ff6b35" stopOpacity="0" />
+          </radialGradient>
+          {JETS.map((x) => <ellipse key={x} className="sg-jet-glow" cx={x} cy={NOZZLE_Y + 3} rx="5.5" ry="7" fill={`url(#${glow})`} />)}
           {JETS.map((x) => (
             <g key={x} transform={`translate(${x} ${NOZZLE_Y})`}>
               <g className="sg-flame sg-flame-a" shapeRendering="crispEdges">
@@ -75,6 +87,9 @@ export default function Jetpack({ ref }) {
               <g className="sg-flame sg-flame-b" shapeRendering="crispEdges">
                 {FLAME_B.map((r, i) => <rect key={i} x={r.x} y={r.y} width={r.w} height={r.h} fill={r.fill} />)}
               </g>
+              {PUFFS.map(([dx, delay]) => (
+                <rect key={`puff${dx}`} className="sg-puff" x={dx} y="4.5" width="1.6" height="1.6" rx="0.4" fill="#c9ced8" style={{ animationDelay: `${delay}s` }} />
+              ))}
               {SPARKS.map(([dx, delay]) => (
                 <rect key={dx} className="sg-spark" x={dx} y="2" width="0.7" height="0.7" fill="#ffd166" style={{ animationDelay: `${delay}s` }} />
               ))}

@@ -3,9 +3,8 @@ import { fireEvent } from '@testing-library/react';
 import { Route, Routes } from 'react-router-dom';
 import { renderWithProviders, screen, waitFor, within } from './test/test-utils.jsx';
 import { PERCH_ALONG, artSize, perchSpot, strollTo } from './components/sprig/perch.js';
-import { MODE } from './components/sprig/flights.js';
 import {
-  STATE, boundsFor, createMotion, dragTo, fly, grab, pose, release, setHome, step,
+  STATE, boundsFor, createMotion, dragTo, fly, grab, pose, setHome, step,
 } from './components/sprig/motion.js';
 import { dockSize } from './components/sprig/behavior.js';
 import { closeChat, resetStore } from './components/sprig/store.js';
@@ -105,19 +104,19 @@ describe('resting on the perch, in the motion model', () => {
     expect(m.standing).toBe(false);
   });
 
-  it('dragged off the perch, it comes back to it: let go, by parachute or by jetpack', () => {
-    for (const how of [null, MODE.PARACHUTE, MODE.JETPACK]) {
+  it('dragged off the perch while the chat covers its corner, it flies and comes home to the perch', () => {
+    for (const by of [{ x: -40, y: 120 }, { x: -200, y: -150 }]) {
       const m = createMotion(0);
       let { t } = run(m, 0, 300, { bounds });
       setHome(m, perch, { standing: true });
       ({ t } = run(m, t, 4000, { bounds }));
       const base = grab(m);
-      const to = how === MODE.JETPACK ? { x: base.x - 40, y: base.y + 120 } : { x: base.x - 200, y: base.y - 150 };
-      for (let i = 1; i <= 15; i += 1) { t += FRAME; dragTo(m, { x: base.x + (to.x - base.x) * (i / 15), y: base.y + (to.y - base.y) * (i / 15) }); step(m, t, { bounds }); }
-      if (!(how && fly(m, how, { size: dock.size, bounds }))) release(m);
-      ({ t } = run(m, t, 9000, { bounds }));
+      for (let i = 1; i <= 15; i += 1) { t += FRAME; dragTo(m, { x: base.x + by.x * (i / 15), y: base.y + by.y * (i / 15) }); step(m, t, { bounds }); }
+      expect(fly(m, { size: dock.size, bounds })).toBe(true);
+      ({ t } = run(m, t, 18_000, { bounds }));
       expect(m.state).toBe(STATE.IDLE);
       expect(m.p).toEqual(perch);
+      expect(m.standing).toBe(true);
     }
   });
 
@@ -129,8 +128,8 @@ describe('resting on the perch, in the motion model', () => {
       ({ t } = run(m, t, 3000, { bounds }));
       const base = grab(m);
       for (let i = 1; i <= 10; i += 1) { t += FRAME; dragTo(m, { x: base.x, y: base.y - 20 * i }); step(m, t, { bounds }); }
-      fly(m, MODE.PARACHUTE, { size: dock.size, bounds });
-      ({ t } = run(m, t, 8000, { bounds }));
+      fly(m, { size: dock.size, bounds });
+      ({ t } = run(m, t, 18_000, { bounds }));
       setHome(m, { x: 0, y: 0 });
       ({ t } = run(m, t, 3000, { bounds }));
     }
@@ -216,7 +215,7 @@ describe('standing on the chat in the app', () => {
     fireEvent.pointerUp(sprite(), { clientX: 1001, clientY: 700, pointerId: 1 });
   };
   const near = (spot, tolerance = 1.5) => { const [x, y] = drawn(); return Math.hypot(x - spot.x, y - spot.y) < tolerance; };
-  const restingAt = (spot) => () => expect(dockEl().dataset.state === 'idle' && near(spot)).toBe(true);
+  const restingAt = (spot, tolerance) => () => expect(dockEl().dataset.state === 'idle' && near(spot, tolerance)).toBe(true);
 
   it('a click opens the chat, it hops up onto the chat’s top edge and stands there; a click again sends it home', async () => {
     open();
@@ -239,7 +238,7 @@ describe('standing on the chat in the app', () => {
     expect(api.patch).not.toHaveBeenCalled();
   }, 20_000);
 
-  it('dragged up off the chat and let go, the parachute brings it back down onto the chat’s edge', async () => {
+  it('dragged off the chat and let go, it flies home to the chat’s edge; closing the chat sends it to its corner', async () => {
     open();
     await screen.findByTestId('sprig');
     click();
@@ -252,11 +251,14 @@ describe('standing on the chat in the app', () => {
     }
     fireEvent.pointerUp(sprite(), { clientX: 800, clientY: 100, pointerId: 3 });
     expect(screen.getByRole('dialog')).toBeInTheDocument(); // a drag leaves the chat alone
-    await waitFor(() => expect(dockEl()).toHaveAttribute('data-flight', 'parachute'));
-    await waitFor(() => expect(dockEl().dataset.flightPhase).toBeUndefined(), { timeout: 9000, interval: 20 });
-    await waitFor(restingAt(perch), { timeout: 6000, interval: 20 });
+    expect(dockEl().dataset.flight).toBe('jetpack');
+    await waitFor(restingAt(perch), { timeout: 15_000, interval: 20 });
     expect(dockEl()).toHaveAttribute('data-perch', 'chat');
-  }, 25_000);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    click();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(restingAt({ x: 0, y: 0 }, 5), { timeout: 6000, interval: 20 });
+  }, 40_000);
 
   it('under reduced motion it still stands on the chat, moved straight there', async () => {
     window.matchMedia = (q) => ({ matches: q.includes('reduce'), media: q, addEventListener() {}, removeEventListener() {} });

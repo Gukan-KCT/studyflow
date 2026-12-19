@@ -11,15 +11,15 @@
  *                      ▲                     │             │             │
  *                      └──────── grab ───────┴─────────────┴─────────────┘
  *
- * Only the student's own drag sends Sprig flying (flights.js); nothing starts on its own:
+ * Letting go of a drag sends Sprig flying round the screen (flights.js); nothing starts on its own:
  *
- *   DRAGGING ──fly (dragged up: parachute, down: jetpack)──▶ FLYING ──lands──▶ SETTLING ──▶ IDLE
- *                      │ cut short (land): RETURNING from where it is; grab: DRAGGING
- *   DRAGGING ──release, dragged sideways (glide)──▶ RELEASED, leaning harder on its way home
+ *   DRAGGING ──fly──▶ FLYING ──▶ IDLE, at exactly its home
+ *                      │ cut short (land, the chat opened): RETURNING from where it is
+ *   DRAGGING ──release (reduced motion: no flight)──▶ RETURNING ──▶ IDLE at its home
  *
- * "Home" is where Sprig rests: normally its corner { 0, 0 }; while the chat is open, a
- * spot standing on the chat's top edge (setHome). Every way home above ends there, so
- * a drag, a flight or a short walk along the edge all land it back on its perch.
+ * "Home" is where Sprig rests: always its corner { 0, 0 }, wherever it was dragged;
+ * while the chat is open and covers that corner, a spot standing on the chat's top
+ * edge (setHome). Every way home above ends there.
  *
  * Pure functions with no DOM, so the motion can be tested frame by frame.
  */
@@ -56,9 +56,9 @@ export const HOLD_MS = 280; // the pause where it was dropped
 const FLOAT_IN_MS = 1200; // floating fades back in over this long
 const TILT_MS = 120; // how quickly the tilt follows the movement
 const MAX_TILT = 6; // degrees
-const GLIDE_TILT = 11; // degrees, gliding home after a sideways drag
 const SETTLE_MAX_MS = 1800;
 const FLIGHT_SETTLE_MS = 350;
+const MAX_CARRY = 900; // px/s of the hand's speed carried into a flight
 const STAND_MS = 360; // floating fades into standing (and back) this fast
 const CANOPY_FOLD_MS = 280; // a canopy left open by a grab or a cut-short flight folds this fast
 const THRUST_FADE_MS = 220; // and the jetpack's flames die away this fast
@@ -82,10 +82,10 @@ export function createMotion(now = 0) {
     float: 1, // 0..1, how much idle floating is mixed in
     tilt: 0,
     path: null, // the way home: start, bend control point, sideways direction, duration
-    flight: null, // a flight home in progress (flights.js planFlight)
+    flight: null, // a flight in progress (flights.js planFlight)
+    flightMs: 0, // how far into it
     flightPhase: null,
-    afterFlight: false, // on its way home from a flight
-    glide: null, // 'left' or 'right': gliding home after a sideways drag
+    afterFlight: false, // on its way home from a flight cut short
     canopy: 0, // 0 folded … 1 open
     sway: 0,
     thrust: 0, // the jetpack's flames, 0 off … 1 full
@@ -151,6 +151,25 @@ export function setHome(m, home, { standing = false, reduced = false } = {}) {
   if ([STATE.IDLE, STATE.SETTLING, STATE.RETURNING, STATE.RELEASED].includes(m.state)) startReturn(m, reduced);
 }
 
+/**
+ * The window changed size in the middle of a flight: carry on from the same place on
+ * screen, round the new window and home to its corner, wherever that is now. At rest
+ * nothing is needed: the dock keeps to the corner by itself.
+ * `shift`: how far the corner, which every offset is measured from, moved on screen.
+ */
+export function replan(m, { size, bounds, shift }) {
+  if (m.state !== STATE.FLYING || !m.flight) return false;
+  const now = { x: m.p.x - shift.x, y: m.p.y - shift.y };
+  const { from } = m.flight;
+  const plan = planFlight({
+    x: clamp(from.x - shift.x, bounds.minX, bounds.maxX), y: clamp(from.y - shift.y, bounds.minY, bounds.maxY),
+  }, { home: m.home, size, bounds, like: m.flight });
+  const at = flightAt(plan, m.flightMs);
+  m.flight = { ...plan, off: { x: now.x - at.x, y: now.y - at.y }, at: m.flightMs };
+  m.p = now;
+  return true;
+}
+
 const enter = (m, state) => { m.state = state; m.since = m.now; };
 
 /**
@@ -163,7 +182,6 @@ export function grab(m, reduced = false) {
   stopHop(m, m.now); // picked up mid-hop: from exactly where it is drawn
   m.flight = null; // a flight ends here; the canopy folds and the flames die away on their own
   m.afterFlight = false;
-  m.glide = null;
   m.p = { x: at.x, y: at.y };
   m.tilt = at.r;
   m.float = 0;
@@ -178,13 +196,10 @@ export function dragTo(m, target) {
   m.target = { x: target.x, y: target.y };
 }
 
-/**
- * Let go: Sprig drifts on a little with the speed it had, then heads home.
- * `glide` ('left' or 'right', from a sideways drag) makes it lean harder into the way home.
- */
-export function release(m, reduced = false, { glide = null } = {}) {
+
+/** Let go: Sprig drifts on a little with the speed it had, then heads home. */
+export function release(m, reduced = false) {
   if (m.state !== STATE.DRAGGING) return;
-  m.glide = reduced ? null : glide;
   if (reduced) {
     startReturn(m, true);
     return;
@@ -201,17 +216,22 @@ export function release(m, reduced = false, { glide = null } = {}) {
 }
 
 /**
- * Let go after a drag up (`mode` parachute) or down (jetpack): fly home from
- * exactly where Sprig is drawn. Only from a drag, never under reduced motion;
- * returns whether it took off (if not, `release` it as usual).
+ * Let go: take off from here (where the pointer left it; Sprig catches up from where
+ * it is drawn, with the speed it has), fly round the screen and home to its corner.
+ * Only from a drag, never under reduced motion; returns whether it took off (if not,
+ * `release` it).
  */
-export function fly(m, mode, { size, bounds = null }, reduced = false) {
+export function fly(m, { size, bounds }, reduced = false) {
   if (m.state !== STATE.DRAGGING || reduced) return false;
   const at = pose(m);
+  const speed = Math.hypot(m.v.x, m.v.y);
+  const keep = speed > MAX_CARRY ? MAX_CARRY / speed : 1;
   m.p = { x: at.x, y: at.y };
   m.float = 0;
-  m.glide = null;
-  m.flight = planFlight(mode, m.p, { size, bounds, home: m.home });
+  m.flight = planFlight(m.target, {
+    home: m.home, size, bounds, off: { x: at.x - m.target.x, y: at.y - m.target.y, vx: m.v.x * keep, vy: m.v.y * keep },
+  });
+  m.flightMs = 0;
   m.flightPhase = m.flight.phases[0][0];
   enter(m, STATE.FLYING);
   return true;
@@ -300,19 +320,18 @@ export function step(m, now, { reduced = false, bounds = null, hop = false, hopH
     m.thrust = 0;
     m.scale = { x: 1, y: 1 };
     stopHop(m, now); // no hopping under reduced motion
-    return { ...pose(m, true), state: m.state, mode: null, flight: flightPhase(m), canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1, hop: HOP.RESTING };
+    return { ...pose(m, true), state: m.state, flight: flightPhase(m), canopy: 0, sway: 0, thrust: 0, sx: 1, sy: 1, hop: HOP.RESTING };
   }
 
-  // A flight is drawn from its own timeline; the spring takes over once it lands
+  // A flight is drawn from its own timeline, which ends standing still at exactly its home
   if (m.state === STATE.FLYING && m.flight) {
-    const j = flightAt(m.flight, sinceMs);
+    m.flightMs += dtMs; // its own clock: a hidden tab pauses it rather than skipping to the end
+    const j = flightAt(m.flight, m.flightMs);
     if (j.done) {
       m.flight = null;
-      m.afterFlight = true;
-      m.p = { ...m.home };
-      m.v = { x: 0, y: 0 };
-      m.target = { ...m.home };
-      enter(m, STATE.SETTLING);
+      m.tilt = 0;
+      if (Math.hypot(j.left.x, j.left.y) < 1) finish(m);
+      else { m.afterFlight = true; startReturn(m, false); } // the window was resized just before it landed
     } else {
       // Keep its speed, so a grab or a cut-short flight carries on smoothly
       if (dtMs > 0) m.v = { x: ((j.x - m.p.x) * 1000) / dtMs, y: ((j.y - m.p.y) * 1000) / dtMs };
@@ -330,7 +349,7 @@ export function step(m, now, { reduced = false, bounds = null, hop = false, hopH
         at.y = clamp(at.y, bounds.minY, bounds.maxY);
       }
       return {
-        ...at, state: m.state, mode: m.flight.mode, flight: m.flightPhase,
+        ...at, state: m.flightPhase, flight: m.flightPhase,
         canopy: m.canopy, sway: m.sway, thrust: m.thrust, sx: m.scale.x, sy: m.scale.y, hop: HOP.RESTING,
       };
     }
@@ -378,10 +397,8 @@ export function step(m, now, { reduced = false, bounds = null, hop = false, hopH
   m.sway += (0 - m.sway) * ease;
   m.scale = { x: m.scale.x + (1 - m.scale.x) * ease, y: m.scale.y + (1 - m.scale.y) * ease };
   if (m.canopy === 0 && Math.abs(m.scale.x - 1) < 0.002 && Math.abs(m.scale.y - 1) < 0.002) m.scale = { x: 1, y: 1 };
-  // Lean a little into the direction of travel; gliding home after a sideways drag, a little more
-  const gliding = m.glide && (m.state === STATE.RELEASED || m.state === STATE.RETURNING);
-  const lean = m.state === STATE.IDLE ? 0
-    : gliding ? clamp(m.v.x * 0.016, -GLIDE_TILT, GLIDE_TILT) : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
+  // Lean a little into the direction of travel
+  const lean = m.state === STATE.IDLE ? 0 : clamp(m.v.x * 0.008, -MAX_TILT, MAX_TILT);
   m.tilt += (lean - m.tilt) * (1 - Math.exp(-dtMs / TILT_MS));
   stepHop(m, now, hop, hopHeight);
 
@@ -391,7 +408,7 @@ export function step(m, now, { reduced = false, bounds = null, hop = false, hopH
     at.y = clamp(at.y, bounds.minY, bounds.maxY);
   }
   return {
-    ...at, state: m.state, mode: null, flight: flightPhase(m), glide: gliding ? m.glide : null,
+    ...at, state: m.state, flight: flightPhase(m),
     canopy: m.canopy, sway: m.sway, thrust: m.thrust,
     sx: m.scale.x * (m.hopNow?.sx ?? 1), sy: m.scale.y * (m.hopNow?.sy ?? 1), hop: hopPhase(m),
   };
@@ -405,7 +422,6 @@ function finish(m) {
   m.path = null;
   m.flight = null;
   m.afterFlight = false;
-  m.glide = null;
   enter(m, STATE.IDLE);
 }
 

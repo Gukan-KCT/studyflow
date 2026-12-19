@@ -39,6 +39,8 @@ export function walkTo(m, to, { home = false, reduced = false } = {}) {
   m.tilt = reduced ? 0 : at.r;
   m.float = 0; // the floating it was doing is now part of its position
   m.path = null;
+  m.flight = null; // the guide comes first: a flight round the screen ends here
+  m.afterFlight = false;
   m.walk = { from, to: { ...to }, home, ms: reduced ? 0 : travelMs(distance), lift: reduced ? 0 : Math.min(16, distance * 0.05) };
   m.state = WALKING;
   m.since = m.now;

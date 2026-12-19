@@ -40,7 +40,10 @@
 /* Lifted a little while held; the shadow eases back down on the way home */
 .sg-drag .sg-sprite { cursor: grabbing; transform: scale(1.05); filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.28)); }
 .sg-return .sg-sprite, .sg-fly .sg-sprite, .sg-travel .sg-sprite { filter: drop-shadow(0 8px 12px rgb(0 0 0 / 0.2)); }
-/* Flying home after a drag (flights.js): squashed from the feet; the canopy and the flames never take a click */
+/* Held or flying round the screen (flights.js): above the rest of the app, only dialogs go over it */
+.sg-dock.sg-dock.sg-drag, .sg-dock.sg-dock.sg-fly { z-index: 45; }
+.sg-fly .sg-sprite { cursor: pointer; } /* a click still opens the chat; dragging waits until it is back */
+/* Squashed from the feet; the canopy and the flames never take a click */
 .sg-squash { transform-box: fill-box; transform-origin: 50% 100%; }
 .sg-chute, .sg-jetpack { pointer-events: none; }
 /* Standing on the open chat's top edge (perch.js): drawn above the chat, feet on its edge, no shadow under it */
@@ -61,7 +64,12 @@
 @keyframes sg-flame-b { 0% { opacity: 0; } 50% { opacity: 1; } }
 .sg-spark { animation: sg-spark 0.72s linear infinite; transform-box: fill-box; }
 @keyframes sg-spark { from { transform: translateY(0); opacity: 1; } to { transform: translateY(4px); opacity: 0; } }
-/* Gliding sideways: a few speed lines trail behind, on the side it comes from */
+/* Smoke below the flames drifts down, grows and thins out; the glow flickers with the fire */
+.sg-puff { opacity: 0; animation: sg-puff 0.9s ease-out infinite; transform-box: fill-box; transform-origin: 50% 50%; }
+@keyframes sg-puff { 0% { transform: none; opacity: 0; } 20% { opacity: 0.55; } 100% { transform: translateY(6px) scale(1.7); opacity: 0; } }
+.sg-jet-glow { animation: sg-jet-glow 0.32s steps(2) infinite alternate; }
+@keyframes sg-jet-glow { from { opacity: 1; } to { opacity: 0.7; } }
+/* Going fast sideways: a few speed lines trail behind, on the side it comes from */
 .sg-streaks { position: absolute; top: 30%; width: 34%; height: 40%; pointer-events: none; opacity: 0; transition: opacity 160ms ease-out; }
 .sg-streaks i { position: absolute; height: 2px; border-radius: 1px; background: rgb(99 102 241 / 0.5); }
 .sg-streaks i:nth-child(1) { top: 10%; width: 70%; }
@@ -196,7 +204,7 @@ main.sg-room > :last-child { margin-bottom: var(--sg-room, 0); }
 @media (prefers-reduced-motion: reduce) {
   .sg-face, .sg-sprite { transition: none !important; }
   .sg-body, .sg-snore, .sg-zzz text, .sg-arm-wave, .sg-arm-left, .sg-arm-right, .sg-arm-point, .sg-bubble { animation: none !important; }
-  .sg-flame, .sg-spark, .sg-streaks i { animation: none !important; }
+  .sg-flame, .sg-spark, .sg-puff, .sg-jet-glow, .sg-streaks i { animation: none !important; }
   .sg-streaks { display: none; }
   .sg-drag .sg-sprite { transform: none; }
   .sg-chat { animation: none; }
