@@ -42,7 +42,7 @@ vi.mock('../src/lib/prisma.js', () => ({
 }));
 
 const chatMock = vi.fn();
-vi.mock('../src/services/ai/provider.js', () => ({ chatCompletion: (...a) => chatMock(...a) }));
+vi.mock('../src/services/ai/provider.js', () => ({ chatCompletion: (...a) => chatMock(...a), scrubProviderSecrets: (s) => s }));
 
 const { runStudyGuideGeneration, stripDuplicateHeading } = await import('../src/services/studyGuide.js');
 const { effectiveSectionMaxTokens } = await import('../src/services/ai/config.js');
@@ -122,15 +122,19 @@ describe('study-guide token budgets', () => {
 });
 
 describe('study-guide recovery ladder', () => {
-  it('recovers from reasoning exhaustion with a LARGER budget (never the same request twice)', async () => {
+  it('recovers from reasoning exhaustion within the provider ceiling (never bypassing ceiling or repeating identical call)', async () => {
     const budgets = [];
     chatMock.mockImplementation(async ({ messages, maxTokens }) => {
       budgets.push({ maxTokens, prompt: messages[0].content });
-      // attempt 1 (overview, 16384): succeeds
-      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
-      // core-concepts: attempt 1 (16384) exhausted → attempt 2 (32768) succeeds
-      if (messages[0].content.includes('Write the "Core Concepts" section')) {
-        if (maxTokens === 16_384) throw exhaustedReasoningError();
+      // attempt 1 (overview+quick-revision bundle): succeeds
+      if (messages[0].content.includes('<!-- SECTION:overview -->')) {
+        return { text: `<!-- SECTION:overview -->\n${GROUNDED('overview')}\n<!-- SECTION:quick-revision -->\n${GROUNDED('quick-revision')}` };
+      }
+      // core-concepts: attempt 1 exhausted → attempt 2 stays within Darkbloom 16384 ceiling with tighter item cap
+      if (messages[0].content.includes('Write "Core Concepts"')) {
+        if (budgets.filter((b) => b.prompt.includes('Write "Core Concepts"')).length === 1) {
+          throw exhaustedReasoningError();
+        }
         return { text: GROUNDED('core-concepts') };
       }
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
@@ -141,22 +145,21 @@ describe('study-guide recovery ladder', () => {
     expect(result.status).toBe('COMPLETED');
     expect(store.sections.get('core-concepts')?.status).toBe('COMPLETED');
 
-    // first core-concepts attempt used the base Darkbloom budget (16384),
-    // the recovery attempt used a strictly larger budget (32768)
-    const mr = budgets.filter((b) => b.prompt.includes('Write the "Core Concepts" section'));
+    const mr = budgets.filter((b) => b.prompt.includes('Write "Core Concepts"'));
     expect(mr.length).toBe(2);
     expect(mr[0].maxTokens).toBe(16_384);
-    expect(mr[1].maxTokens).toBe(32_768);
-    // identical request NOT retried: the recovery request differs in budget
-    expect(mr[0]).not.toEqual(mr[1]);
+    expect(mr[1].maxTokens).toBe(16_384); // strictly capped at Darkbloom providerTokenCeiling (16,384)
+    // identical request NOT retried: recovery narrows scope with item cap
+    expect(mr[0].prompt).not.toBe(mr[1].prompt);
+    expect(mr[1].prompt).toContain('Include at most 6 subsections');
   });
 
   it('narrows the item scope on the final recovery attempt', async () => {
     let mustRememberAttempts = 0;
     const itemCaps = [];
     chatMock.mockImplementation(async ({ messages, maxTokens }) => {
-      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
-      if (messages[0].content.includes('Write the "Core Concepts" section')) {
+      if (messages[0].content.includes('Write "Topic Overview"')) return { text: GROUNDED('overview') };
+      if (messages[0].content.includes('Write "Core Concepts"')) {
         mustRememberAttempts += 1;
         itemCaps.push(messages[0].content.includes('Include at most'));
         if (mustRememberAttempts < 3) throw exhaustedReasoningError();
@@ -174,8 +177,10 @@ describe('study-guide recovery ladder', () => {
 
   it('stops after bounded attempts and marks the section FAILED without a fake result', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
-      if (messages[0].content.includes('Write the "Core Concepts" section')) throw exhaustedReasoningError();
+      if (messages[0].content.includes('<!-- SECTION:overview -->')) {
+        return { text: `<!-- SECTION:overview -->\n${GROUNDED('overview')}\n<!-- SECTION:quick-revision -->\n${GROUNDED('quick')}` };
+      }
+      if (messages[0].content.includes('Write "Core Concepts"')) throw exhaustedReasoningError();
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });
@@ -191,22 +196,26 @@ describe('study-guide recovery ladder', () => {
 
   it('fails promptly on permanent auth errors (no recovery attempts)', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
+      if (messages[0].content.includes('<!-- SECTION:overview -->')) {
+        return { text: `<!-- SECTION:overview -->\n${GROUNDED('overview')}\n<!-- SECTION:quick-revision -->\n${GROUNDED('quick')}` };
+      }
       const err = new Error('Invalid API key or insufficient permissions — check the key in Settings');
       err.kind = 'auth';
       throw err;
     });
 
     await expect(callGuide(null)).rejects.toThrow(/Invalid API key/);
-    const mustRememberCalls = chatMock.mock.calls.filter((c) => c[0].messages[0].content.includes('Write the "Core Concepts" section'));
+    const mustRememberCalls = chatMock.mock.calls.filter((c) => c[0].messages[0].content.includes('Write "Core Concepts"'));
     expect(mustRememberCalls.length).toBe(1); // no recovery ladder for auth
   });
 
   it('preserves the completed section while another section fails, then resume completes the rest', async () => {
     // Run 1: core-concepts fails permanently
     chatMock.mockImplementation(async ({ messages }) => {
-      if (messages[0].content.includes('Write the "Topic Overview" section')) return { text: GROUNDED('overview') };
-      if (messages[0].content.includes('Write the "Core Concepts" section')) throw exhaustedReasoningError();
+      if (messages[0].content.includes('<!-- SECTION:overview -->')) {
+        return { text: `<!-- SECTION:overview -->\n${GROUNDED('overview')}\n<!-- SECTION:quick-revision -->\n${GROUNDED('quick')}` };
+      }
+      if (messages[0].content.includes('Write "Core Concepts"')) throw exhaustedReasoningError();
       if (messages[0].content.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });
@@ -218,7 +227,7 @@ describe('study-guide recovery ladder', () => {
     const requestedSections = [];
     chatMock.mockImplementation(async ({ messages }) => {
       const c = messages[0].content;
-      for (const title of ['Write the "Topic Overview" section', 'Write the "Core Concepts" section', 'Write the "Comparisons" section', 'Write the "Key Definitions" section']) {
+      for (const title of ['Write "Topic Overview"', 'Write "Core Concepts"', 'Write "Comparisons"', 'Write "Key Definitions"']) {
         if (c.includes(title)) requestedSections.push(title);
       }
       if (c.includes('retrieval-practice questions')) return questionsReply();
@@ -233,16 +242,23 @@ describe('study-guide recovery ladder', () => {
     });
 
     expect(result.status).toBe('COMPLETED');
-    expect(requestedSections).not.toContain('Write the "Topic Overview" section'); // reused, not regenerated
-    expect(requestedSections).toContain('Write the "Core Concepts" section');
+    expect(requestedSections).not.toContain('Write "Topic Overview"'); // reused, not regenerated
+    expect(requestedSections).toContain('Write "Core Concepts"');
     expect(store.sections.get('overview')).toBe(bigIdeaAfterRun1); // identical object → untouched
   });
 
   it('optional section failure does not fail the guide (omitted cleanly)', async () => {
     chatMock.mockImplementation(async ({ messages }) => {
       const c = messages[0].content;
-      if (c.includes('Write the "Topic Overview" section') || c.includes('Write the "Core Concepts" section')) return { text: GROUNDED('req') };
-      if (c.includes('Write the "Comparisons" section') || c.includes('Write the "Key Definitions" section')) throw exhaustedReasoningError();
+      if (c.includes('<!-- SECTION:overview -->')) {
+        return { text: `<!-- SECTION:overview -->\n${GROUNDED('overview')}\n<!-- SECTION:quick-revision -->\n${GROUNDED('quick')}` };
+      }
+      if (c.includes('<!-- SECTION:definitions -->') && c.includes('<!-- SECTION:compare -->')) {
+        // Return valid exam-focus, omit definitions/compare so they fall back standalone and fail
+        return { text: `<!-- SECTION:exam-focus -->\n${GROUNDED('exam')}` };
+      }
+      if (c.includes('Write "Topic Overview"') || c.includes('Write "Core Concepts"')) return { text: GROUNDED('req') };
+      if (c.includes('Write "Comparisons"') || c.includes('Write "Key Definitions"')) throw exhaustedReasoningError();
       if (c.includes('retrieval-practice questions')) return questionsReply();
       return { text: GROUNDED('section') };
     });

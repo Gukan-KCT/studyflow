@@ -288,7 +288,7 @@ describe('Study Guide Test Yourself — Multi-Tier Escalation & Recovery', () =>
     // Escalation occurred: 1 failed attempt + 2 split batch requests
     expect(attempts.length).toBe(3);
     expect(attempts[0].maxTokens).toBe(16_384); // Base local budget
-    expect(attempts[1].maxTokens).toBe(32_768); // Escalated budget
+    expect(attempts[1].maxTokens).toBe(16_384); // Respects local providerTokenCeiling (16,384)
   });
 
   it('deduplicates overlapping questions produced across split batches', async () => {

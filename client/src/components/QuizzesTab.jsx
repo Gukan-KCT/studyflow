@@ -784,24 +784,32 @@ function ActiveQuizJobCard({ job, onCancel, cancelling, onComplete }) {
             <span className="text-[11px] text-slate-400">Saving quiz on completion</span>
           </div>
           <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-            {stream.items.map((q, idx) => (
-              <div key={idx} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
-                <div className="font-semibold text-slate-800">
-                  {idx + 1}. {q.prompt}
-                </div>
-                {q.type === 'MCQ' && q.options && (
-                  <div className="mt-1 text-slate-500 pl-3 space-y-0.5">
-                    {q.options.map((opt, i) => (
-                      <div key={i}>• {opt}</div>
-                    ))}
+            {stream.items.map((q, idx) => {
+              const qKey = String(q.prompt ?? '').toLowerCase().trim() || idx;
+              return (
+                <div key={qKey} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
+                  <div className="font-semibold text-slate-800">
+                    {idx + 1}. {q.prompt}
                   </div>
-                )}
-                {q.type === 'SHORT_ANSWER' && (
-                  <div className="mt-1 text-slate-400 italic">Short answer question</div>
-                )}
-              </div>
-            ))}
+                  {q.type === 'MCQ' && q.options && (
+                    <div className="mt-1 text-slate-500 pl-3 space-y-0.5">
+                      {q.options.map((opt, i) => (
+                        <div key={i}>• {opt}</div>
+                      ))}
+                    </div>
+                  )}
+                  {q.type === 'SHORT_ANSWER' && (
+                    <div className="mt-1 text-slate-400 italic">Short answer question</div>
+                  )}
+                </div>
+              );
+            })}
           </div>
+          {stream.progress?.truncated && (
+            <p className="mt-2 text-[11px] text-amber-700">
+              A response hit the model output limit — earlier valid questions were preserved and remaining questions are being recovered.
+            </p>
+          )}
         </div>
       )}
 

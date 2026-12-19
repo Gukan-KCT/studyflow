@@ -72,15 +72,116 @@ const DEFAULT_SECTION_MAX_TOKENS = Number(process.env.STUDY_GUIDE_SECTION_MAX_TO
 const DARKBLOOM_SECTION_MAX_TOKENS = Number(process.env.DARKBLOOM_SECTION_MAX_TOKENS) || 16_384;
 const SECTION_MAX_TOKENS_HARD_CAP = 32_768;
 
-export function effectiveSectionMaxTokens({ baseUrl, provider, model, isLocal, isReasoning } = {}) {
+// Section-specific output budgets preserve educational depth where needed
+// (Core Concepts) without over-allocating short sections (Overview / Quick Revision).
+const STANDARD_SECTION_BUDGETS = {
+  overview: 2048,
+  'quick-revision': 2048,
+  definitions: 3072,
+  compare: 3072,
+  'exam-focus': 3072,
+  formulas: 4096,
+  'core-concepts': 8192,
+};
+
+const REASONING_SECTION_BUDGETS = {
+  overview: 4096,
+  'quick-revision': 4096,
+  definitions: 8192,
+  compare: 8192,
+  'exam-focus': 8192,
+  formulas: 12_288,
+  'core-concepts': 16_384,
+};
+
+const REASONING_EFFORT_PROVIDERS = new Set(['openai', 'openai-compatible', 'groq']);
+
+/**
+ * Whether `reasoning_effort` is verified compatible with this model/endpoint.
+ * Kept separate from reasoning classification: e.g. Gemma 4 on Requesty emits
+ * hidden reasoning tokens (needs the larger output budget), but sending
+ * `reasoning_effort` to Requesty/Gemma 4 has not been verified compatible.
+ */
+export function supportsReasoningEffort({ provider, model, baseUrl } = {}) {
+  const p = String(provider ?? '').toLowerCase();
+  if (!REASONING_EFFORT_PROVIDERS.has(p)) return false;
+  const url = String(baseUrl ?? '').toLowerCase();
+  const m = String(model ?? '').toLowerCase();
+  if (/requesty\.ai/i.test(url) || /gemma-4/i.test(m)) return false;
+  return true;
+}
+
+/**
+ * Resolve `reasoning_effort` consistently across features: sent only for
+ * reasoning models on verified-compatible providers/endpoints, honoring
+ * `cfg.reasoningEffort` with `'low'` fallback.
+ */
+export function resolveReasoningEffort(cfg = {}) {
+  const reasoning =
+    Boolean(cfg?.isReasoning) ||
+    isReasoningModel({ provider: cfg?.provider, model: cfg?.model, baseUrl: cfg?.baseUrl });
+  if (!reasoning || !supportsReasoningEffort(cfg)) return undefined;
+  return cfg?.reasoningEffort || 'low';
+}
+
+/**
+ * Effective output-token hard ceiling for a model config, respecting:
+ *   1. providerTokenCeiling(cfg)
+ *   2. user/profile cfg.outputLimit (when configured)
+ *   3. SECTION_MAX_TOKENS_HARD_CAP
+ */
+export function effectiveOutputTokenCeiling(cfg = {}) {
+  const providerCeiling = providerTokenCeiling({
+    provider: cfg?.provider,
+    baseUrl: cfg?.baseUrl,
+    isLocal: cfg?.isLocal,
+  });
+  const rawLimit = Number(cfg?.outputLimit);
+  const profileCeiling = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : Infinity;
+  return Math.min(providerCeiling, profileCeiling, SECTION_MAX_TOKENS_HARD_CAP);
+}
+
+export function effectiveSectionMaxTokens(cfg = {}, { sectionKey } = {}) {
+  const { baseUrl, provider, model, isLocal, isReasoning } = cfg;
   const url = String(baseUrl ?? '');
   const reasoning =
     /darkbloom/i.test(url) ||
     Boolean(isReasoning) ||
     isReasoningModel({ provider, model, baseUrl });
   const local = Boolean(isLocal) || isLocalEndpoint({ provider, baseUrl });
-  const base = reasoning || local ? DARKBLOOM_SECTION_MAX_TOKENS : DEFAULT_SECTION_MAX_TOKENS;
-  return Math.min(base, SECTION_MAX_TOKENS_HARD_CAP);
+  const table = reasoning || local ? REASONING_SECTION_BUDGETS : STANDARD_SECTION_BUDGETS;
+  const defaultBase = reasoning || local ? DARKBLOOM_SECTION_MAX_TOKENS : DEFAULT_SECTION_MAX_TOKENS;
+  const envSectionOverride = Number(process.env.STUDY_GUIDE_SECTION_MAX_TOKENS);
+  const sectionBase = sectionKey && table[sectionKey] ? table[sectionKey] : defaultBase;
+  const base =
+    !reasoning && !local && Number.isFinite(envSectionOverride) && envSectionOverride > 0
+      ? Math.min(sectionBase, envSectionOverride)
+      : sectionBase;
+  return Math.min(base, effectiveOutputTokenCeiling(cfg));
+}
+
+/**
+ * Output-token budget for a BUNDLED call generating multiple compatible
+ * study-guide sections together. Shares one reasoning-token allowance across
+ * the bundle rather than duplicating it per section, and ALWAYS respects
+ * `effectiveOutputTokenCeiling(cfg)`.
+ */
+export function effectiveBundleMaxTokens(cfg = {}, sectionKeys = []) {
+  const keys = Array.isArray(sectionKeys) ? sectionKeys : [];
+  if (keys.length === 0) return effectiveSectionMaxTokens(cfg);
+  if (keys.length === 1) return effectiveSectionMaxTokens(cfg, { sectionKey: keys[0] });
+
+  const ceiling = effectiveOutputTokenCeiling(cfg);
+  const url = String(cfg?.baseUrl ?? '');
+  const reasoning =
+    /darkbloom/i.test(url) ||
+    Boolean(cfg?.isReasoning) ||
+    isReasoningModel({ provider: cfg?.provider, model: cfg?.model, baseUrl: cfg?.baseUrl });
+  const local = Boolean(cfg?.isLocal) || isLocalEndpoint({ provider: cfg?.provider, baseUrl: cfg?.baseUrl });
+
+  const sumVisible = keys.reduce((sum, key) => sum + (STANDARD_SECTION_BUDGETS[key] ?? 2048), 0);
+  const sharedReasoningOverhead = reasoning || local ? 2048 : 0;
+  return Math.min(sharedReasoningOverhead + sumVisible, ceiling);
 }
 
 export function effectiveCombineCharLimit({ provider, baseUrl } = {}) {
@@ -172,8 +273,11 @@ export function calculateItemTokenBudget({ feature, itemCount, provider, baseUrl
   const rawBudget = baseOverhead + count * tokensPerItem;
   const minFloor = reasoning ? 6144 : 3072;
   const budget = Math.max(minFloor, rawBudget);
+  const rawProfileLimit = Number(cfg?.outputLimit);
+  const profileCeiling =
+    Number.isFinite(rawProfileLimit) && rawProfileLimit > 0 ? Math.floor(rawProfileLimit) : Infinity;
 
-  return Math.min(budget, ceiling);
+  return Math.min(budget, ceiling, profileCeiling);
 }
 
 /**

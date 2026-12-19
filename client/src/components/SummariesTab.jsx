@@ -258,7 +258,7 @@ export default function SummariesTab({ document }) {
   // Whenever a job completes or its status changes, refresh summaries
   useEffect(() => {
     queryClient.invalidateQueries({ queryKey: ['summaries', document.id] });
-  }, [activeCompact?.status, activeDetailed?.status]);
+  }, [activeCompact?.status, activeDetailed?.status, document.id, queryClient]);
 
   const generate = useMutation({
     mutationFn: (kind) =>

@@ -615,13 +615,21 @@ function ActiveFlashcardJobCard({ job, onCancel, cancelling, onComplete }) {
             <span className="text-[11px] text-slate-400">Saving into deck on completion</span>
           </div>
           <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-            {stream.items.map((card, idx) => (
-              <div key={idx} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
-                <div className="font-semibold text-slate-800">Q: {card.front}</div>
-                <div className="mt-1 text-slate-600">A: {card.back}</div>
-              </div>
-            ))}
+            {stream.items.map((card, idx) => {
+              const cardKey = String(card.front ?? '').toLowerCase().replace(/\s+/g, ' ').trim() || idx;
+              return (
+                <div key={cardKey} className="rounded-lg border border-slate-100 bg-slate-50/50 p-2.5 text-xs">
+                  <div className="font-semibold text-slate-800">Q: {card.front}</div>
+                  <div className="mt-1 text-slate-600">A: {card.back}</div>
+                </div>
+              );
+            })}
           </div>
+          {stream.progress?.truncated && (
+            <p className="mt-2 text-[11px] text-amber-700">
+              A response hit the model output limit — earlier valid cards were preserved and remaining cards are being recovered.
+            </p>
+          )}
         </div>
       )}
 

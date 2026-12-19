@@ -1,5 +1,6 @@
 import { chatCompletion, AiProviderError } from '../ai/provider.js';
-import { isReasoningModel, resolveAiConfig } from '../ai/config.js';
+import { isReasoningModel, resolveAiConfig, supportsReasoningEffort } from '../ai/config.js';
+export { supportsReasoningEffort };
 import { newOperationId } from '../usage.js';
 import { guideText, pageOf } from './appGuide.js';
 import { gatherFacts, topicsFor } from './facts.js';
@@ -21,7 +22,6 @@ export const ASSISTANT_MAX_OUTPUT_TOKENS_CEILING = 1024;
 export const ASSISTANT_REASONING_MAX_OUTPUT_TOKENS = 2048;
 export const ASSISTANT_REASONING_MAX_OUTPUT_TOKENS_CEILING = 4096;
 const CONTEXT_SAFETY_MARGIN_TOKENS = 256;
-const REASONING_EFFORT_PROVIDERS = new Set(['openai', 'openai-compatible', 'groq']);
 
 /** Clip a single string to `maxChars`, appending an ellipsis when truncated. */
 export function clipText(text, maxChars = MAX_HISTORY_MESSAGE_CHARS) {
@@ -30,21 +30,6 @@ export function clipText(text, maxChars = MAX_HISTORY_MESSAGE_CHARS) {
   if (str.length <= maxChars) return str;
   if (maxChars === 1) return '…';
   return `${str.slice(0, maxChars - 1)}…`;
-}
-
-/**
- * Whether `reasoning_effort` is verified compatible with this model/endpoint.
- * Kept separate from reasoning classification: e.g. Gemma 4 on Requesty emits
- * hidden reasoning tokens (needs the larger output budget), but sending
- * `reasoning_effort` to Requesty/Gemma 4 has not been verified compatible.
- */
-export function supportsReasoningEffort({ provider, model, baseUrl } = {}) {
-  const p = String(provider ?? '').toLowerCase();
-  if (!REASONING_EFFORT_PROVIDERS.has(p)) return false;
-  const url = String(baseUrl ?? '').toLowerCase();
-  const m = String(model ?? '').toLowerCase();
-  if (/requesty\.ai/i.test(url) || /gemma-4/i.test(m)) return false;
-  return true;
 }
 
 /**

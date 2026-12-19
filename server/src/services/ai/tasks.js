@@ -6,6 +6,9 @@ import {
   effectiveCombineCharLimit,
   effectiveDirectCharLimit,
   effectiveProviderConcurrency,
+  effectiveOutputTokenCeiling,
+  isReasoningModel,
+  resolveReasoningEffort,
 } from './config.js';
 import { chatCompletion } from './provider.js';
 import { buildBatches, batchSignature, callWithPacing, mapWithConcurrency } from './mapreduce.js';
@@ -97,7 +100,7 @@ export async function summarizeTexts(texts, { instruction, cfg, maxTokens, stage
             maxTokens,
             temperature: 0.3,
             meta,
-            reasoningEffort,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
             timeoutMs: 180_000, // slow gateways: typical 45-65s, observed outliers past 120s
             signal,
             onDelta: (delta) => {
@@ -531,7 +534,9 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
   const cfg = explicitCfg || (await resolveAiConfig(userId, { jobId }));
   timing.prepMs = Date.now() - prepStart;
 
-  const { instruction, maxTokens } = PROMPTS[kind];
+  const { instruction, maxTokens: promptMaxTokens } = PROMPTS[kind];
+  const outputCeiling = effectiveOutputTokenCeiling(cfg);
+  const maxTokens = Math.min(promptMaxTokens, outputCeiling);
   const unit = PAGE_LABEL[doc.fileExt] ?? 'part';
   const meta = { userId, feature: 'summaries', operationId: jobId || newOperationId() };
 
@@ -565,7 +570,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       maxTokens,
       stage: 'Writing your summary...',
       meta,
-      reasoningEffort: 'low',
+      reasoningEffort: resolveReasoningEffort(cfg),
       signal,
       jobId,
       streamDraft: true,
@@ -672,11 +677,8 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           return; // reused from checkpoint
         }
         const batchTexts = batch.indices.map((idx) => texts[idx]);
-        const isThinkingModel =
-          cfg.model?.includes('ternary') ||
-          cfg.model?.includes('bonsai') ||
-          cfg.model?.includes('thinking');
-        const mapBatchMaxTokens = isThinkingModel ? 16_384 : 8192;
+        const isThinkingModel = isReasoningModel(cfg);
+        const mapBatchMaxTokens = Math.min(isThinkingModel ? 16_384 : 8192, outputCeiling);
 
         if (jobId) {
           publishJobEvent(jobId, 'batch_started', {
@@ -692,19 +694,10 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
           maxTokens: mapBatchMaxTokens,
           stage: `summarizing batch ${i + 1} of ${batches.length}`,
           meta,
-          reasoningEffort: 'low',
+          reasoningEffort: resolveReasoningEffort(cfg),
           signal: activeSignal,
           jobId,
           streamDraft: false,
-          onDelta: (delta) => {
-            if (jobId) {
-              publishJobEvent(jobId, 'batch_delta', {
-                batchIndex: i,
-                total: batches.length,
-                text: delta,
-              });
-            }
-          },
         });
         state.batches[i] = {
           sig: batchSignature(batchTexts, cfg.provider, cfg.model),
@@ -794,7 +787,7 @@ export async function generateSummary({ userId, documentId, kind, onProgress, si
       stage: 'combining batch summaries',
       meta,
       batchCharLimit: effectiveCombineCharLimit(cfg),
-      reasoningEffort: 'low',
+      reasoningEffort: resolveReasoningEffort(cfg),
       combineState,
       signal,
       timingCollector: timing,

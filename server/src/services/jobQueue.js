@@ -7,8 +7,45 @@ import { runStudyGuideGeneration } from './studyGuide.js';
 import { generateModelPaper } from './ai/modelPaper.js';
 import { prepareDocumentMarkdown } from './markdownPrep.js';
 import { notFound, forbidden } from '../errors.js';
-import { publishJobEvent } from './jobStream.js';
+import { publishJobEvent, sanitizeProgressForStream } from './jobStream.js';
 import { isVercel, registerBackgroundTask } from '../lib/serverless.js';
+import { scrubProviderSecrets } from './ai/provider.js';
+
+const SENSITIVE_JOB_PARAM_KEY = /^(aiApiKeyEncrypted|apiKeyEncrypted|apiKey|password|passwordHash|secret|token|authorization)$/i;
+
+function sanitizeJobValue(value, seen = new WeakSet()) {
+  if (value == null || typeof value !== 'object') return value;
+  if (value instanceof Date) return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeJobValue(item, seen));
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (SENSITIVE_JOB_PARAM_KEY.test(key) || /encrypted$/i.test(key)) continue;
+    out[key] = sanitizeJobValue(val, seen);
+  }
+  return out;
+}
+
+/**
+ * Centralized public serializer for client-facing GenerationJob payloads.
+ * Strips encrypted credentials (e.g. `params.aiApiKeyEncrypted`) and any nested
+ * sensitive fields while keeping status, progress, result, and non-secret metadata.
+ */
+export function publicJob(job) {
+  if (!job) return job;
+  const copy = { ...job };
+  if ('params' in copy && copy.params != null && typeof copy.params === 'object') {
+    copy.params = sanitizeJobValue(copy.params);
+  }
+  if ('progress' in copy && copy.progress != null && typeof copy.progress === 'object') {
+    copy.progress = sanitizeProgressForStream(copy.progress);
+  }
+  if (typeof copy.error === 'string') {
+    copy.error = scrubProviderSecrets(copy.error);
+  }
+  return copy;
+}
 
 const MAX_CONCURRENT_JOBS = 2;
 let activeWorkers = 0;
@@ -55,11 +92,50 @@ async function updateJobProgress(jobId, progress, force = false) {
 }
 
 /**
+ * Strict checkpoint persistence for operations that must confirm durability
+ * before publishing item-completion events (`card_completed`, `question_completed`).
+ * Never swallows DB errors and only emits `job_progress` AFTER the DB write succeeds.
+ */
+export async function persistJobCheckpoint(jobId, progress) {
+  const claim = await prisma.generationJob.updateMany({
+    where: { id: jobId, status: 'RUNNING' },
+    data: { progress },
+  });
+  if (!claim || claim.count === 0) {
+    const current = await prisma.generationJob.findUnique({
+      where: { id: jobId },
+      select: { status: true },
+    });
+    if (!current) {
+      const err = new Error('Generation job no longer exists');
+      err.kind = 'stale_job';
+      throw err;
+    }
+    if (current.status === 'CANCELLED') {
+      const err = new Error('Generation cancelled by user');
+      err.kind = 'cancelled';
+      throw err;
+    }
+    const err = new Error(`Generation job is no longer running (status: ${current.status})`);
+    err.kind = 'not_running';
+    err.jobStatus = current.status;
+    throw err;
+  }
+  lastProgressUpdate.set(jobId, Date.now());
+  if (progress?.stage) {
+    lastProgressStage.set(jobId, progress.stage);
+  }
+  publishJobEvent(jobId, 'job_progress', progress);
+  return claim;
+}
+
+/**
  * Execute an individual job using its appropriate service.
  */
 async function executeJob(job, signal) {
   const { id: jobId, userId, documentId, type, params } = job;
   const onProgress = (p) => updateJobProgress(jobId, p);
+  const onCheckpoint = (p) => persistJobCheckpoint(jobId, p);
 
   const queueWaitMs =
     job.startedAt && job.createdAt
@@ -96,6 +172,7 @@ async function executeJob(job, signal) {
         cardCount: params?.cardCount,
         deckName: params?.name,
         onProgress,
+        onCheckpoint,
         signal,
         jobId,
       });
@@ -112,6 +189,7 @@ async function executeJob(job, signal) {
         questionCount: params?.questionCount,
         title: params?.title,
         onProgress,
+        onCheckpoint,
         signal,
         jobId,
       });
@@ -128,7 +206,7 @@ async function executeJob(job, signal) {
       if (!guide) throw new Error('Study guide row missing — create it via the study-guide endpoint first');
       await prisma.studyGuide.update({ where: { id: guide.id }, data: { status: 'GENERATING', errorMessage: null } });
       const { resolveAiConfig } = await import('./ai/config.js');
-      const resolved = await resolveAiConfig(userId, { jobId }).catch(() => null);
+      const resolved = await resolveAiConfig(userId, { jobId });
       const guideResult = await runStudyGuideGeneration({ guide, cfg: resolved, onProgress, signal, jobId });
       result = { guideId: guide.id };
       timing = {
@@ -186,9 +264,21 @@ async function executeJob(job, signal) {
       logger.warn('Job was no longer in RUNNING state upon completion; stale worker fenced', { jobId, type });
     }
   } catch (err) {
-    const isCancelled = signal?.aborted || err.message === 'Generation cancelled by user';
+    if (err?.kind === 'stale_job' || err?.kind === 'not_running') {
+      logger.warn('Job checkpoint rejected because job is no longer running; stale worker fenced', {
+        jobId,
+        type,
+        kind: err.kind,
+        status: err.jobStatus ?? null,
+      });
+      return;
+    }
+
+    const isCancelled = signal?.aborted || err?.kind === 'cancelled' || err?.message === 'Generation cancelled by user';
     const finalStatus = isCancelled ? 'CANCELLED' : 'FAILED';
-    const cleanError = isCancelled ? 'Generation cancelled by user' : (err.message || 'Generation failed');
+    const cleanError = isCancelled
+      ? 'Generation cancelled by user'
+      : scrubProviderSecrets(err.message || 'Generation failed');
 
     logger.warn('Background generation job ended with failure or cancellation', {
       jobId,
@@ -324,7 +414,7 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
     } else {
       triggerWorker();
     }
-    return existing;
+    return publicJob(existing);
   }
 
   // Snapshot active AI configuration onto job params to isolate running jobs from configuration changes
@@ -375,7 +465,7 @@ export async function enqueueJob({ userId, documentId, type, params = {} }) {
   } else {
     triggerWorker();
   }
-  return job;
+  return publicJob(job);
 }
 
 /**
@@ -392,7 +482,7 @@ export async function getJob(jobId, userId) {
   if (!job) throw notFound('Job not found');
   if (job.userId !== userId) throw forbidden('You do not have access to this job');
 
-  return job;
+  return publicJob(job);
 }
 
 /**
@@ -415,7 +505,7 @@ export async function listJobs(userId, { documentId, type, activeOnly = false, l
     take: limit,
   });
 
-  return jobs;
+  return jobs.map(publicJob);
 }
 
 /**
@@ -430,27 +520,34 @@ export async function cancelJob(jobId, userId) {
   if (job.userId !== userId) throw forbidden('You do not have access to this job');
 
   if (job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED') {
-    return job;
+    return publicJob(job);
   }
 
-  // Abort running AI request if active
-  const controller = activeJobControllers.get(jobId);
-  if (controller) {
-    controller.abort();
-    activeJobControllers.delete(jobId);
-  }
-
-  const updated = await prisma.generationJob.update({
-    where: { id: jobId },
+  // Atomically claim cancellation so a concurrent worker completion (RUNNING -> COMPLETED)
+  // can never be overwritten back to CANCELLED.
+  const claim = await prisma.generationJob.updateMany({
+    where: { id: jobId, userId, status: { in: ['QUEUED', 'RUNNING'] } },
     data: {
       status: 'CANCELLED',
       error: 'Cancelled by user',
       completedAt: new Date(),
     },
-    include: {
-      document: { select: { id: true, title: true } },
-    },
   });
+
+  if (claim.count === 0) {
+    const latest = await prisma.generationJob.findUnique({
+      where: { id: jobId },
+      include: { document: { select: { id: true, title: true } } },
+    });
+    return publicJob(latest ?? job);
+  }
+
+  // Abort running AI request only after winning the cancel transition
+  const controller = activeJobControllers.get(jobId);
+  if (controller) {
+    controller.abort();
+    activeJobControllers.delete(jobId);
+  }
 
   // A document cancelled while still queued would otherwise wait forever
   if (job.type === DOCUMENT_JOB && job.status === 'QUEUED') {
@@ -462,7 +559,11 @@ export async function cancelJob(jobId, userId) {
 
   publishJobEvent(jobId, 'job_cancelled', { error: 'Cancelled by user' });
 
-  return updated;
+  const updated = await prisma.generationJob.findUnique({
+    where: { id: jobId },
+    include: { document: { select: { id: true, title: true } } },
+  });
+  return publicJob(updated ?? { ...job, status: 'CANCELLED', error: 'Cancelled by user' });
 }
 
 /**

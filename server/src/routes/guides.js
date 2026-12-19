@@ -3,9 +3,10 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
-import { notFound } from '../errors.js';
-import { enqueueJob, cancelJob } from '../services/jobQueue.js';
+import { notFound, conflict } from '../errors.js';
+import { enqueueJob, cancelJob, publicJob } from '../services/jobQueue.js';
 import { PROMPT_VERSION } from '../services/studyGuide.js';
+import { resolveAiConfig } from '../services/ai/config.js';
 
 export const guidesRouter = Router();
 guidesRouter.use(attachUser, requireAuth);
@@ -16,7 +17,7 @@ async function findOwnedDocument(req) {
   return doc;
 }
 
-/** Guide JSON with ordered sections + questions (ownership enforced). */
+/** Guide JSON with ordered sections + questions + version freshness flags. */
 async function guidePayload(guideId, userId) {
   const guide = await prisma.studyGuide.findUnique({
     where: { id: guideId },
@@ -31,13 +32,37 @@ async function guidePayload(guideId, userId) {
 }
 
 /**
- * Create or resume the study guide for a document. Idempotent:
- *  - an active job for the same document returns the existing guide + job;
- *  - a COMPLETED guide is returned as-is;
- *  - a FAILED/STALE guide resumes, reusing completed sections.
+ * Compute non-throwing version/source freshness metadata for client display.
+ * Does not delete or mutate existing guide data.
+ */
+async function guideVersionMeta(guide) {
+  const outdated = Boolean(guide && guide.promptVersion !== PROMPT_VERSION);
+  let sourceChanged = false;
+  if (guide?.documentId && typeof prisma.documentMarkdown?.findUnique === 'function') {
+    const md = await prisma.documentMarkdown.findUnique({ where: { documentId: guide.documentId } }).catch(() => null);
+    if (md && md.status === 'READY') {
+      sourceChanged = guide.sourceHash !== md.contentHash || guide.converterVersion !== md.converterVersion;
+    }
+  }
+  return {
+    outdated,
+    sourceChanged,
+    requiresRegeneration: Boolean(outdated || sourceChanged),
+    currentPromptVersion: PROMPT_VERSION,
+  };
+}
+
+const generateBodySchema = z.object({
+  force: z.boolean().optional().default(false),
+});
+
+/**
+ * Create, resume, or explicitly regenerate (`force: true`) the study guide for
+ * a document. Never deletes sections/questions while another job is active.
  */
 guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next) => {
   try {
+    const { force } = generateBodySchema.parse(req.body ?? {});
     const doc = await findOwnedDocument(req);
     if (doc.status === 'NEEDS_OCR') {
       return res.status(422).json({
@@ -60,14 +85,12 @@ guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next
       }
     }
 
-    // Invalidation inputs for this generation
+    // Resolve AI config honestly — surface clear 400 errors instead of enqueueing a doomed job.
+    const activeCfg = await resolveAiConfig(req.user.id);
     const sourceHash = md.contentHash;
     const converterVersion = md.converterVersion;
-    const { resolveAiConfig } = await import('../services/ai/config.js');
-    const activeCfg = await resolveAiConfig(req.user.id).catch(() => null);
-    const settings = await prisma.settings.findUnique({ where: { userId: req.user.id } });
-    const provider = activeCfg?.provider ?? settings?.aiProvider ?? 'openai';
-    const model = activeCfg?.model ?? settings?.aiModel ?? '';
+    const provider = activeCfg.provider;
+    const model = activeCfg.model;
 
     const existing = await prisma.studyGuide.findUnique({ where: { documentId: doc.id } });
     const invalidSource =
@@ -78,32 +101,75 @@ guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next
         existing.provider !== provider ||
         existing.model !== model);
 
-    let guide = existing;
-    if (existing && !invalidSource && existing.status === 'COMPLETED') {
-      // Nothing to do — return the finished guide
-      return res.json({ guide: await guidePayload(guide.id, req.user.id), job: null, reused: true });
-    }
+    // Check for any active job BEFORE touching existing sections or questions.
+    const activeJob = await prisma.generationJob.findFirst({
+      where: {
+        userId: req.user.id,
+        documentId: doc.id,
+        type: 'STUDY_GUIDE',
+        status: { in: ['QUEUED', 'RUNNING'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
 
-    if (!existing || invalidSource) {
-      // Fresh guide (or source/settings changed: sections regenerate from scratch)
-      if (existing) {
-        await prisma.studyGuideSection.deleteMany({ where: { guideId: existing.id } });
-        await prisma.studyGuideQuestion.deleteMany({ where: { guideId: existing.id } });
+    if (activeJob) {
+      if (force) {
+        await cancelJob(activeJob.id, req.user.id);
+      } else if (invalidSource) {
+        throw conflict(
+          'A study guide generation is already running for this document. Cancel it or wait for it to finish before regenerating with updated source or AI settings.'
+        );
+      } else {
+        return res.status(202).json({
+          guide: existing ? await guidePayload(existing.id, req.user.id) : null,
+          job: publicJob(activeJob),
+          reused: true,
+        });
       }
-      guide = await prisma.studyGuide.upsert({
-        where: { documentId: doc.id },
-        create: {
-          documentId: doc.id, userId: req.user.id, sourceHash, converterVersion,
-          promptVersion: PROMPT_VERSION, provider, model, status: 'PENDING',
-        },
-        update: {
-          sourceHash, converterVersion, promptVersion: PROMPT_VERSION, provider, model,
-          status: 'PENDING', errorMessage: null,
-        },
-      });
     }
 
-    // Enqueue (enqueueJob dedupes active jobs for the same document+type)
+    if (existing && !invalidSource && existing.status === 'COMPLETED' && !force) {
+      return res.json({ guide: await guidePayload(existing.id, req.user.id), job: null, reused: true });
+    }
+
+    let guide = existing;
+    if (!existing || invalidSource || force) {
+      const resetGuide = async (tx) => {
+        const concurrent = await tx.generationJob.findFirst({
+          where: {
+            userId: req.user.id,
+            documentId: doc.id,
+            type: 'STUDY_GUIDE',
+            status: { in: ['QUEUED', 'RUNNING'] },
+          },
+          select: { id: true },
+        });
+        if (concurrent) {
+          throw conflict('A study guide generation is already running for this document.');
+        }
+        if (existing) {
+          await tx.studyGuideSection.deleteMany({ where: { guideId: existing.id } });
+          await tx.studyGuideQuestion.deleteMany({ where: { guideId: existing.id } });
+        }
+        return tx.studyGuide.upsert({
+          where: { documentId: doc.id },
+          create: {
+            documentId: doc.id, userId: req.user.id, sourceHash, converterVersion,
+            promptVersion: PROMPT_VERSION, provider, model, status: 'PENDING',
+          },
+          update: {
+            sourceHash, converterVersion, promptVersion: PROMPT_VERSION, provider, model,
+            status: 'PENDING', errorMessage: null,
+          },
+        });
+      };
+
+      guide = typeof prisma.$transaction === 'function'
+        ? await prisma.$transaction(resetGuide)
+        : await resetGuide(prisma);
+    }
+
+    // Enqueue (enqueueJob dedupes active jobs for the same document+type and returns publicJob)
     const job = await enqueueJob({
       userId: req.user.id,
       documentId: doc.id,
@@ -111,7 +177,7 @@ guidesRouter.post('/documents/:id/study-guide', aiLimiter, async (req, res, next
       params: { guideId: guide.id },
     });
 
-    res.status(202).json({ guide: await guidePayload(guide.id, req.user.id), job, reused: false });
+    res.status(202).json({ guide: await guidePayload(guide.id, req.user.id), job: publicJob(job), reused: false });
   } catch (err) {
     next(err);
   }
@@ -123,12 +189,15 @@ guidesRouter.get('/documents/:id/study-guide', async (req, res, next) => {
     const guide = await prisma.studyGuide.findUnique({ where: { documentId: doc.id } });
     if (!guide) return res.status(404).json({ error: { code: 'NO_GUIDE', message: 'No study guide yet for this document' } });
 
-    // Attach the active job (if any) so the UI can poll a single endpoint
+    // Attach the active job (if any) and freshness flags so the UI can distinguish
+    // current-version resume from outdated-version replacement cleanly.
     const job = await prisma.generationJob.findFirst({
       where: { documentId: doc.id, type: 'STUDY_GUIDE', status: { in: ['QUEUED', 'RUNNING'] } },
       orderBy: { createdAt: 'desc' },
     });
-    res.json({ guide: await guidePayload(guide.id, req.user.id), job: job ?? null });
+    const payload = await guidePayload(guide.id, req.user.id);
+    const meta = await guideVersionMeta(payload);
+    res.json({ guide: payload, job: job ? publicJob(job) : null, ...meta });
   } catch (err) {
     next(err);
   }
@@ -136,7 +205,9 @@ guidesRouter.get('/documents/:id/study-guide', async (req, res, next) => {
 
 guidesRouter.get('/study-guides/:id', async (req, res, next) => {
   try {
-    res.json({ guide: await guidePayload(req.params.id, req.user.id) });
+    const payload = await guidePayload(req.params.id, req.user.id);
+    const meta = await guideVersionMeta(payload);
+    res.json({ guide: payload, ...meta });
   } catch (err) {
     next(err);
   }
@@ -147,7 +218,12 @@ guidesRouter.post('/study-guides/:id/cancel', async (req, res, next) => {
     const guide = await prisma.studyGuide.findUnique({ where: { id: req.params.id } });
     if (!guide || guide.userId !== req.user.id) throw notFound('Study guide not found');
 
-    // Cancel the active job; the worker's fence aborts section generation
+    // Never overwrite a successfully COMPLETED guide with CANCELLED.
+    if (guide.status === 'COMPLETED') {
+      return res.json({ guide: await guidePayload(guide.id, req.user.id), job: null });
+    }
+
+    // Cancel the active job; the worker's jobId fence aborts section generation.
     const job = await prisma.generationJob.findFirst({
       where: { documentId: guide.documentId, type: 'STUDY_GUIDE', status: { in: ['QUEUED', 'RUNNING'] } },
       orderBy: { createdAt: 'desc' },
@@ -155,11 +231,24 @@ guidesRouter.post('/study-guides/:id/cancel', async (req, res, next) => {
     let cancelledJob = null;
     if (job) cancelledJob = await cancelJob(job.id, req.user.id);
 
-    await prisma.studyGuide.update({
-      where: { id: guide.id },
-      data: { status: 'CANCELLED', errorMessage: 'Cancelled by user' },
+    // Only transition to CANCELLED if the guide has not already completed concurrently.
+    if (cancelledJob?.status !== 'COMPLETED') {
+      if (typeof prisma.studyGuide.updateMany === 'function') {
+        await prisma.studyGuide.updateMany({
+          where: { id: guide.id, status: { in: ['PENDING', 'GENERATING'] } },
+          data: { status: 'CANCELLED', errorMessage: 'Cancelled by user' },
+        });
+      } else {
+        await prisma.studyGuide.update({
+          where: { id: guide.id },
+          data: { status: 'CANCELLED', errorMessage: 'Cancelled by user' },
+        });
+      }
+    }
+    res.json({
+      guide: await guidePayload(guide.id, req.user.id),
+      job: cancelledJob ? publicJob(cancelledJob) : null,
     });
-    res.json({ guide: await guidePayload(guide.id, req.user.id), job: cancelledJob });
   } catch (err) {
     next(err);
   }

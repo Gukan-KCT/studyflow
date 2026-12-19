@@ -1,6 +1,58 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from '../api.js';
 
+function normalizeCardKey(card) {
+  return String(card?.front ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+function normalizeQuestionKey(q) {
+  return String(q?.prompt ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.,/#!$%^&*;:{}=\-_`~()?"']/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 120);
+}
+
+function normalizePracticeQuestionKey(q) {
+  return String(q?.question ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function mergeStreamItems(existing, incoming) {
+  const out = [];
+  const seenCards = new Set();
+  const seenQuestions = new Set();
+  const seenPracticeQuestions = new Set();
+  const push = (item) => {
+    if (!item || typeof item !== 'object') return;
+    if ('front' in item && 'back' in item) {
+      const key = normalizeCardKey(item);
+      if (!key || seenCards.has(key)) return;
+      seenCards.add(key);
+      out.push(item);
+    } else if ('question' in item && 'answer' in item) {
+      const key = normalizePracticeQuestionKey(item);
+      if (!key || seenPracticeQuestions.has(key)) return;
+      seenPracticeQuestions.add(key);
+      out.push(item);
+    } else if ('prompt' in item) {
+      const key = normalizeQuestionKey(item);
+      if (!key || seenQuestions.has(key)) return;
+      seenQuestions.add(key);
+      out.push(item);
+    } else {
+      out.push(item);
+    }
+  };
+  for (const item of existing ?? []) push(item);
+  for (const item of incoming ?? []) push(item);
+  // Preserve explicit question ordering when idx is provided
+  if (out.length > 1 && out.every((x) => typeof x?.idx === 'number')) {
+    out.sort((a, b) => a.idx - b.idx);
+  }
+  return out;
+}
+
 /**
  * Reusable frontend streaming client for background generation jobs.
  * Features:
@@ -37,6 +89,7 @@ export function useJobStream(jobId, options = {}) {
   const lastEventIdRef = useRef(null);
   const abortControllerRef = useRef(null);
   const activeSectionRef = useRef(null);
+  const completedSectionKeysRef = useRef(new Set());
   const textBufferRef = useRef('');
   const batchesBufferRef = useRef({});
   const combineBufferRef = useRef('');
@@ -94,6 +147,8 @@ export function useJobStream(jobId, options = {}) {
       return;
     }
 
+    lastEventIdRef.current = null;
+    completedSectionKeysRef.current = new Set();
     terminalRef.current = false;
     let isMounted = true;
 
@@ -169,9 +224,12 @@ export function useJobStream(jobId, options = {}) {
               scheduleTextFlush();
             }
             if (Array.isArray(data.items)) {
-              setItems(data.items);
+              setItems((prev) => mergeStreamItems(prev, data.items));
             }
             if (Array.isArray(data.sections)) {
+              for (const s of data.sections) {
+                if (s?.status === 'COMPLETED' && s.key) completedSectionKeysRef.current.add(s.key);
+              }
               setSections(data.sections);
             }
             if (data.batches && typeof data.batches === 'object') {
@@ -216,18 +274,12 @@ export function useJobStream(jobId, options = {}) {
             setStreamedText('');
           } else if (event === 'card_completed') {
             if (data.card) {
-              setItems((prev) => {
-                const exists = prev.some((c) => c.front === data.card.front && c.back === data.card.back);
-                return exists ? prev : [...prev, data.card];
-              });
+              setItems((prev) => mergeStreamItems(prev, [data.card]));
               callbacksRef.current.onCard?.(data.card);
             }
           } else if (event === 'question_completed') {
             if (data.question) {
-              setItems((prev) => {
-                const exists = prev.some((q) => q.prompt === data.question.prompt);
-                return exists ? prev : [...prev, data.question];
-              });
+              setItems((prev) => mergeStreamItems(prev, [data.question]));
               callbacksRef.current.onQuestion?.(data.question);
             }
           } else if (event === 'section_started') {
@@ -252,13 +304,32 @@ export function useJobStream(jobId, options = {}) {
               textBufferRef.current = '';
               setTextDraft('');
             }
+            if (data.key) completedSectionKeysRef.current.add(data.key);
             setSections((prev) => {
               const existing = prev.find((s) => s.key === data.key);
               if (!existing) {
-                return [...prev, { key: data.key, title: data.title, content: data.content, idx: data.idx, status: 'COMPLETED' }];
+                return [...prev, { key: data.key, title: data.title, content: data.content, idx: data.idx, status: 'COMPLETED', errorMessage: null }];
               }
-              return prev.map((s) => (s.key === data.key ? { ...s, content: data.content, status: 'COMPLETED' } : s));
+              return prev.map((s) => (s.key === data.key ? { ...s, content: data.content, status: 'COMPLETED', errorMessage: null } : s));
             });
+            callbacksRef.current.onSection?.(data);
+          } else if (event === 'section_failed') {
+            if (data.key && completedSectionKeysRef.current.has(data.key)) return;
+            if (data.key && activeSectionRef.current === data.key) {
+              activeSectionRef.current = null;
+              setActiveSection(null);
+              textBufferRef.current = '';
+              setTextDraft('');
+            }
+            setSections((prev) => {
+              const existing = prev.find((s) => s.key === data.key);
+              if (existing?.status === 'COMPLETED') return prev;
+              if (!existing) {
+                return [...prev, { key: data.key, title: data.title, idx: data.idx, status: 'FAILED', content: null, errorMessage: data.error }];
+              }
+              return prev.map((s) => (s.key === data.key ? { ...s, status: 'FAILED', errorMessage: data.error } : s));
+            });
+            callbacksRef.current.onSectionFailed?.(data);
             callbacksRef.current.onSection?.(data);
           } else if (event === 'batch_started') {
             if (data.batchIndex != null) {
@@ -324,11 +395,11 @@ export function useJobStream(jobId, options = {}) {
           } else if (event === 'combine_delta') {
             const chunk = data.text || data.delta;
             if (chunk) {
+              // Canonical live reading text arrives via `text_delta`; keep
+              // `combineDraft` separate so final-combine tokens never double.
               if (data.isFinalPass) {
                 combineBufferRef.current += chunk;
                 scheduleCombineFlush();
-                textBufferRef.current += chunk;
-                scheduleTextFlush();
               }
               callbacksRef.current.onCombineDelta?.(data);
             }
@@ -358,7 +429,8 @@ export function useJobStream(jobId, options = {}) {
           } else if (event === 'job_cancelled') {
             terminalRef.current = true;
             setStatus('cancelled');
-            setError('Generation cancelled by user');
+            setError(data?.error || 'Generation cancelled by user');
+            callbacksRef.current.onCancel?.(data);
           }
         };
 

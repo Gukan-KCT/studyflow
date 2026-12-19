@@ -77,7 +77,11 @@ vi.mock('../src/lib/prisma.js', () => ({
         for (let i = 0; i < jobsTable.length; i++) {
           const j = jobsTable[i];
           if (where.id && j.id !== where.id) continue;
-          if (where.status && j.status !== where.status) continue;
+          if (where.userId && j.userId !== where.userId) continue;
+          if (where.status) {
+            if (typeof where.status === 'string' && j.status !== where.status) continue;
+            if (where.status.in && !where.status.in.includes(j.status)) continue;
+          }
           jobsTable[i] = { ...j, ...data, updatedAt: new Date() };
           count++;
         }
@@ -143,7 +147,11 @@ const defaultUpdateMany = async ({ where, data }) => {
   for (let i = 0; i < jobsTable.length; i++) {
     const j = jobsTable[i];
     if (where.id && j.id !== where.id) continue;
-    if (where.status && j.status !== where.status) continue;
+    if (where.userId && j.userId !== where.userId) continue;
+    if (where.status) {
+      if (typeof where.status === 'string' && j.status !== where.status) continue;
+      if (where.status.in && !where.status.in.includes(j.status)) continue;
+    }
     jobsTable[i] = { ...j, ...data, updatedAt: new Date() };
     count++;
   }

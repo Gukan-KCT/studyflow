@@ -35,6 +35,7 @@ const {
   getJobSnapshot,
   hydrateJobSnapshot,
 } = await import('../src/services/jobStream.js');
+const { publicJob } = await import('../src/services/jobQueue.js');
 
 describe('Job Stream Hub & Route Integration', () => {
   const app = createApp();
@@ -152,6 +153,114 @@ describe('Job Stream Hub & Route Integration', () => {
     expect(snapshot.progress.percent).toBe(50);
     expect(snapshot.items).toHaveLength(1);
     expect(snapshot.items[0].prompt).toBe('Hydrated question?');
+  });
+
+  it('Stage 1 security: strips correctIndex, referenceAnswer, and explanation from publicJob, GET /api/jobs/:id, live SSE, and reconnect snapshot without mutating DB objects', async () => {
+    const rawJob = {
+      id: 'job-quiz-sec-005',
+      userId: userAlice.id,
+      type: 'QUIZ',
+      status: 'RUNNING',
+      params: { aiApiKeyEncrypted: 'ENC_SECRET' },
+      progress: {
+        stage: 'Generating quiz questions',
+        percent: 50,
+        partials: [
+          {
+            taskIdx: 0,
+            questions: [
+              {
+                type: 'MCQ',
+                prompt: 'Which protocol is stateless?',
+                options: ['HTTP', 'FTP'],
+                correctIndex: 0,
+                explanation: 'HTTP does not retain session state between requests.',
+              },
+              {
+                type: 'SHORT_ANSWER',
+                prompt: 'Define idempotency.',
+                referenceAnswer: 'Repeating the same request has the same effect.',
+                explanation: 'GET and PUT are idempotent methods.',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    jobsDb.push(rawJob);
+
+    // 1. publicJob() strips answers & explanation without mutating rawJob
+    const pub = publicJob(rawJob);
+    const pubStr = JSON.stringify(pub);
+    expect(pubStr).not.toContain('correctIndex');
+    expect(pubStr).not.toContain('referenceAnswer');
+    expect(pubStr).not.toContain('explanation');
+    expect(pubStr).not.toContain('aiApiKeyEncrypted');
+    // Original DB row preserves raw answer keys internally
+    expect(rawJob.progress.partials[0].questions[0].correctIndex).toBe(0);
+    expect(rawJob.progress.partials[0].questions[1].referenceAnswer).toContain('same effect');
+
+    // 2. REST GET /api/jobs/:id strips answers
+    const restRes = await request(app).get('/api/jobs/job-quiz-sec-005').set('Cookie', aliceCookie);
+    expect(restRes.status).toBe(200);
+    const restStr = JSON.stringify(restRes.body);
+    expect(restStr).not.toContain('correctIndex');
+    expect(restStr).not.toContain('referenceAnswer');
+    expect(restStr).not.toContain('explanation');
+
+    // 3. hydrateJobSnapshot() + reconnect SSE job_snapshot strips answers & dedupes on re-hydrate
+    hydrateJobSnapshot(rawJob);
+    hydrateJobSnapshot(rawJob);
+    const written = [];
+    const sub = {
+      writeHead: vi.fn(),
+      flushHeaders: vi.fn(),
+      write: (data) => written.push(data),
+      end: vi.fn(),
+      on: vi.fn(),
+      writableEnded: false,
+      destroyed: false,
+    };
+    registerJobSubscriber(rawJob.id, sub, { headers: {}, query: {} });
+    const snapText = written.join('');
+    expect(snapText).not.toContain('correctIndex');
+    expect(snapText).not.toContain('referenceAnswer');
+    expect(snapText).not.toContain('explanation');
+    expect(getJobSnapshot(rawJob.id).items).toHaveLength(2);
+
+    // 4. Live question_completed & job_progress SSE events strip answers
+    written.length = 0;
+    publishJobEvent(rawJob.id, 'question_completed', {
+      question: {
+        type: 'MCQ',
+        prompt: 'What does TLS encrypt?',
+        options: ['Data in transit', 'CPU cache'],
+        correctIndex: 0,
+        explanation: 'TLS protects network transport.',
+      },
+    });
+    publishJobEvent(rawJob.id, 'job_progress', rawJob.progress);
+    const liveText = written.join('');
+    expect(liveText).not.toContain('correctIndex');
+    expect(liveText).not.toContain('referenceAnswer');
+    expect(liveText).not.toContain('explanation');
+    expect(liveText).toContain('What does TLS encrypt?');
+  });
+
+  it('Stage 1 socket hygiene: prunes destroyed/ended/throwing sockets without affecting live subscribers', () => {
+    const jobId = 'job-socket-hygiene-006';
+    const deadEnded = { writeHead: vi.fn(), flushHeaders: vi.fn(), write: vi.fn(), end: vi.fn(), on: vi.fn(), writableEnded: true, destroyed: false };
+    const throwing = { writeHead: vi.fn(), flushHeaders: vi.fn(), write: vi.fn(() => { throw new Error('EPIPE'); }), end: vi.fn(), on: vi.fn(), writableEnded: false, destroyed: false };
+    const liveChunks = [];
+    const live = { writeHead: vi.fn(), flushHeaders: vi.fn(), write: (d) => liveChunks.push(d), end: vi.fn(), on: vi.fn(), writableEnded: false, destroyed: false };
+
+    registerJobSubscriber(jobId, deadEnded, { headers: {}, query: {} });
+    registerJobSubscriber(jobId, throwing, { headers: {}, query: {} });
+    registerJobSubscriber(jobId, live, { headers: {}, query: {} });
+
+    expect(() => publishJobEvent(jobId, 'text_delta', { text: 'Still delivered' })).not.toThrow();
+    expect(deadEnded.write).not.toHaveBeenCalled();
+    expect(liveChunks.join('')).toContain('Still delivered');
   });
 });
 //

@@ -5,7 +5,8 @@ import { logger } from '../logger.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { assistantLimiter } from '../middleware/rateLimit.js';
 import { conflict } from '../errors.js';
-import { AiProviderError } from '../services/ai/provider.js';
+import { AiProviderError, scrubProviderSecrets } from '../services/ai/provider.js';
+import { wantsSse as checkWantsSse, initSse, sendSse, startSseHeartbeat } from '../services/ai/sse.js';
 import { resolveAiConfig } from '../services/ai/config.js';
 import {
   MAX_HISTORY,
@@ -48,7 +49,7 @@ assistantRouter.post('/assistant/chat', ...assistantLimiter, async (req, res, ne
   let headersSent = false;
   try {
     const data = chatSchema.parse(req.body ?? {});
-    const wantsStream = data.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept ?? '');
+    const wantsStream = checkWantsSse(req, data);
     if (answering.has(userId)) throw conflict('Still answering your last message');
     answering.add(userId);
     locked = true;
@@ -62,24 +63,16 @@ assistantRouter.post('/assistant/chat', ...assistantLimiter, async (req, res, ne
     const ac = new AbortController();
     const onClose = () => { if (!res.writableEnded) ac.abort(); };
     res.on('close', onClose);
+    let stopHeartbeat = () => {};
     const sendEvent = (event, payload) => {
-      if (res.writableEnded || res.destroyed || ac.signal.aborted) return;
-      try {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-      } catch {
-        // Socket closed while writing — disconnect handler aborts upstream
-      }
+      if (ac.signal.aborted) return false;
+      return sendSse(res, event, payload);
     };
 
     try {
       if (wantsStream) {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        });
-        res.flushHeaders?.();
+        initSse(res);
+        stopHeartbeat = startSseHeartbeat(res, 15_000);
         headersSent = true;
         sendEvent('status', { phase: 'thinking' });
 
@@ -126,13 +119,16 @@ assistantRouter.post('/assistant/chat', ...assistantLimiter, async (req, res, ne
       if (ac.signal.aborted || err?.kind === 'cancelled') {
         logger.warn('assistant stream cancelled by client', { path: req.path });
       } else {
-        const message = err instanceof AiProviderError ? err.message : 'Something went wrong while answering.';
+        const message = scrubProviderSecrets(
+          err instanceof AiProviderError ? err.message : 'Something went wrong while answering.'
+        );
         const kind = err instanceof AiProviderError ? err.kind : 'internal';
         logger.warn('assistant stream failed', { path: req.path, kind, message });
         sendEvent('error', { error: { message, kind } });
       }
       if (!res.writableEnded) res.end();
     } finally {
+      stopHeartbeat();
       res.off('close', onClose);
     }
   } catch (err) {

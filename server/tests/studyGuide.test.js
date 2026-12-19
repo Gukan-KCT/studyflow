@@ -53,6 +53,7 @@ vi.mock('../src/lib/prisma.js', () => ({
 const chatMock = vi.fn();
 vi.mock('../src/services/ai/provider.js', () => ({
   chatCompletion: (...args) => chatMock(...args),
+  scrubProviderSecrets: (s) => s,
 }));
 
 const { runStudyGuideGeneration, hasFormulaOrCode, STUDY_GUIDE_SYSTEM } = await import('../src/services/studyGuide.js');
@@ -166,7 +167,17 @@ describe('runStudyGuideGeneration', () => {
       if (messages[0].content.includes('retrieval-practice questions')) {
         return { text: JSON.stringify({ questions: [{ question: 'What is a page fault in demand paging?', answer: 'It triggers loading a page on demand.' }] }) };
       }
-      if (messages[0].content.includes('Write the "Comparisons" section') || messages[0].content.includes('Write the "Key Definitions" section')) {
+      if (messages[0].content.includes('<!-- SECTION:definitions -->') && messages[0].content.includes('<!-- SECTION:compare -->')) {
+        return {
+          text: `<!-- SECTION:definitions -->\nNOT_APPLICABLE\n<!-- SECTION:compare -->\nNOT_APPLICABLE\n<!-- SECTION:exam-focus -->\n${groundedReply('exam-focus')}`,
+        };
+      }
+      if (messages[0].content.includes('<!-- SECTION:overview -->') && messages[0].content.includes('<!-- SECTION:quick-revision -->')) {
+        return {
+          text: `<!-- SECTION:overview -->\n${groundedReply('overview')}\n<!-- SECTION:quick-revision -->\n${groundedReply('quick-revision')}`,
+        };
+      }
+      if (messages[0].content.includes('Write "Comparisons"') || messages[0].content.includes('Write "Key Definitions"')) {
         return { text: 'NOT_APPLICABLE' };
       }
       return { text: groundedReply('section') };
@@ -285,10 +296,27 @@ describe('runStudyGuideGeneration', () => {
     chatMock.mockImplementation(async ({ system, messages }) => {
       calls.push({ system, content: messages[0].content });
       if (messages[0].content.includes('retrieval-practice questions')) {
-        return { text: JSON.stringify({ questions: [{ question: 'How does paging use the page table?', answer: 'Pages map through the page table; faults trigger demand paging.' }] }) };
+        return {
+          text: JSON.stringify({
+            questions: [
+              { question: 'How does paging use the page table?', answer: 'Pages map through the page table; faults trigger demand paging.' },
+              { question: 'What does segmentation use?', answer: 'Variable-size logical segments.' },
+              { question: 'What does evict do in page replacement?', answer: 'Removes the oldest page from the page_table.' },
+            ],
+          }),
+        };
       }
-      if (messages[0].content.includes('Write the "Formulas & Syntax" section')) {
-        return { text: '```python\ndef evict(page_table):\n    return page_table.pop(0)\n```\n\n**Page replacement**: `evict` removes the oldest page from the page_table.' };
+      if (messages[0].content.includes('<!-- SECTION:overview -->') && messages[0].content.includes('<!-- SECTION:quick-revision -->')) {
+        return { text: `<!-- SECTION:overview -->\n${groundedReply('overview')}\n<!-- SECTION:quick-revision -->\n${groundedReply('quick-revision')}` };
+      }
+      if (messages[0].content.includes('<!-- SECTION:formulas -->')) {
+        return {
+          text:
+            `<!-- SECTION:definitions -->\n${groundedReply('definitions')}\n` +
+            `<!-- SECTION:formulas -->\n\`\`\`python\ndef evict(page_table):\n    return page_table.pop(0)\n\`\`\`\n\n**Page replacement**: \`evict\` removes the oldest page from the page_table.\n` +
+            `<!-- SECTION:compare -->\n${groundedReply('compare')}\n` +
+            `<!-- SECTION:exam-focus -->\n${groundedReply('exam-focus')}`,
+        };
       }
       return { text: groundedReply('section') };
     });
@@ -300,13 +328,13 @@ describe('runStudyGuideGeneration', () => {
     });
 
     expect(store.sections.get('formulas')?.status).toBe('COMPLETED');
-    const formulaCall = calls.find((c) => c.content.includes('Write the "Formulas & Syntax" section'));
+    const formulaCall = calls.find((c) => c.content.includes('Write "Formulas & Syntax"'));
     expect(formulaCall.content).toContain('def evict(page_table)');
     expect(formulaCall.content).toContain('[slide 5]');
-    // every written section shares the grounded, subject-aware author instructions
+    // 8 sections bundled into 3 written calls + 1 questions call
     const sectionCalls = calls.filter((c) => !c.content.includes('retrieval-practice questions'));
-    expect(sectionCalls.length).toBe(7);
-    for (const c of sectionCalls) expect(c.system).toBe(STUDY_GUIDE_SYSTEM);
+    expect(sectionCalls.length).toBe(3);
+    for (const c of sectionCalls) expect(c.system).toContain(STUDY_GUIDE_SYSTEM);
   });
 });
 

@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // No AI provider or database is touched: the provider, config, retrieval and
 // document lookup are mocked so only the citation mapping is exercised.
 vi.mock('../src/lib/prisma.js', () => ({ prisma: {} }));
-vi.mock('../src/services/ai/config.js', () => ({ resolveAiConfig: vi.fn(async () => ({})) }));
+vi.mock('../src/services/ai/config.js', () => ({ resolveAiConfig: vi.fn(async () => ({})), resolveReasoningEffort: vi.fn(() => undefined), effectiveOutputTokenCeiling: vi.fn(() => 8192) }));
 vi.mock('../src/services/ai/provider.js', () => ({ chatCompletion: vi.fn() }));
 vi.mock('../src/services/retrieval.js', () => ({ retrieveChunks: vi.fn() }));
 vi.mock('../src/services/usage.js', () => ({ newOperationId: () => 'op' }));

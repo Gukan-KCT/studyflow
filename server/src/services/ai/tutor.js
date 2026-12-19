@@ -1,5 +1,5 @@
 import { prisma } from '../../lib/prisma.js';
-import { resolveAiConfig } from './config.js';
+import { resolveAiConfig, resolveReasoningEffort, effectiveOutputTokenCeiling } from './config.js';
 import { chatCompletion } from './provider.js';
 import { retrieveChunks } from '../retrieval.js';
 import { newOperationId } from '../usage.js';
@@ -66,7 +66,7 @@ function withoutCitationTags(text) {
  * chunk or a real fetched article are dropped, so a citation never points at
  * something that wasn't in the context.
  */
-export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, signal, fetchImpl }) {
+export async function tutorAnswer({ userId, documentId, question, history = [], onDelta, onStart, signal, fetchImpl }) {
   const { doc } = await loadDocumentSource({ userId, documentId });
 
   const unit = doc.fileExt === 'pptx' ? 'slide' : 'page';
@@ -136,9 +136,16 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
       ' Write clear, well-structured Markdown: short paragraphs, ## headings for distinct parts, lists for steps, **bold** for key terms.';
 
   const cfg = await resolveAiConfig(userId);
-  const { text } = await chatCompletion({
+  const reasoningEffort = resolveReasoningEffort(cfg);
+  const maxTokens = Math.min(8192, effectiveOutputTokenCeiling(cfg));
+  const startedAt = Date.now();
+  let queueWaitMs = 0;
+  let modelTtftMs = null;
+
+  const completion = await chatCompletion({
     meta: { userId, feature: 'tutor', operationId: newOperationId() },
     ...cfg,
+    priority: 'high',
     system,
     messages: [
       ...recentHistory,
@@ -153,13 +160,26 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
             : 'Answer using only these excerpts and cite them like [S1]. If they do not answer the question, say so.'),
       },
     ],
-    maxTokens: 8192,
+    maxTokens,
     temperature: 0.3,
-    reasoningEffort: 'low',
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     signal,
-    onDelta,
+    timeoutMs: 180_000,
+    onQueueReady: (info) => {
+      queueWaitMs = info?.queueWaitMs ?? 0;
+    },
+    ...(typeof onDelta === 'function'
+      ? {
+          onStart: (meta) => {
+            modelTtftMs = meta?.ttftMs ?? null;
+            onStart?.({ ttftMs: modelTtftMs, queueWaitMs });
+          },
+          onDelta,
+        }
+      : {}),
   });
 
+  const text = completion?.text;
   assertGrounded(text, 'tutor answer');
   // Keep only citations that map to provided sources, in the order the answer uses them
   const byRef = new Map([...sources, ...webSources].map((s) => [s.ref, s]));
@@ -169,6 +189,18 @@ export async function tutorAnswer({ userId, documentId, question, history = [], 
   const finalCitations =
     citations.length > 0 ? citations : Number(retrieved[0]?.score) > 0 ? sources.slice(0, 1) : [];
 
-  return { answer: text.trim(), citations: finalCitations };
+  const telemetry = {
+    queueWaitMs: completion?.queueWaitMs ?? queueWaitMs,
+    ttftMs: completion?.ttftMs ?? modelTtftMs,
+    latencyMs: completion?.latencyMs ?? Date.now() - startedAt,
+    inputTokens: completion?.usage?.inputTokens ?? null,
+    outputTokens: completion?.usage?.outputTokens ?? null,
+    reasoningTokens: completion?.usage?.reasoningTokens ?? null,
+    finishReason: completion?.finishReason ?? null,
+    attemptNo: completion?.attemptNo ?? 1,
+    cancelled: false,
+  };
+
+  return { answer: text.trim(), citations: finalCitations, telemetry };
 }
 //

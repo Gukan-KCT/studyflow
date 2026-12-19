@@ -158,6 +158,13 @@ function MessageBubble({ message, onJump, isUser, fileExt }) {
   );
 }
 
+function createRequestId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `tutor-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function readStored(key) {
   try {
     return window.sessionStorage.getItem(key) || null;
@@ -177,13 +184,17 @@ function writeStored(key, value) {
 
 export default function TutorTab({ document, onJumpToPage }) {
   const queryClient = useQueryClient();
-  // The active conversation and the unsent draft are kept per document in
-  // sessionStorage. Switching workspace tabs (including via a citation click)
-  // unmounts this component; before, it came back with no session selected,
-  // which looked like a brand-new conversation. Only "New conversation" clears it.
-  const storageKey = `studyflow.tutor.${document.id}`;
+  // Scope sessionStorage keys to the authenticated user (when present) so
+  // logout or account switching can never surface another user's draft or request.
+  const currentUserId = queryClient.getQueryData(['me'])?.user?.id ?? null;
+  const userPrefix = currentUserId ? `${currentUserId}.` : '';
+  const storageKey = `studyflow.tutor.${userPrefix}${document.id}`;
+  const activeUserRef = useRef(currentUserId);
+  activeUserRef.current = currentUserId;
+
   const [sessionId, setSessionIdState] = useState(() => readStored(`${storageKey}.session`));
   const [input, setInputState] = useState(() => readStored(`${storageKey}.draft`) ?? '');
+  const [activeRequestId, setActiveRequestIdState] = useState(() => readStored(`${storageKey}.requestId`));
   const setSessionId = useCallback(
     (id) => {
       setSessionIdState(id);
@@ -198,35 +209,152 @@ export default function TutorTab({ document, onJumpToPage }) {
     },
     [storageKey]
   );
+  const setActiveRequestId = useCallback(
+    (reqId) => {
+      setActiveRequestIdState(reqId);
+      writeStored(`${storageKey}.requestId`, reqId);
+    },
+    [storageKey]
+  );
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [streamingState, setStreamingState] = useState(null);
+  const [isCancelling, setIsCancelling] = useState(false);
   const scrollRef = useRef(null);
-  const streamAbortRef = useRef(null);
+  const viewAbortRef = useRef(null);
   const streamingTextRef = useRef('');
   const rafRef = useRef(null);
+  const mountedRef = useRef(true);
+  const restoreTimerRef = useRef(null);
+
+  const isSameAccount = useCallback((capturedUserId) => {
+    return mountedRef.current && (queryClient.getQueryData(['me'])?.user?.id ?? null) === capturedUserId;
+  }, [queryClient]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      streamAbortRef.current?.abort();
+      mountedRef.current = false;
+      // Option A: detaching the local UI reader closes only this component's
+      // SSE subscription. The backend keeps generating & saving the answer;
+      // ONLY explicit Stop Generation calls POST /api/chat/cancel.
+      viewAbortRef.current?.abort();
+      if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, []);
+
+  const mergeCompletedMessages = useCallback((finalSessionId, userMessage, assistantMessage, capturedUserId) => {
+    if (!finalSessionId || !isSameAccount(capturedUserId)) return;
+    setSessionId(finalSessionId);
+    queryClient.setQueryData(['chat-session', finalSessionId], (old) => {
+      const existing = old?.session?.messages ?? [];
+      const next = [
+        ...existing.filter(
+          (m) => m.id !== userMessage?.id && m.id !== assistantMessage?.id
+        ),
+      ];
+      if (userMessage) next.push(userMessage);
+      if (assistantMessage) next.push(assistantMessage);
+      return {
+        ...old,
+        session: {
+          ...(old?.session ?? {}),
+          id: finalSessionId,
+          messages: next,
+        },
+        activeRequest: null,
+      };
+    });
+    queryClient.invalidateQueries({ queryKey: ['chat-session', finalSessionId] });
+    queryClient.invalidateQueries({ queryKey: ['chat-sessions', document.id] });
+  }, [document.id, isSameAccount, queryClient, setSessionId]);
 
   const sessionQuery = useQuery({
     queryKey: ['chat-session', sessionId],
     queryFn: () => api.get(`/chat/sessions/${sessionId}`),
     enabled: !!sessionId,
     retry: (count, err) => !(err instanceof ApiError && err.status === 404) && count < 2,
-    // Left the tab while an answer was streaming: the server still saves it, so
-    // poll briefly until it appears instead of showing an unanswered question.
+    // Left the tab while an answer was generating: the server keeps saving it,
+    // so poll briefly until it appears instead of showing an unanswered question.
     refetchInterval: (query) => {
       if (streamingState) return false;
+      if (query.state.data?.activeRequest) return 2000;
       const last = query.state.data?.session?.messages?.at(-1);
       const recent = last && Date.now() - new Date(last.createdAt).getTime() < 3 * 60 * 1000;
       return last?.role === 'USER' && recent ? 2500 : false;
     },
   });
+
+  // Reset UI state immediately if the signed-in user switches accounts / logs out
+  const prevUserRef = useRef(currentUserId);
+  useEffect(() => {
+    if (prevUserRef.current !== currentUserId) {
+      prevUserRef.current = currentUserId;
+      viewAbortRef.current?.abort();
+      if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
+      setStreamingState(null);
+      setActiveRequestIdState(null);
+      setSessionIdState(readStored(`${storageKey}.session`));
+      setInputState(readStored(`${storageKey}.draft`) ?? '');
+      setError('');
+    }
+  }, [currentUserId, storageKey]);
+
+  // Restore ongoing/just-completed request when returning to the Tutor tab
+  useEffect(() => {
+    const reqIdToRestore = activeRequestId || sessionQuery.data?.activeRequest?.requestId || null;
+    if (!reqIdToRestore || streamingState || viewAbortRef.current) return;
+    let cancelled = false;
+    const capturedUserId = activeUserRef.current;
+
+    async function pollRequest() {
+      if (cancelled || !isSameAccount(capturedUserId)) return;
+      try {
+        const status = await api.get(`/chat/requests/${reqIdToRestore}`);
+        if (cancelled || !isSameAccount(capturedUserId)) return;
+        if (status.status === 'RUNNING') {
+          setActiveRequestId(reqIdToRestore);
+          streamingTextRef.current = status.text || '';
+          setStreamingState({
+            requestId: reqIdToRestore,
+            userMessageId: status.userMessage?.id ?? null,
+            userQuestion: status.userMessage?.content ?? '',
+            assistantText: status.text || '',
+            status: status.text ? 'streaming' : 'thinking',
+          });
+          restoreTimerRef.current = setTimeout(pollRequest, 1500);
+        } else if (status.status === 'COMPLETED') {
+          mergeCompletedMessages(status.sessionId, status.userMessage, status.assistantMessage, capturedUserId);
+          setActiveRequestId(null);
+          setStreamingState(null);
+        } else if (status.status === 'CANCELLED') {
+          if (status.assistantMessage) {
+            mergeCompletedMessages(status.sessionId, status.userMessage, status.assistantMessage, capturedUserId);
+          } else if (status.sessionId) {
+            queryClient.invalidateQueries({ queryKey: ['chat-session', status.sessionId] });
+          }
+          setActiveRequestId(null);
+          setStreamingState(null);
+        } else if (status.status === 'FAILED') {
+          setError(status.error?.message || 'The tutor could not answer — try again');
+          setActiveRequestId(null);
+          setStreamingState(null);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          setActiveRequestId(null);
+          if (sessionId) queryClient.invalidateQueries({ queryKey: ['chat-session', sessionId] });
+        }
+      }
+    }
+
+    pollRequest();
+    return () => {
+      cancelled = true;
+      if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
+    };
+  }, [activeRequestId, sessionQuery.data?.activeRequest?.requestId, sessionId, isSameAccount, mergeCompletedMessages, queryClient, setActiveRequestId, streamingState]);
 
   // A remembered conversation that no longer exists (deleted elsewhere)
   useEffect(() => {
@@ -262,11 +390,15 @@ export default function TutorTab({ document, onJumpToPage }) {
 
   const sendMessage = async (question) => {
     setError('');
+    const requestId = createRequestId();
+    const capturedUserId = activeUserRef.current;
     const controller = new AbortController();
-    streamAbortRef.current = controller;
+    viewAbortRef.current = controller;
     streamingTextRef.current = '';
+    setActiveRequestId(requestId);
 
     setStreamingState({
+      requestId,
       userQuestion: question,
       assistantText: '',
       status: 'thinking',
@@ -274,125 +406,94 @@ export default function TutorTab({ document, onJumpToPage }) {
 
     let currentSessionId = sessionId;
 
+    const scheduleFlush = () => {
+      if (!rafRef.current) {
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null;
+          if (!isSameAccount(capturedUserId)) return;
+          setStreamingState((prev) =>
+            prev ? { ...prev, assistantText: streamingTextRef.current, status: 'streaming' } : null
+          );
+        });
+      }
+    };
+
     try {
-      const res = await fetch('/api/chat/messages', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify({
+      const donePayload = await api.stream(
+        '/chat/messages',
+        {
           documentId: document.id,
           sessionId: sessionId ?? undefined,
           question,
           stream: true,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        let errMessage = `Request failed (${res.status})`;
-        try {
-          const errData = await res.json();
-          errMessage = errData?.error?.message ?? errMessage;
-        } catch {}
-        throw new Error(errMessage);
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let currentEvent = 'message';
-
-      const scheduleFlush = () => {
-        if (!rafRef.current) {
-          rafRef.current = requestAnimationFrame(() => {
-            rafRef.current = null;
-            setStreamingState((prev) =>
-              prev ? { ...prev, assistantText: streamingTextRef.current, status: 'streaming' } : null
-            );
-          });
-        }
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (line.startsWith('event: ')) {
-            currentEvent = line.slice(7).trim();
-          } else if (line.startsWith('data: ')) {
-            const raw = line.slice(6);
-            try {
-              const data = JSON.parse(raw);
-              if (currentEvent === 'session_info') {
-                if (data.userMessage?.id) {
-                  setStreamingState((prev) => (prev ? { ...prev, userMessageId: data.userMessage.id } : prev));
-                }
-                if (data.sessionId) {
-                  currentSessionId = data.sessionId;
-                  setSessionId(data.sessionId);
-                }
-              } else if (currentEvent === 'text_delta') {
-                if (data.delta) {
-                  streamingTextRef.current += data.delta;
-                  scheduleFlush();
-                }
-              } else if (currentEvent === 'message_completed') {
-                if (rafRef.current) {
-                  cancelAnimationFrame(rafRef.current);
-                  rafRef.current = null;
-                }
-                const finalSessionId = data.sessionId || currentSessionId;
-                if (finalSessionId) {
-                  setSessionId(finalSessionId);
-                  queryClient.setQueryData(['chat-session', finalSessionId], (old) => {
-                    const existing = old?.session?.messages ?? [];
-                    const next = [
-                      ...existing.filter(
-                        (m) => m.id !== data.userMessage?.id && m.id !== data.assistantMessage?.id
-                      ),
-                    ];
-                    if (data.userMessage) next.push(data.userMessage);
-                    if (data.assistantMessage) next.push(data.assistantMessage);
-                    return {
-                      ...old,
-                      session: {
-                        ...(old?.session ?? {}),
-                        id: finalSessionId,
-                        messages: next,
-                      },
-                    };
-                  });
-                  queryClient.invalidateQueries({ queryKey: ['chat-session', finalSessionId] });
-                  queryClient.invalidateQueries({ queryKey: ['chat-sessions', document.id] });
-                }
-                setStreamingState(null);
-                return;
-              } else if (currentEvent === 'error') {
-                throw new Error(data.message || 'The tutor could not answer');
+          requestId,
+        },
+        {
+          signal: controller.signal,
+          onEvent: ({ event, data }) => {
+            if (!isSameAccount(capturedUserId)) return;
+            if (event === 'start') {
+              if (data?.userMessage?.id) {
+                setStreamingState((prev) => (prev ? { ...prev, userMessageId: data.userMessage.id } : prev));
               }
-            } catch (jsonErr) {
-              if (currentEvent === 'error') throw jsonErr;
+              if (data?.sessionId) {
+                currentSessionId = data.sessionId;
+                setSessionId(data.sessionId);
+              }
+            } else if (event === 'delta') {
+              if (typeof data?.delta === 'string' && data.delta.length > 0) {
+                streamingTextRef.current += data.delta;
+                scheduleFlush();
+              }
+            } else if (event === 'cancelled') {
+              if (rafRef.current) {
+                cancelAnimationFrame(rafRef.current);
+                rafRef.current = null;
+              }
+              if (data?.assistantMessage) {
+                mergeCompletedMessages(data.sessionId || currentSessionId, data.userMessage, data.assistantMessage, capturedUserId);
+              } else if (data?.sessionId || currentSessionId) {
+                queryClient.invalidateQueries({ queryKey: ['chat-session', data?.sessionId || currentSessionId] });
+              }
+              setActiveRequestId(null);
+              setStreamingState(null);
+            } else if (event === 'done') {
+              if (rafRef.current) {
+                cancelAnimationFrame(rafRef.current);
+                rafRef.current = null;
+              }
+              mergeCompletedMessages(
+                data?.sessionId || currentSessionId,
+                data?.userMessage,
+                data?.assistantMessage,
+                capturedUserId
+              );
+              setActiveRequestId(null);
+              setStreamingState(null);
             }
-            currentEvent = 'message';
-          }
+          },
         }
+      );
+
+      // JSON fallback compatibility (when server returns non-SSE JSON)
+      if (donePayload && isSameAccount(capturedUserId) && donePayload.assistantMessage) {
+        mergeCompletedMessages(
+          donePayload.sessionId || currentSessionId,
+          donePayload.userMessage,
+          donePayload.assistantMessage,
+          capturedUserId
+        );
+        setActiveRequestId(null);
+        setStreamingState(null);
       }
-      setStreamingState(null);
     } catch (err) {
-      if (err.name === 'AbortError') return;
-      setError(err.message || 'The tutor could not answer — try again');
+      if (err?.name === 'AbortError' || !isSameAccount(capturedUserId)) return;
+      setError(err?.message || 'The tutor could not answer — try again');
+      setActiveRequestId(null);
       setStreamingState(null);
     } finally {
-      if (streamAbortRef.current === controller) {
-        streamAbortRef.current = null;
+      if (viewAbortRef.current === controller) {
+        viewAbortRef.current = null;
       }
       if (rafRef.current) {
         cancelAnimationFrame(rafRef.current);
@@ -400,6 +501,39 @@ export default function TutorTab({ document, onJumpToPage }) {
       }
     }
   };
+
+  // Explicit Stop Generation (Option A): cancels upstream generation via
+  // POST /api/chat/cancel instead of only aborting the browser fetch.
+  const stopGeneration = useCallback(async () => {
+    const reqId = streamingState?.requestId || activeRequestId;
+    if (isCancelling) return;
+    setIsCancelling(true);
+    const capturedUserId = activeUserRef.current;
+    if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
+    viewAbortRef.current?.abort();
+    try {
+      if (reqId) {
+        const res = await api.post('/chat/cancel', { requestId: reqId });
+        if (isSameAccount(capturedUserId)) {
+          if (res?.assistantMessage && sessionId) {
+            mergeCompletedMessages(sessionId, null, res.assistantMessage, capturedUserId);
+          } else if (sessionId) {
+            queryClient.invalidateQueries({ queryKey: ['chat-session', sessionId] });
+          }
+        }
+      }
+    } catch (err) {
+      if (isSameAccount(capturedUserId) && !(err instanceof ApiError && err.status === 404)) {
+        setError(err?.message || 'Could not stop generation');
+      }
+    } finally {
+      if (isSameAccount(capturedUserId)) {
+        setActiveRequestId(null);
+        setStreamingState(null);
+        setIsCancelling(false);
+      }
+    }
+  }, [activeRequestId, isCancelling, isSameAccount, mergeCompletedMessages, queryClient, sessionId, setActiveRequestId, streamingState?.requestId]);
 
   const submit = (e) => {
     e.preventDefault();
@@ -527,8 +661,8 @@ export default function TutorTab({ document, onJumpToPage }) {
             type={isSending ? 'button' : 'submit'}
             size="icon"
             aria-label={isSending ? 'Stop generation' : 'Send message'}
-            disabled={!isSending && input.trim().length < 2}
-            onClick={isSending ? () => streamAbortRef.current?.abort() : undefined}
+            disabled={isCancelling || (!isSending && input.trim().length < 2)}
+            onClick={isSending ? stopGeneration : undefined}
           >
             {isSending ? (
               <span className="size-3 rounded-sm bg-rose-500" title="Stop generating" />

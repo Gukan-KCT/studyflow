@@ -768,7 +768,7 @@ export function payloadImages(messages) {
 }
 
 /** Gemini call via the official @google/genai SDK. Stays server-side. */
-async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal }) {
+async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal, maxAttempts = 2 }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -780,7 +780,8 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
   // One retry, only for transient failures that answered QUICKLY. A slow
   // first attempt (stall that hit the deadline, late 503) surfaces its real
   // reason immediately; auth/config/quota/model errors are never retried.
-  const maxAttempts = 2;
+  // Callers that own their own recovery ladder can pass maxAttempts: 1.
+  const effectiveMaxAttempts = Math.max(1, Math.floor(Number(maxAttempts) || 2));
   for (let attemptNo = 1; ; attemptNo++) {
     if (signal?.aborted) {
       throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
@@ -907,7 +908,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
       const elapsed = Date.now() - startedAt;
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
-      if (attemptNo >= maxAttempts || !retryable) throw err;
+      if (attemptNo >= effectiveMaxAttempts || !retryable) throw err;
       await new Promise((resolve) => setTimeout(resolve, 750));
     } finally {
       if (signal) signal.removeEventListener('abort', onSignalAbort);
@@ -918,7 +919,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
 /**
  * Non-streaming chat request across providers.
  */
-async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 2048, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal, isLocal }) {
+async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages, system, maxTokens = 2048, temperature = 0.4, timeoutMs, json, meta, reasoningEffort, signal, isLocal, maxAttempts = 2 }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -930,7 +931,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   const normalizedMessages = normalizeMultimodalMessages(messages);
 
   if (provider === 'gemini') {
-    return geminiCompletion({ apiKey, model, baseUrl, messages: normalizedMessages, system, maxTokens, temperature, timeoutMs, json, meta, signal });
+    return geminiCompletion({ apiKey, model, baseUrl, messages: normalizedMessages, system, maxTokens, temperature, timeoutMs, json, meta, signal, maxAttempts });
   }
 
   if (provider === 'anthropic') {
@@ -1095,7 +1096,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   // failures that answered quickly (network hiccup / fast 502-503). Auth,
   // quota, model and configuration errors fail fast with their real reason.
   const timeout = timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxAttempts = 2;
+  const effectiveMaxAttempts = Math.max(1, Math.floor(Number(maxAttempts) || 2));
   for (let attemptNo = 1; ; attemptNo++) {
     if (signal?.aborted) {
       throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
@@ -1180,7 +1181,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
       });
       const retryable =
         err instanceof AiProviderError && err.transient && elapsed < Math.max(1, Math.floor(timeout / 3));
-      if (attemptNo >= maxAttempts || !retryable) throw err;
+      if (attemptNo >= effectiveMaxAttempts || !retryable) throw err;
       await new Promise((resolve) => setTimeout(resolve, 750));
     }
   }

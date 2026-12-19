@@ -219,9 +219,19 @@ export default function StudyGuideTab({ document }) {
   const guide = guideQuery.data?.guide ?? null;
   const job = guideQuery.data?.job ?? null;
   const jobActive = job && (job.status === 'QUEUED' || job.status === 'RUNNING');
+  const currentPromptVersion = guideQuery.data?.currentPromptVersion ?? null;
+  const outdated = Boolean(
+    guideQuery.data?.outdated ||
+      (guide?.promptVersion && currentPromptVersion && guide.promptVersion !== currentPromptVersion)
+  );
+  const sourceChanged = Boolean(guideQuery.data?.sourceChanged);
+  const requiresRegeneration = Boolean(guideQuery.data?.requiresRegeneration || outdated || sourceChanged);
 
   const stream = useJobStream(jobActive ? job?.id : null, {
     onSection: () => {
+      queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
+    },
+    onSectionFailed: () => {
       queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
     },
     onComplete: () => {
@@ -238,7 +248,8 @@ export default function StudyGuideTab({ document }) {
   }, [jobActive, stream.isStreaming, document.id, queryClient]);
 
   const generate = useMutation({
-    mutationFn: () => api.post(`/documents/${document.id}/study-guide`),
+    mutationFn: (opts = {}) =>
+      api.post(`/documents/${document.id}/study-guide`, opts?.force ? { force: true } : undefined),
     onSuccess: () => {
       setActionError('');
       queryClient.invalidateQueries({ queryKey: ['study-guide', document.id] });
@@ -252,8 +263,47 @@ export default function StudyGuideTab({ document }) {
     onError: (err) => setActionError(err instanceof ApiError ? err.message : 'Cancellation failed'),
   });
 
-  const sections = guide?.sections ?? [];
-  const questions = guide?.questions ?? [];
+  const baseSections = guide?.sections ?? [];
+  // Overlay live SSE section states (including `section_failed`) without ever
+  // hiding or overwriting already-COMPLETED sections.
+  const sections = useMemo(() => {
+    if (!stream.sections?.length) return baseSections;
+    const byKey = new Map(stream.sections.map((s) => [s.key, s]));
+    const merged = baseSections.map((s) => {
+      const live = byKey.get(s.key);
+      if (!live) return s;
+      if (s.status === 'COMPLETED') return s;
+      if (live.status === 'FAILED' || live.status === 'COMPLETED') {
+        return { ...s, status: live.status, content: live.content ?? s.content, errorMessage: live.errorMessage ?? s.errorMessage };
+      }
+      return s;
+    });
+    return merged;
+  }, [baseSections, stream.sections]);
+
+  const savedQuestions = guide?.questions ?? [];
+  const streamedPracticeQuestions = useMemo(
+    () => (stream.items ?? []).filter((q) => q && typeof q.question === 'string' && typeof q.answer === 'string'),
+    [stream.items]
+  );
+  // Deduplicate saved + live streamed Practice Questions cleanly in idx order
+  const questions = useMemo(() => {
+    if (!streamedPracticeQuestions.length) return savedQuestions;
+    const out = [];
+    const seen = new Set();
+    const push = (q) => {
+      const key = String(q?.question ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(q);
+    };
+    for (const q of savedQuestions) push(q);
+    for (const q of streamedPracticeQuestions) push(q);
+    if (out.length > 1 && out.every((q) => typeof q.idx === 'number')) {
+      out.sort((a, b) => a.idx - b.idx);
+    }
+    return out;
+  }, [savedQuestions, streamedPracticeQuestions]);
   const completedCount = sections.filter((s) => s.status === 'COMPLETED').length;
   const generatingStage = stream.progress?.stage || job?.progress?.stage;
   const percent = stream.progress?.percent ?? job?.progress?.percent;
@@ -315,14 +365,19 @@ export default function StudyGuideTab({ document }) {
               <Ban aria-hidden className="size-4" /> Cancel
             </Button>
           )}
-          {!noGuide && !jobActive && guide.status !== 'COMPLETED' && (
+          {!noGuide && !jobActive && guide.status !== 'COMPLETED' && !requiresRegeneration && (
             <Button size="sm" onClick={() => generate.mutate()} loading={generate.isPending}>
               <RefreshCw aria-hidden className="size-4" /> Resume generation
             </Button>
           )}
+          {!noGuide && !jobActive && guide.status !== 'COMPLETED' && requiresRegeneration && (
+            <Button size="sm" onClick={() => generate.mutate({ force: true })} loading={generate.isPending}>
+              <RefreshCw aria-hidden className="size-4" /> Regenerate guide
+            </Button>
+          )}
           {!noGuide && !jobActive && guide.status === 'COMPLETED' && (
-            <Button variant="secondary" size="sm" onClick={() => generate.mutate()} loading={generate.isPending}>
-              <RefreshCw aria-hidden className="size-4" /> Regenerate
+            <Button variant="secondary" size="sm" onClick={() => generate.mutate({ force: true })} loading={generate.isPending}>
+              <RefreshCw aria-hidden className="size-4" /> {requiresRegeneration ? 'Regenerate (update format)' : 'Regenerate'}
             </Button>
           )}
         </div>
@@ -346,8 +401,9 @@ export default function StudyGuideTab({ document }) {
           </div>
           <h3 className="text-base font-semibold text-slate-900">Generate a study guide for “{document.title}”</h3>
           <p className="max-w-md text-sm text-slate-500">
-            Structured sections — The Big Idea, Must Remember, Compare &amp; Contrast, Traps and Test Yourself —
-            written from this document's content. Sections appear here progressively as they are written.
+            Structured sections — Topic Overview, Core Concepts, Key Definitions, Formulas &amp; Syntax, Comparisons,
+            Exam Focus &amp; Common Mistakes, Quick Revision, and Practice Questions — written from this document&apos;s content.
+            Sections appear here progressively as they are written.
           </p>
           {(generate.isPending || guideQuery.isFetching) && <Spinner label="Starting…" className="py-2" />}
           <Button onClick={() => generate.mutate()} loading={generate.isPending} disabled={generate.isPending}>
@@ -400,14 +456,33 @@ export default function StudyGuideTab({ document }) {
               </Card>
             )}
 
+            {/* Outdated-version or changed-source notice (never deletes until user regenerates) */}
+            {requiresRegeneration && !jobActive && (
+              <div role="status" className="mb-5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                <p className="font-semibold">
+                  {outdated
+                    ? `Outdated study guide format (${guide.promptVersion || 'previous'}${currentPromptVersion ? ` → ${currentPromptVersion}` : ''})`
+                    : 'Source document updated'}
+                </p>
+                <p className="mt-0.5 text-amber-800">
+                  Existing content stays readable below until you regenerate. Starting a new generation will replace all previous sections so versions are never mixed.
+                </p>
+              </div>
+            )}
+
             {/* Terminal failure / cancelled banner (keep completed sections readable) */}
             {(guide.status === 'FAILED' || guide.status === 'CANCELLED') && (
               <div role="alert" className="mb-5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
                 <p className="font-semibold">{guide.status === 'FAILED' ? 'Generation failed' : 'Generation cancelled'}</p>
                 {guide.errorMessage && <p className="mt-0.5">{guide.errorMessage}</p>}
-                {completedCount > 0 && (
+                {completedCount > 0 && !requiresRegeneration && (
                   <p className="mt-1 text-rose-700/80">
                     {completedCount} completed section{completedCount === 1 ? '' : 's'} are kept below — resuming will only write the rest.
+                  </p>
+                )}
+                {completedCount > 0 && requiresRegeneration && (
+                  <p className="mt-1 text-rose-700/80">
+                    {completedCount} previous section{completedCount === 1 ? '' : 's'} are kept below for reading, but regenerating will replace them with the current format.
                   </p>
                 )}
               </div>
@@ -423,7 +498,9 @@ export default function StudyGuideTab({ document }) {
                       section={s}
                       activeDraft={isCurrentStreamSection ? stream.textDraft : null}
                     />
-                    {s.key === 'test-yourself' && sectionState(s) === 'completed' && <div className="mt-4"><TestYourself questions={questions} /></div>}
+                    {s.key === 'test-yourself' && questions.length > 0 && (sectionState(s) === 'completed' || isCurrentStreamSection || jobActive) && (
+                      <div className="mt-4"><TestYourself questions={questions} /></div>
+                    )}
                   </SectionBlock>
                 );
               })}

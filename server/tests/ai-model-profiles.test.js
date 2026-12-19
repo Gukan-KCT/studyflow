@@ -508,7 +508,11 @@ describe('AI Model Profiles & Global Active Selection Suite', () => {
 
       expect(jobA.params.aiProfileId).toBe(modelA.id);
       expect(jobA.params.aiConfigSnapshot.model).toBe('llama-3.3-70b-versatile');
-      expect(jobA.params.aiApiKeyEncrypted).toBeDefined();
+      // Client-facing enqueueJob response must NEVER expose encrypted credentials
+      expect(jobA.params.aiApiKeyEncrypted).toBeUndefined();
+      // Stored DB row retains encrypted ciphertext internally for execution
+      const storedJobA = jobsTable.find((j) => j.id === jobA.id);
+      expect(storedJobA.params.aiApiKeyEncrypted).toBeDefined();
 
       // 2. User now adds and activates Model B in Settings
       const modelB = await createProfile(USER_1, {

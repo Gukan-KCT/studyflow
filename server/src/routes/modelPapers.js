@@ -4,7 +4,7 @@ import { prisma } from '../lib/prisma.js';
 import { attachUser, requireAuth } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimit.js';
 import { notFound, badRequest } from '../errors.js';
-import { enqueueJob } from '../services/jobQueue.js';
+import { enqueueJob, publicJob } from '../services/jobQueue.js';
 import { validateAndReconcileBlueprint } from '../services/ai/patternAnalyzer.js';
 
 export const modelPapersRouter = Router();
@@ -231,7 +231,7 @@ modelPapersRouter.get('/documents/:id/model-papers', async (req, res, next) => {
       orderBy: { createdAt: 'desc' },
     });
 
-    res.json({ modelPapers, activeJob });
+    res.json({ modelPapers, activeJob: activeJob ? publicJob(activeJob) : null });
   } catch (err) {
     next(err);
   }

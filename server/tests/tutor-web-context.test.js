@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // No AI provider, database or real network: everything outside the tutor's
 // own logic is mocked, and web lookups go through an injected fetch.
 vi.mock('../src/lib/prisma.js', () => ({ prisma: {} }));
-vi.mock('../src/services/ai/config.js', () => ({ resolveAiConfig: vi.fn(async () => ({})) }));
+vi.mock('../src/services/ai/config.js', () => ({ resolveAiConfig: vi.fn(async () => ({})), resolveReasoningEffort: vi.fn(() => undefined), effectiveOutputTokenCeiling: vi.fn(() => 8192) }));
 vi.mock('../src/services/ai/provider.js', () => ({ chatCompletion: vi.fn() }));
 vi.mock('../src/services/retrieval.js', () => ({ retrieveChunks: vi.fn() }));
 vi.mock('../src/services/usage.js', () => ({ newOperationId: () => 'op' }));

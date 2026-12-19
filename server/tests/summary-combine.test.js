@@ -24,6 +24,9 @@ vi.mock('../src/services/ai/config.js', () => ({
   effectiveCombineCharLimit: vi.fn(() => 6000),
   effectiveDirectCharLimit: vi.fn(() => 14000),
   effectiveProviderConcurrency: vi.fn(() => 2),
+  effectiveOutputTokenCeiling: vi.fn(() => 16_384),
+  isReasoningModel: vi.fn(() => true),
+  resolveReasoningEffort: vi.fn(() => 'low'),
 }));
 
 vi.mock('../src/services/ai/provider.js', () => ({

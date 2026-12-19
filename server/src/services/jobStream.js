@@ -13,6 +13,101 @@ import { logger } from '../logger.js';
 
 const jobStreams = new Map();
 
+function normalizeCardKey(card) {
+  return String(card?.front ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+function normalizeQuestionKey(q) {
+  return String(q?.prompt ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.,/#!$%^&*;:{}=\-_`~()?"']/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 120);
+}
+
+function normalizePracticeQuestionKey(q) {
+  return String(q?.question ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function isSelfStudyPracticeQuestion(q) {
+  return Boolean(
+    q &&
+      typeof q === 'object' &&
+      q.sectionKey === 'test-yourself' &&
+      typeof q.question === 'string' &&
+      typeof q.answer === 'string' &&
+      !('correctIndex' in q) &&
+      !('referenceAnswer' in q) &&
+      !('explanation' in q) &&
+      !('type' in q) &&
+      !('options' in q)
+  );
+}
+
+/**
+ * Strip quiz answer keys and pre-submission explanations before exposing a
+ * question over live SSE events, reconnect snapshots, or REST job payloads.
+ * Never mutates the caller's object.
+ */
+export function sanitizeQuizQuestionForClient(q) {
+  if (!q || typeof q !== 'object') return q;
+  const out = {};
+  if (q.id !== undefined) out.id = q.id;
+  if (q.idx !== undefined) out.idx = q.idx;
+  if (q.type !== undefined) out.type = q.type;
+  if (q.prompt !== undefined) out.prompt = q.prompt;
+  if (q.type === 'MCQ' && Array.isArray(q.options)) {
+    out.options = [...q.options];
+  }
+  return out;
+}
+
+function sanitizeQuestionForStream(q) {
+  if (isSelfStudyPracticeQuestion(q)) {
+    const out = {
+      question: q.question,
+      answer: q.answer,
+      sectionKey: 'test-yourself',
+    };
+    if (typeof q.idx === 'number') out.idx = q.idx;
+    return out;
+  }
+  return sanitizeQuizQuestionForClient(q);
+}
+
+/**
+ * Return a non-mutating copy of job progress safe for client responses and SSE
+ * payloads (strips quiz answer keys/explanations inside `progress.partials`).
+ */
+export function sanitizeProgressForStream(progress) {
+  if (!progress || typeof progress !== 'object') return progress;
+  const copy = { ...progress };
+  if (Array.isArray(progress.partials)) {
+    copy.partials = progress.partials.map((p) => {
+      if (!p || typeof p !== 'object') return p;
+      if (!Array.isArray(p.questions)) return { ...p };
+      return { ...p, questions: p.questions.map(sanitizeQuizQuestionForClient) };
+    });
+  }
+  return copy;
+}
+
+function safeWrite(stream, res, payload) {
+  if (!res || res.writableEnded || res.destroyed) {
+    stream?.subscribers?.delete(res);
+    return false;
+  }
+  try {
+    res.write(payload);
+    return true;
+  } catch (err) {
+    stream?.subscribers?.delete(res);
+    logger.warn('Failed writing SSE payload to subscriber', { error: err?.message });
+    return false;
+  }
+}
+
 function getOrCreateStream(jobId) {
   let stream = jobStreams.get(jobId);
   if (!stream) {
@@ -57,12 +152,30 @@ export function hydrateJobSnapshot(job) {
   const stream = getOrCreateStream(job.id);
   stream.snapshot.status = job.status ?? stream.snapshot.status;
   if (job.progress) {
-    stream.snapshot.progress = job.progress;
-    if (Array.isArray(job.progress.partials)) {
-      stream.snapshot.items = job.progress.partials.flatMap((p) => p.questions ?? p.cards ?? []);
+    const safeProgress = sanitizeProgressForStream(job.progress);
+    stream.snapshot.progress = safeProgress;
+    if (Array.isArray(safeProgress.partials)) {
+      for (const p of safeProgress.partials) {
+        if (Array.isArray(p?.questions)) {
+          for (const q of p.questions) {
+            if (!q || typeof q !== 'object') continue;
+            const qKey = normalizeQuestionKey(q);
+            const exists = qKey && stream.snapshot.items.some((item) => normalizeQuestionKey(item) === qKey);
+            if (!exists) stream.snapshot.items.push(q);
+          }
+        }
+        if (Array.isArray(p?.cards)) {
+          for (const c of p.cards) {
+            if (!c || typeof c !== 'object') continue;
+            const cKey = normalizeCardKey(c);
+            const exists = cKey && stream.snapshot.items.some((item) => normalizeCardKey(item) === cKey);
+            if (!exists) stream.snapshot.items.push(c);
+          }
+        }
+      }
     }
-    if (job.progress.batches && typeof job.progress.batches === 'object') {
-      stream.snapshot.batches = { ...stream.snapshot.batches, ...job.progress.batches };
+    if (safeProgress.batches && typeof safeProgress.batches === 'object') {
+      stream.snapshot.batches = { ...stream.snapshot.batches, ...safeProgress.batches };
     }
   }
   if (job.result) {
@@ -100,10 +213,22 @@ export function hydrateSummaryBatches(jobId, batchesMap = {}, totalBatches = nul
 export function publishJobEvent(jobId, eventType, data = {}) {
   const stream = getOrCreateStream(jobId);
 
-  // Update snapshot state
+  // Never allow late events to mutate or contradict a terminal job snapshot
+  if (
+    stream.snapshot.status === 'COMPLETED' ||
+    stream.snapshot.status === 'FAILED' ||
+    stream.snapshot.status === 'CANCELLED'
+  ) {
+    return;
+  }
+
+  let eventData = data;
+
+  // Update snapshot state (sanitizing quiz answers on every learner-facing event)
   if (eventType === 'job_progress') {
-    stream.snapshot.progress = { ...stream.snapshot.progress, ...data };
-    if (data.status) stream.snapshot.status = data.status;
+    eventData = sanitizeProgressForStream(data);
+    stream.snapshot.progress = { ...stream.snapshot.progress, ...eventData };
+    if (eventData.status) stream.snapshot.status = eventData.status;
   } else if (eventType === 'text_delta') {
     if (typeof data.text === 'string') {
       stream.snapshot.streamedText += data.text;
@@ -115,17 +240,27 @@ export function publishJobEvent(jobId, eventType, data = {}) {
     stream.snapshot.streamedText = '';
   } else if (eventType === 'card_completed') {
     if (data.card) {
-      const exists = stream.snapshot.items.some(
-        (c) => c.front === data.card.front && c.back === data.card.back
-      );
+      const cKey = normalizeCardKey(data.card);
+      const exists = cKey && stream.snapshot.items.some((c) => normalizeCardKey(c) === cKey);
       if (!exists) stream.snapshot.items.push(data.card);
     }
   } else if (eventType === 'question_completed') {
     if (data.question) {
-      const exists = stream.snapshot.items.some(
-        (q) => q.prompt === data.question.prompt
-      );
-      if (!exists) stream.snapshot.items.push(data.question);
+      const safeQuestion = sanitizeQuestionForStream(data.question);
+      eventData = { ...data, question: safeQuestion };
+      if (isSelfStudyPracticeQuestion(safeQuestion)) {
+        const pqKey = normalizePracticeQuestionKey(safeQuestion);
+        const exists = pqKey && stream.snapshot.items.some(
+          (q) => isSelfStudyPracticeQuestion(q) && normalizePracticeQuestionKey(q) === pqKey
+        );
+        if (!exists) stream.snapshot.items.push(safeQuestion);
+      } else {
+        const qKey = normalizeQuestionKey(safeQuestion);
+        const exists = qKey && stream.snapshot.items.some(
+          (q) => !isSelfStudyPracticeQuestion(q) && normalizeQuestionKey(q) === qKey
+        );
+        if (!exists) stream.snapshot.items.push(safeQuestion);
+      }
     }
   } else if (eventType === 'section_started') {
     if (data.key) {
@@ -154,6 +289,7 @@ export function publishJobEvent(jobId, eventType, data = {}) {
       if (existing) {
         existing.status = 'COMPLETED';
         existing.content = data.content;
+        existing.errorMessage = null;
       } else {
         stream.snapshot.sections.push({
           key: data.key,
@@ -161,6 +297,40 @@ export function publishJobEvent(jobId, eventType, data = {}) {
           idx: data.idx,
           status: 'COMPLETED',
           content: data.content,
+          errorMessage: null,
+        });
+      }
+    }
+  } else if (eventType === 'section_failed') {
+    if (data.key) {
+      if (stream.snapshot.activeSection === data.key) {
+        stream.snapshot.activeSection = null;
+        stream.snapshot.streamedText = '';
+      }
+      const existing = stream.snapshot.sections.find((s) => s.key === data.key);
+      // Never overwrite an already-COMPLETED section with FAILED
+      if (existing?.status === 'COMPLETED') {
+        return;
+      }
+      const safeError = String(data.error ?? 'Section generation failed').slice(0, 300);
+      eventData = {
+        key: data.key,
+        title: data.title ?? existing?.title,
+        idx: data.idx ?? existing?.idx,
+        required: data.required ?? existing?.required ?? true,
+        error: safeError,
+      };
+      if (existing) {
+        existing.status = 'FAILED';
+        existing.errorMessage = safeError;
+      } else {
+        stream.snapshot.sections.push({
+          key: data.key,
+          title: eventData.title,
+          idx: eventData.idx,
+          status: 'FAILED',
+          content: null,
+          errorMessage: safeError,
         });
       }
     }
@@ -243,7 +413,7 @@ export function publishJobEvent(jobId, eventType, data = {}) {
   const eventRecord = {
     id: eventId,
     event: eventType,
-    data,
+    data: eventData,
     timestamp: Date.now(),
   };
 
@@ -253,14 +423,10 @@ export function publishJobEvent(jobId, eventType, data = {}) {
     stream.events.shift();
   }
 
-  // Deliver to all active subscribers
-  const payload = `id: ${eventId}\nevent: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of stream.subscribers) {
-    try {
-      res.write(payload);
-    } catch (err) {
-      logger.warn('Failed writing SSE payload to subscriber', { jobId, error: err.message });
-    }
+  // Deliver to all active subscribers (pruning closed/destroyed sockets)
+  const payload = `id: ${eventId}\nevent: ${eventType}\ndata: ${JSON.stringify(eventData)}\n\n`;
+  for (const res of [...stream.subscribers]) {
+    safeWrite(stream, res, payload);
   }
 
   // If terminal event, end subscribers and schedule cleanup
@@ -270,14 +436,17 @@ export function publishJobEvent(jobId, eventType, data = {}) {
     eventType === 'job_cancelled'
   ) {
     for (const res of stream.subscribers) {
-      try {
-        res.end();
-      } catch {}
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {}
+      }
     }
     stream.subscribers.clear();
     stream.cleanupTimer = setTimeout(() => {
       jobStreams.delete(jobId);
     }, 10 * 60 * 1000);
+    stream.cleanupTimer.unref?.();
   }
 }
 
@@ -299,10 +468,11 @@ export function registerJobSubscriber(jobId, res, req) {
 
   // Periodic heartbeat comment to keep proxies and browsers alive
   const heartbeatTimer = setInterval(() => {
-    try {
-      res.write(': heartbeat\n\n');
-    } catch {}
+    if (!safeWrite(stream, res, ': heartbeat\n\n')) {
+      clearInterval(heartbeatTimer);
+    }
   }, 15000);
+  heartbeatTimer.unref?.();
 
   // Check for reconnection cursor
   const rawCursor = req.headers['last-event-id'] || req.query?.cursor;
@@ -312,15 +482,23 @@ export function registerJobSubscriber(jobId, res, req) {
     // Replay missed events
     for (const ev of stream.events) {
       if (ev.id > cursor) {
-        res.write(`id: ${ev.id}\nevent: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`);
+        if (!safeWrite(stream, res, `id: ${ev.id}\nevent: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`)) {
+          clearInterval(heartbeatTimer);
+          return;
+        }
       }
     }
   } else {
     // Send full snapshot
     const snapshotId = stream.seq++;
-    res.write(
+    if (!safeWrite(
+      stream,
+      res,
       `id: ${snapshotId}\nevent: job_snapshot\ndata: ${JSON.stringify(stream.snapshot)}\n\n`
-    );
+    )) {
+      clearInterval(heartbeatTimer);
+      return;
+    }
   }
 
   // If already terminal, close subscriber immediately

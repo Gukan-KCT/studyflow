@@ -1,13 +1,14 @@
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
-import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget, effectiveProviderConcurrency } from './config.js';
+import { resolveAiConfig, effectiveMapCharLimit, calculateItemTokenBudget, effectiveProviderConcurrency, resolveReasoningEffort } from './config.js';
 import { AiProviderError, chatCompletion } from './provider.js';
 import { newOperationId } from '../usage.js';
 import { loadDocumentSource, assertGrounded } from '../documentSource.js';
 import { mapWithConcurrency } from './mapreduce.js';
-import { publishJobEvent } from '../jobStream.js';
+import { publishJobEvent, sanitizeQuizQuestionForClient } from '../jobStream.js';
 import { avoidList, topUp } from './topUp.js';
 import { QUIZ_COUNT } from './limits.js';
+import { createJsonItemStreamParser } from './streamJsonItems.js';
 
 export const MAX_QUIZ_PER_CALL = 6;
 export { QUIZ_COUNT };
@@ -312,12 +313,16 @@ export function planQuizTasks(optionsOrBatches, targetQuestionsArg, maxQuestions
   return tasks;
 }
 
+export function normalizeQuestionKey(q) {
+  return normalizeAnswerText(q?.prompt).slice(0, 120);
+}
+
 export function dedupeQuiz(questions) {
   const seen = new Set();
   const out = [];
   for (const q of questions) {
-    const key = normalizeAnswerText(q.prompt).slice(0, 120);
-    if (seen.has(key)) continue;
+    const key = normalizeQuestionKey(q);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(q);
   }
@@ -331,7 +336,7 @@ const labelChunks = (list, unit) => list
   .map((c) => (c.pageStart != null ? `[${unit} ${c.pageStart}${c.pageEnd > c.pageStart ? `-${c.pageEnd}` : ''}] ${c.content}` : c.content))
   .join('\n\n---\n\n');
 
-export async function generateQuiz({ userId, documentId, questionCount = QUIZ_COUNT.default, title, onProgress, signal, jobId, explicitCfg }) {
+export async function generateQuiz({ userId, documentId, questionCount = QUIZ_COUNT.default, title, onProgress, onCheckpoint, signal, jobId, explicitCfg }) {
   if (signal?.aborted) throw new Error('Generation cancelled by user');
 
   const jobStart = Date.now();
@@ -373,12 +378,209 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
 
   let completed = 0;
   let lastTaskError = null;
-  const activePartials = [...existingPartials];
+  const activePartials = existingPartials.map((p) => ({
+    ...p,
+    questions: Array.isArray(p?.questions) ? [...p.questions] : [],
+  }));
+  // Cross-batch, checkpoint, and top-up deduplication + strict target cap.
+  const seenQuestionKeys = new Set();
+  let persistedQuestionCount = 0;
+  for (const p of activePartials) {
+    for (const q of p.questions) {
+      const k = normalizeQuestionKey(q);
+      if (k && !seenQuestionKeys.has(k)) {
+        seenQuestionKeys.add(k);
+        persistedQuestionCount += 1;
+      }
+    }
+  }
+
+  // Serialized strict checkpoint persistence chain: validates grounding,
+  // confirms durable DB write (via `onCheckpoint` when provided, or awaited
+  // `onProgress`), rechecks cancellation, and ONLY THEN emits sanitized
+  // `question_completed`. Never swallows persistence errors.
+  let checkpointChain = Promise.resolve();
+  let checkpointError = null;
+  const ensurePartialBucket = (taskIdx) => {
+    let bucket = activePartials.find((p) => p.taskIdx === taskIdx);
+    if (!bucket) {
+      bucket = { taskIdx, questions: [] };
+      activePartials.push(bucket);
+    }
+    return bucket;
+  };
+
+  const persistQuestionCheckpoint = onCheckpoint || onProgress;
+
+  const isQuestionGrounded = (q, rawPrefix = '') => {
+    try {
+      if (rawPrefix) assertGrounded(rawPrefix, 'quiz generation');
+      const parts = [
+        q.prompt,
+        ...(Array.isArray(q.options) ? q.options : []),
+        q.referenceAnswer ?? '',
+        q.explanation ?? '',
+      ].join('\n');
+      assertGrounded(parts, 'quiz generation');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const persistAndEmitQuestion = (taskIdx, rawQ, activeSignal, rawPrefix = '') => {
+    if (activeSignal?.aborted || checkpointError) return false;
+    const parsed = SingleQuestionSchema.safeParse(rawQ);
+    if (!parsed.success) return false;
+    const validQ = parsed.data;
+    if (!isQuestionGrounded(validQ, rawPrefix)) return false;
+    const key = normalizeQuestionKey(validQ);
+    if (!key || seenQuestionKeys.has(key) || persistedQuestionCount >= target) return false;
+
+    // Reserve synchronously so concurrent batches/chunks can never exceed `target`
+    // or emit duplicate questions.
+    seenQuestionKeys.add(key);
+    const qIdx = persistedQuestionCount;
+    persistedQuestionCount += 1;
+    const bucket = ensurePartialBucket(taskIdx);
+    bucket.questions.push(validQ);
+
+    const committedCount = persistedQuestionCount;
+    const snapshotPartials = activePartials.map((p) => ({ ...p, questions: [...p.questions] }));
+    const pct = Math.min(88, 10 + Math.round((committedCount / target) * 78));
+    const stageText = `Generating quiz questions (${committedCount} of ${target} questions)`;
+    const safeQuestion = sanitizeQuizQuestionForClient({ ...validQ, idx: qIdx });
+
+    checkpointChain = checkpointChain.then(async () => {
+      if (activeSignal?.aborted || checkpointError) {
+        seenQuestionKeys.delete(key);
+        const idx = bucket.questions.indexOf(validQ);
+        if (idx !== -1) bucket.questions.splice(idx, 1);
+        persistedQuestionCount = Math.max(0, persistedQuestionCount - 1);
+        return;
+      }
+      try {
+        await persistQuestionCheckpoint?.({
+          stage: stageText,
+          done: completed,
+          total: tasks.length,
+          questionsDone: committedCount,
+          questionsTotal: target,
+          percent: pct,
+          partials: snapshotPartials,
+        });
+      } catch (err) {
+        seenQuestionKeys.delete(key);
+        const idx = bucket.questions.indexOf(validQ);
+        if (idx !== -1) bucket.questions.splice(idx, 1);
+        persistedQuestionCount = Math.max(0, persistedQuestionCount - 1);
+        checkpointError = err;
+        return;
+      }
+      if (activeSignal?.aborted || checkpointError) return;
+      if (jobId) {
+        publishJobEvent(jobId, 'question_completed', {
+          question: safeQuestion,
+          total: target,
+        });
+      }
+    });
+    return true;
+  };
+
+  const runStreamingQuestionCall = async ({
+    taskIdx,
+    system,
+    userContent,
+    plannedCount,
+    temperature,
+    activeSignal,
+  }) => {
+    if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
+
+    const tokenBudget = calculateItemTokenBudget({
+      feature: 'quiz',
+      itemCount: plannedCount,
+      provider: cfg.provider,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      cfg,
+    });
+    const reasoningEffort = resolveReasoningEffort(cfg);
+    const streamedItems = [];
+    let sawDelta = false;
+    let rawStreamText = '';
+
+    const parser = createJsonItemStreamParser({
+      arrayKey: 'questions',
+      validate: (obj) => SingleQuestionSchema.safeParse(obj),
+      onItem: (validQ) => {
+        if (activeSignal?.aborted || checkpointError) return;
+        if (!isQuestionGrounded(validQ, rawStreamText)) return;
+        streamedItems.push(validQ);
+        persistAndEmitQuestion(taskIdx, validQ, activeSignal, rawStreamText);
+      },
+    });
+
+    const completionRes = await chatCompletion({
+      ...cfg,
+      system,
+      messages: [{ role: 'user', content: userContent }],
+      maxTokens: tokenBudget,
+      temperature,
+      json: true,
+      meta,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      signal: activeSignal,
+      onDelta: (delta) => {
+        if (activeSignal?.aborted || checkpointError || typeof delta !== 'string' || !delta) return;
+        sawDelta = true;
+        rawStreamText += delta;
+        parser.push(delta);
+      },
+    });
+
+    if (completionRes?.queueWaitMs) {
+      totalQueueWaitMs += completionRes.queueWaitMs;
+    }
+
+    assertGrounded(completionRes.text, 'quiz generation');
+
+    let validQuestions = [];
+    let isTruncated =
+      completionRes.finishReason === 'length' ||
+      completionRes.finishReason === 'MAX_TOKENS' ||
+      completionRes.finishReason === 'max_tokens';
+
+    if (sawDelta) {
+      const flushed = parser.flush();
+      if (flushed.truncated) isTruncated = true;
+      validQuestions = streamedItems;
+      if (validQuestions.length === 0 && completionRes.text) {
+        const rescued = parseOrRecoverQuiz(completionRes.text, completionRes.finishReason);
+        if (rescued.isTruncated) isTruncated = true;
+        for (const q of rescued) persistAndEmitQuestion(taskIdx, q, activeSignal, completionRes.text);
+        validQuestions = rescued.filter((q) => isQuestionGrounded(q, completionRes.text));
+      }
+    } else {
+      // Buffered / non-streaming provider fallback path
+      const parsed = parseOrRecoverQuiz(completionRes.text, completionRes.finishReason);
+      if (parsed.isTruncated) isTruncated = true;
+      for (const q of parsed) persistAndEmitQuestion(taskIdx, q, activeSignal, completionRes.text);
+      validQuestions = parsed.filter((q) => isQuestionGrounded(q, completionRes.text));
+    }
+
+    await checkpointChain;
+    if (checkpointError) throw checkpointError;
+    return { validQuestions, isTruncated, finishReason: completionRes.finishReason };
+  };
+
   const providerConcurrency = effectiveProviderConcurrency(cfg);
   const concurrency = Math.min(2, providerConcurrency);
 
   const executionStart = Date.now();
   let totalQueueWaitMs = 0;
+  let anyTruncated = false;
 
   const taskOutputs = await mapWithConcurrency(
     tasks,
@@ -388,7 +590,7 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
       if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
 
       // Resumption check: reuse completed task without re-calling provider
-      const cached = activePartials.find((p) => p.taskIdx === task.taskIdx);
+      const cached = existingPartials.find((p) => p.taskIdx === task.taskIdx);
       if (cached && Array.isArray(cached.questions) && cached.questions.length > 0) {
         completed += 1;
         timing.batches.push({
@@ -403,6 +605,8 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
           stage: `Generating quiz questions (${completed} of ${tasks.length} sections — reused checkpoint)`,
           done: completed,
           total: tasks.length,
+          questionsDone: persistedQuestionCount,
+          questionsTotal: target,
           percent: Math.min(85, 10 + Math.round((completed / tasks.length) * 75)),
           partials: activePartials,
         });
@@ -421,51 +625,21 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
       async function runTask(plannedCount, depth = 0) {
         if (activeSignal?.aborted) throw new Error('Generation cancelled by user');
 
-        const tokenBudget = calculateItemTokenBudget({
-          feature: 'quiz',
-          itemCount: plannedCount,
-          provider: cfg.provider,
-          baseUrl: cfg.baseUrl,
-          model: cfg.model,
-        });
-
-        const completionRes = await chatCompletion({
-          ...cfg,
+        const { validQuestions, isTruncated } = await runStreamingQuestionCall({
+          taskIdx: task.taskIdx,
           system:
             'You are an expert exam writer. Use only the provided content. ' +
             'Always reply with a single valid JSON object.',
-          messages: [
-            {
-              role: 'user',
-              content: `${GENERATION_INSTRUCTION}\n${exactly(plannedCount)}\n\n<content>\n${labeled}\n</content>`,
-            },
-          ],
-          maxTokens: tokenBudget,
+          userContent: `${GENERATION_INSTRUCTION}\n${exactly(plannedCount)}\n\n<content>\n${labeled}\n</content>`,
+          plannedCount,
           temperature: 0.5,
-          json: true,
-          meta,
-          reasoningEffort: 'low',
-          signal: activeSignal,
+          activeSignal,
         });
 
-        if (completionRes?.queueWaitMs) {
-          totalQueueWaitMs += completionRes.queueWaitMs;
-        }
-
-        assertGrounded(completionRes.text, 'quiz generation');
-
-        const validQuestions = parseOrRecoverQuiz(
-          completionRes.text,
-          completionRes.finishReason
-        );
-        const isTruncated =
-          Boolean(validQuestions.isTruncated) ||
-          completionRes.finishReason === 'length' ||
-          completionRes.finishReason === 'MAX_TOKENS' ||
-          completionRes.finishReason === 'max_tokens';
+        if (isTruncated) anyTruncated = true;
 
         // Adaptive recovery: if response was truncated and produced fewer items than planned,
-        // do not treat as complete success. Sub-split remaining items within bounded policy.
+        // sub-split ONLY the remaining items; `seenQuestionKeys` prevents duplicates.
         if (isTruncated && validQuestions.length < plannedCount && depth < 2) {
           const needed = plannedCount - validQuestions.length;
           try {
@@ -490,33 +664,20 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
           count: resultQuestions.length,
         });
 
-        activePartials.push({ taskIdx: task.taskIdx, questions: resultQuestions });
-
-        if (jobId) {
-          for (const q of resultQuestions) {
-            publishJobEvent(jobId, 'question_completed', {
-              question: {
-                type: q.type,
-                prompt: q.prompt,
-                options: q.type === 'MCQ' ? q.options : undefined,
-                explanation: q.explanation || undefined,
-              },
-              total: target,
-            });
-          }
-        }
-
         onProgress?.({
           stage: `Generating quiz questions (${completed} of ${tasks.length} sections)`,
           done: completed,
           total: tasks.length,
+          questionsDone: persistedQuestionCount,
+          questionsTotal: target,
+          truncated: anyTruncated,
           percent: Math.min(85, 10 + Math.round((completed / tasks.length) * 75)),
           partials: activePartials,
         });
 
         return resultQuestions;
       } catch (err) {
-        if (activeSignal?.aborted || err?.kind === 'auth' || err?.kind === 'cancelled') {
+        if (checkpointError || err === checkpointError || activeSignal?.aborted || err?.kind === 'auth' || err?.kind === 'cancelled') {
           throw err;
         }
         lastTaskError = err;
@@ -527,13 +688,12 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
     { signal }
   );
 
-  // The student asked for `target`: top up a shortfall (a failed call, duplicates, a short reply)
-  // with a few bounded calls over other parts of the document, never by repeating questions
+  // Top up any shortfall using the EXACT SAME incremental parser, dedupe set,
+  // checkpoint persistence, and sanitized `question_completed` pathway.
   let topUpRound = 0;
   const topped = await topUp({
     have: dedupeQuiz(taskOutputs.flat()),
     target,
-    // No bigger per call than the planned calls, so no bigger token budget either
     perCall: Math.min(MAX_QUIZ_PER_CALL, Math.max(1, ...tasks.map((t) => t.plannedCount))),
     signal,
     dedupe: dedupeQuiz,
@@ -541,24 +701,20 @@ export async function generateQuiz({ userId, documentId, questionCount = QUIZ_CO
       onProgress?.({ stage: `Writing ${count} more question${count === 1 ? '' : 's'} to reach ${target}`, percent: 86 });
       const shift = Math.floor((chunks.length * (++topUpRound)) / 3) % Math.max(1, chunks.length);
       const rotated = [...chunks.slice(shift), ...chunks.slice(0, shift)];
-      const res = await chatCompletion({
-        ...cfg,
+      const { validQuestions, isTruncated } = await runStreamingQuestionCall({
+        taskIdx: tasks.length + topUpRound,
         system: 'You are an expert exam writer. Use only the provided content. Always reply with a single valid JSON object.',
-        messages: [{
-          role: 'user',
-          content: `${GENERATION_INSTRUCTION}\n${exactly(count)} They must be NEW: do not repeat or rephrase any of these existing questions:\n${avoidList(pool.map((q) => q.prompt))}\n\n<content>\n${labelChunks(sampleContextChunks(rotated, maxBatchChars), unit)}\n</content>`,
-        }],
-        maxTokens: calculateItemTokenBudget({ feature: 'quiz', itemCount: count, provider: cfg.provider, baseUrl: cfg.baseUrl, model: cfg.model }),
+        userContent: `${GENERATION_INSTRUCTION}\n${exactly(count)} They must be NEW: do not repeat or rephrase any of these existing questions:\n${avoidList(pool.map((q) => q.prompt))}\n\n<content>\n${labelChunks(sampleContextChunks(rotated, maxBatchChars), unit)}\n</content>`,
+        plannedCount: count,
         temperature: 0.7,
-        json: true,
-        meta,
-        reasoningEffort: 'low',
-        signal,
+        activeSignal: signal,
       });
-      assertGrounded(res.text, 'quiz generation');
-      return parseOrRecoverQuiz(res.text, res.finishReason);
+      if (isTruncated) anyTruncated = true;
+      return validQuestions;
     },
   });
+  await checkpointChain;
+  if (checkpointError) throw checkpointError;
   const pooled = topped.items;
 
   if (signal?.aborted) throw new Error('Generation cancelled by user');
@@ -629,7 +785,7 @@ export async function gradeShortAnswer({ userId, prompt, referenceAnswer, given 
     temperature: 0.1,
     json: true,
     meta,
-    reasoningEffort: 'low',
+    ...(resolveReasoningEffort(cfg) ? { reasoningEffort: resolveReasoningEffort(cfg) } : {}),
   });
   try {
     return GradeSchema.parse(parseModelJson(text));
