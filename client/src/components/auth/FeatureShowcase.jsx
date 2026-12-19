@@ -5,7 +5,7 @@ import {
   Check,
   FileStack,
   HelpCircle,
-  KeyRound,
+
   Layers,
   MessagesSquare,
   NotebookPen,
@@ -202,21 +202,6 @@ export default function FeatureShowcase() {
       </div>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {FEATURES.map((f, i) => <FeatureCard key={f.title} feature={f} index={i} />)}
-      </div>
-
-      <div className={`sf-reveal ${shown ? 'is-in' : ''} mt-6 flex flex-col items-center justify-between gap-3 rounded-2xl border border-white/10 bg-gradient-to-r from-indigo-500/10 via-transparent to-[#b5d77a]/10 px-5 py-4 sm:flex-row`}>
-        <div className="flex items-center gap-3">
-          <span className="grid size-9 place-items-center rounded-xl bg-white/10 text-white"><KeyRound aria-hidden className="size-4" /></span>
-          <div>
-            <p className="text-sm font-semibold text-white">Bring your own AI</p>
-            <p className="text-xs text-slate-400">Your keys are encrypted on the server — never shown in the browser.</p>
-          </div>
-        </div>
-        <ul className="flex flex-wrap justify-center gap-2 text-[11px] font-medium text-slate-300">
-          {['OpenAI', 'Gemini', 'Groq', 'Anthropic', 'OpenRouter', 'Local models'].map((p) => (
-            <li key={p} className="rounded-full border border-white/10 bg-white/5 px-2.5 py-1">{p}</li>
-          ))}
-        </ul>
       </div>
     </section>
   );

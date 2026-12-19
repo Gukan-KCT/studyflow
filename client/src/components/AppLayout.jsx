@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import {
-  LayoutDashboard, LibraryBig, GraduationCap, ChartLine, Gauge, Settings, LogOut, Menu, X, Sparkles, Sprout,
+  LayoutDashboard, LibraryBig, GraduationCap, ChartLine, Gauge, Settings, LogOut, Menu, X, Sprout,
 } from 'lucide-react';
 import { useAuth } from '../auth.jsx';
 import { ErrorBoundary } from './ui.jsx';
@@ -120,11 +120,6 @@ export default function AppLayout() {
           >
             <Menu aria-hidden className="size-5" />
           </button>
-          <div className="flex items-center gap-2 text-sm text-slate-400">
-            <Sparkles aria-hidden className="size-4 text-indigo-400" />
-            <span className="hidden sm:inline">Learn faster with AI-generated summaries, flashcards & quizzes</span>
-            <span className="sm:hidden">AI study workspace</span>
-          </div>
         </header>
 
         <GenerationIndicator />

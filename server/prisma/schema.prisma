@@ -57,6 +57,9 @@ model User {
   updatedAt    DateTime @updatedAt
   // How far the first-run guide got, see services/onboarding.js. Null: never started.
   onboarding   Json?
+  // Set when the password is reset: sign-in sessions issued before it stop working.
+  passwordChangedAt DateTime?
+  passwordResets PasswordResetToken[]
 
   settings     Settings?
   subjects     Subject[]
@@ -964,3 +967,18 @@ model FocusSession {
   @@index([userId, status])
 }
 //
+
+/// A one-time "forgot password" link. Only the SHA-256 hash of the token is stored,
+/// so a copy of the database cannot be used to reset anyone's password.
+model PasswordResetToken {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime? // set the moment the link is used; a used link never works again
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}

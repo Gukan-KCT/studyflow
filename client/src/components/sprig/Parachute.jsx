@@ -4,7 +4,7 @@ import { PIXEL } from '../tree/Companion.jsx';
 /*
  * The corner companion's parachute, drawn in the same 32-pixel grid as the
  * character so its pixels match. Only Sprig.jsx's corner companion uses it,
- * after the student drags it up and lets go (flights.js). Sprig.jsx opens,
+ * on its flight round the screen after a drag (flights.js). Sprig.jsx opens,
  * folds and sways it every frame through `ref`; the character hangs from it
  * with both arms raised, holding the strings.
  */
