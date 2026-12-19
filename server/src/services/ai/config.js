@@ -128,7 +128,7 @@ export function isReasoningModel({ provider, model, baseUrl } = {}) {
   const m = String(model ?? '').toLowerCase();
   return (
     /darkbloom/i.test(url) ||
-    /ternary|bonsai|deepseek-r1|o1-|o3-|thinking/i.test(m)
+    /ternary|bonsai|deepseek-r1|o1-|o3-|thinking|gemma-4/i.test(m)
   );
 }
 

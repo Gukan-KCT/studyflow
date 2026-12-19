@@ -101,15 +101,45 @@ function describeNetworkFailure(err) {
   return null;
 }
 
+const PROVIDER_SECRET_PATTERNS = [
+  /AIza[0-9A-Za-z_-]{10,}/g, // Google API keys
+  /gsk_[0-9A-Za-z_-]{8,}/g, // Groq API keys
+  /sk-(?:ant-|proj-)?[0-9A-Za-z_-]{8,}/g, // OpenAI / Anthropic / gateway keys
+  /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, // credentials in URLs
+  /(x-goog-api-key[=:]\s*)[^\s"',;}]+/gi,
+  /(x-api-key[=:]\s*)[^\s"',;}]+/gi,
+  /(authorization[=:]\s*(?:Bearer\s+)?)[^\s"',;}]+/gi,
+  /(api[_-]?key[=:]\s*)[^\s"',;}]+/gi,
+  /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+];
+
+/** Redact explicit API keys and common credential patterns from provider errors/logs. */
+export function scrubProviderSecrets(value, apiKey) {
+  let str = value == null ? '' : typeof value === 'string' ? value : String(value);
+  if (!str) return '';
+  if (typeof apiKey === 'string' && apiKey.length > 4) {
+    str = str.split(apiKey).join('***REDACTED***');
+  }
+  for (const re of PROVIDER_SECRET_PATTERNS) {
+    str = str.replace(re, (m, p1) => {
+      if (p1 && /^https?:\/\//i.test(p1)) return `${p1}***REDACTED***@`;
+      return p1 ? `${p1}***REDACTED***` : '***REDACTED***';
+    });
+  }
+  return str;
+}
+
 /** retryAfterMs carries the provider's Retry-After hint (429s) so long jobs pace themselves. */
-function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
+function normalizeProviderError(status, bodyText, provider, retryAfterSec, apiKey) {
   let detail = '';
   try {
     const parsed = JSON.parse(bodyText);
     detail = parsed?.error?.message ?? parsed?.message ?? '';
   } catch {
-    detail = bodyText.slice(0, 200);
+    detail = String(bodyText ?? '').slice(0, 200);
   }
+  detail = scrubProviderSecrets(detail, apiKey);
+  if (detail.length > 200) detail = detail.slice(0, 200);
   const retryAfterMs = Number.isFinite(Number(retryAfterSec)) ? Math.round(Number(retryAfterSec) * 1000) : undefined;
   if (status === 401 || status === 403) {
     return new AiProviderError(`Invalid ${provider} API key or insufficient permissions — check the key in Settings`, {
@@ -151,8 +181,34 @@ function normalizeProviderError(status, bodyText, provider, retryAfterSec) {
   );
 }
 
+/** Remove trailing slashes from a base URL's path without altering query/hash. */
+export function normalizeBaseUrl(baseUrl) {
+  const raw = String(baseUrl ?? '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    const path = parsed.pathname === '/' ? '' : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host}${path}${parsed.search}${parsed.hash}`;
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
+
+function buildEndpointUrl(baseUrl, defaultBaseUrl, endpointPath) {
+  const base = normalizeBaseUrl(baseUrl) || normalizeBaseUrl(defaultBaseUrl);
+  const suffix = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  try {
+    const parsed = new URL(base);
+    parsed.pathname = `${parsed.pathname.replace(/\/+$/, '')}${suffix}`;
+    return parsed.toString();
+  } catch {
+    return `${base.replace(/\/+$/, '')}${suffix}`;
+  }
+}
+
 async function fetchJson(url, options) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal, ...init } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal, apiKey, ...init } = options;
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -160,25 +216,31 @@ async function fetchJson(url, options) {
   // socket can ignore AbortController cancellation and hang forever. Racing
   // the whole request against timeout+5s guarantees the caller always gets a
   // rejection, even when the in-request abort never propagates.
-  return Promise.race([
-    fetchJsonInner(url, { timeoutMs, signal, ...init }),
-    new Promise((_, reject) =>
-      setTimeout(
-        () =>
-          reject(
-            new AiProviderError(
-              'The AI provider connection was terminated after the request deadline (the socket ignored cancellation)',
-              { status: 504, kind: 'timeout' }
-            )
-          ),
-        timeoutMs + 5_000
-      )
-    ),
-  ]);
+  let outerTimer = null;
+  try {
+    return await Promise.race([
+      fetchJsonInner(url, { timeoutMs, signal, apiKey, ...init }),
+      new Promise((_, reject) => {
+        outerTimer = setTimeout(
+          () =>
+            reject(
+              new AiProviderError(
+                'The AI provider connection was terminated after the request deadline (the socket ignored cancellation)',
+                { status: 504, kind: 'timeout' }
+              )
+            ),
+          timeoutMs + 5_000
+        );
+        outerTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (outerTimer) clearTimeout(outerTimer);
+  }
 }
 
 async function fetchJsonInner(url, options) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, ...init } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, apiKey, providerLabel, ...init } = options;
   if (userSignal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -196,7 +258,7 @@ async function fetchJsonInner(url, options) {
     const res = await fetch(url, { ...init, headers, signal: controller.signal });
     const text = await res.text();
     if (!res.ok) {
-      throw normalizeProviderError(res.status, text, init.providerLabel ?? 'AI provider', res.headers?.get?.('retry-after'));
+      throw normalizeProviderError(res.status, text, providerLabel ?? 'AI provider', res.headers?.get?.('retry-after'), apiKey);
     }
     return text ? JSON.parse(text) : {};
   } catch (err) {
@@ -213,11 +275,11 @@ async function fetchJsonInner(url, options) {
     const net = describeNetworkFailure(err);
     if (net) {
       throw new AiProviderError(
-        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${net.hint}`,
+        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${scrubProviderSecrets(net.hint, apiKey)}`,
         { status: 502, kind: 'network', transient: net.transient }
       );
     }
-    throw new AiProviderError(`Could not reach the AI provider: ${err.message}`, {
+    throw new AiProviderError(`Could not reach the AI provider: ${scrubProviderSecrets(err.message, apiKey)}`, {
       status: 502,
       kind: 'network',
     });
@@ -230,7 +292,7 @@ async function fetchJsonInner(url, options) {
 /** Map a @google/genai SDK failure to a normalized, actionable AiProviderError. */
 function normalizeGeminiError(err, apiKey) {
   // Never let the key (or its fragments) surface in an error message
-  const scrub = (msg) => String(msg ?? '').split(apiKey).join('***');
+  const scrub = (msg) => scrubProviderSecrets(msg, apiKey);
 
   // @google/genai ApiError exposes the HTTP status as `httpStatus` (also as
   // `code` on some transports); fetch-level failures have none.
@@ -725,13 +787,15 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
     }
     const requestId = newRequestId();
     const startedAt = Date.now();
-    const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+    const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+    const ai = new GoogleGenAI({ apiKey, ...(normalizedBaseUrl ? { httpOptions: { baseUrl: normalizedBaseUrl } } : {}) });
     const controller = new AbortController();
     const onSignalAbort = () => controller.abort();
     if (signal) {
       signal.addEventListener('abort', onSignalAbort, { once: true });
     }
 
+    let attemptUsage = null;
     try {
       // Single deadline: reject with the clear timeout reason FIRST, then
       // abort the socket (never a misleading "request was aborted").
@@ -770,6 +834,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
           );
       });
 
+      attemptUsage = extractUsage('gemini', response?.usageMetadata);
       const candidate = response?.candidates?.[0];
       if (!candidate || !response.text) {
         const reason = candidate?.finishReason ?? 'EMPTY_RESPONSE';
@@ -777,16 +842,17 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
           throw new AiProviderError('Gemini blocked this request for safety reasons — rephrase and try again', {
             status: 502,
             kind: 'provider',
+            transient: false,
           });
         }
         if (/MAX_TOKENS/i.test(String(reason))) {
           throw new AiProviderError(
             'Gemini spent its whole output-token budget without producing visible text ' +
               '(thinking models can do this with small limits) — raise the token limit or use a non-thinking model',
-            { status: 502, kind: 'provider' }
+            { status: 502, kind: 'provider', transient: false }
           );
         }
-        throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
+        throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider', transient: false });
       }
       await trackUsage({
         ...meta,
@@ -794,7 +860,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
-        usage: extractUsage('gemini', response?.usageMetadata),
+        usage: attemptUsage,
         attemptNo,
         batchChars: payloadSize,
       });
@@ -811,7 +877,19 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
       return res;
     } catch (rawErr) {
       if (signal?.aborted) {
-        throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+        const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+        await trackUsage({
+          ...meta,
+          provider: 'gemini',
+          model,
+          requestId,
+          latencyMs: Date.now() - startedAt,
+          usage: attemptUsage,
+          error: cancelErr,
+          attemptNo,
+          batchChars: payloadSize,
+        });
+        throw cancelErr;
       }
       // Normalize SDK/network errors so retries and telemetry see AiProviderError
       const err = rawErr instanceof AiProviderError ? rawErr : normalizeGeminiError(rawErr, apiKey);
@@ -821,6 +899,7 @@ async function geminiCompletion({ apiKey, model, baseUrl, messages, system, maxT
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
+        usage: attemptUsage,
         error: err,
         attemptNo,
         batchChars: payloadSize,
@@ -858,10 +937,12 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
     const requestId = newRequestId();
     const startedAt = Date.now();
     const anthropicMessages = formatAnthropicMultimodalMessages(normalizedMessages);
+    let attemptUsage = null;
     try {
-      const data = await fetchJson(`${baseUrl || 'https://api.anthropic.com'}/v1/messages`, {
+      const data = await fetchJson(buildEndpointUrl(baseUrl, 'https://api.anthropic.com', '/v1/messages'), {
         method: 'POST',
         providerLabel: 'Anthropic',
+        apiKey,
         timeoutMs,
         signal,
         headers: {
@@ -877,6 +958,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
           messages: anthropicMessages,
         }),
       });
+      attemptUsage = extractUsage(provider, data?.usage);
       const text = (data.content ?? [])
         .filter((block) => block.type === 'text')
         .map((block) => block.text)
@@ -887,7 +969,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
-        usage: extractUsage(provider, data?.usage),
+        usage: attemptUsage,
         attemptNo: 1,
         batchChars: payloadChars(normalizedMessages, system),
       });
@@ -909,6 +991,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
+        usage: attemptUsage,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
         attemptNo: 1,
         batchChars: payloadChars(normalizedMessages, system),
@@ -920,7 +1003,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   if (provider === 'ollama') {
     const requestId = newRequestId();
     const startedAt = Date.now();
-    const url = `${baseUrl || 'http://localhost:11434'}/api/chat`;
+    const url = buildEndpointUrl(baseUrl, 'http://localhost:11434', '/api/chat');
     const ollamaPayload = formatOllamaPayload({
       model,
       messages: normalizedMessages,
@@ -928,15 +1011,18 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
       temperature,
       maxTokens,
     });
+    let attemptUsage = null;
     try {
       const data = await fetchJson(url, {
         method: 'POST',
         providerLabel: 'Ollama',
+        apiKey,
         timeoutMs,
         signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(ollamaPayload),
       });
+      attemptUsage = extractUsage(provider, data);
       const text = data.message?.content ?? '';
       await trackUsage({
         ...meta,
@@ -944,7 +1030,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
-        usage: extractUsage(provider, data),
+        usage: attemptUsage,
         attemptNo: 1,
         batchChars: payloadChars(normalizedMessages, system),
       });
@@ -965,6 +1051,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         model,
         requestId,
         latencyMs: Date.now() - startedAt,
+        usage: attemptUsage,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
         attemptNo: 1,
         batchChars: payloadChars(normalizedMessages, system),
@@ -977,13 +1064,14 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
   // Groq's official API (https://api.groq.com/openai/v1) is OpenAI-compatible,
   // so the same client serves it — requests stay on the server.
   const label = provider === 'groq' ? 'Groq' : 'OpenAI-compatible provider';
-  const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
+  const url = buildEndpointUrl(baseUrl, PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai, '/chat/completions');
   const openAiMessages = formatOpenAiMultimodalMessages(normalizedMessages, system);
 
   const attempt = () =>
     fetchJson(url, {
       method: 'POST',
       providerLabel: label,
+      apiKey,
       timeoutMs,
       signal,
       headers: {
@@ -1014,23 +1102,26 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
     }
     const requestId = newRequestId();
     const attemptStarted = Date.now();
+    let attemptUsage = null;
     try {
       const data = await attempt();
+      attemptUsage = extractUsage(provider, data?.usage);
       const choice = data.choices?.[0];
       const text = choice?.message?.content ?? '';
       const finishReason = choice?.finish_reason;
 
       // Detect empty output and reasoning-token exhaustion (thinking models)
       if (!text.trim()) {
-        const usage = extractUsage(provider, data?.usage);
         const exhaustedReasoning =
           finishReason === 'length' ||
-          (usage?.reasoningTokens > 0 && usage?.outputTokens != null && usage.outputTokens <= usage.reasoningTokens);
+          (attemptUsage?.reasoningTokens > 0 &&
+            attemptUsage?.outputTokens != null &&
+            attemptUsage.outputTokens <= attemptUsage.reasoningTokens);
 
         if (exhaustedReasoning) {
           throw new AiProviderError(
             `${label} spent its output-token budget on reasoning without producing visible text — raise the token budget or reduce item count`,
-            { status: 502, kind: 'provider', transient: true }
+            { status: 502, kind: 'provider', transient: false }
           );
         }
         throw new AiProviderError(
@@ -1045,7 +1136,7 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
         model,
         requestId,
         latencyMs: Date.now() - attemptStarted,
-        usage: extractUsage(provider, data?.usage),
+        usage: attemptUsage,
         attemptNo,
         batchChars: payloadChars(normalizedMessages, system),
       });
@@ -1060,16 +1151,29 @@ async function executeNonStreaming({ provider, apiKey, model, baseUrl, messages,
       }
       return res;
     } catch (err) {
-      if (signal?.aborted) {
-        throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
-      }
       const elapsed = Date.now() - attemptStarted;
+      if (signal?.aborted) {
+        const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+        await trackUsage({
+          ...meta,
+          provider,
+          model,
+          requestId,
+          latencyMs: elapsed,
+          usage: attemptUsage,
+          error: cancelErr,
+          attemptNo,
+          batchChars: payloadChars(normalizedMessages, system),
+        });
+        throw cancelErr;
+      }
       await trackUsage({
         ...meta,
         provider,
         model,
         requestId,
         latencyMs: elapsed,
+        usage: attemptUsage,
         error: err instanceof AiProviderError ? err : { kind: 'network' },
         attemptNo,
         batchChars: payloadChars(normalizedMessages, system),
@@ -1156,7 +1260,7 @@ export async function parseSseStream(body, { onEvent, signal }) {
  * Underlying fetch with streaming response body and active deadline reset.
  */
 async function fetchStream(url, options) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, providerLabel = 'AI provider', ...init } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: userSignal, providerLabel = 'AI provider', apiKey, ...init } = options;
   if (userSignal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
@@ -1183,7 +1287,7 @@ async function fetchStream(url, options) {
     const res = await fetch(url, { ...init, headers, signal: controller.signal });
     if (!res.ok) {
       const text = await res.text();
-      throw normalizeProviderError(res.status, text, providerLabel, res.headers?.get?.('retry-after'));
+      throw normalizeProviderError(res.status, text, providerLabel, res.headers?.get?.('retry-after'), apiKey);
     }
 
     return {
@@ -1211,11 +1315,11 @@ async function fetchStream(url, options) {
     const net = describeNetworkFailure(err);
     if (net) {
       throw new AiProviderError(
-        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${net.hint}`,
+        `Could not reach the AI provider${net.code ? ` (${net.code})` : ''}: ${scrubProviderSecrets(net.hint, apiKey)}`,
         { status: 502, kind: 'network', transient: net.transient }
       );
     }
-    throw new AiProviderError(`Could not reach the AI provider: ${err.message}`, {
+    throw new AiProviderError(`Could not reach the AI provider: ${scrubProviderSecrets(err.message, apiKey)}`, {
       status: 502,
       kind: 'network',
     });
@@ -1238,6 +1342,7 @@ async function geminiStreamCompletion({
   onDelta,
   onStart,
   onUsage,
+  onBeforeFinalize,
 }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
@@ -1249,7 +1354,8 @@ async function geminiStreamCompletion({
 
   const requestId = newRequestId();
   const startedAt = Date.now();
-  const ai = new GoogleGenAI({ apiKey, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+  const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+  const ai = new GoogleGenAI({ apiKey, ...(normalizedBaseUrl ? { httpOptions: { baseUrl: normalizedBaseUrl } } : {}) });
   const controller = new AbortController();
   const onSignalAbort = () => controller.abort();
   if (signal) {
@@ -1349,12 +1455,15 @@ async function geminiStreamCompletion({
       throw new AiProviderError('Gemini returned an empty response — try again', { status: 502, kind: 'provider' });
     }
 
+    const latencyMs = Date.now() - startedAt;
+    onBeforeFinalize?.({ text: accumulatedText, model, finishReason, ttftMs, usage, queueWaitMs: meta?.queueWaitMs ?? 0, latencyMs });
     await trackUsage({
       ...meta,
       provider: 'gemini',
       model,
       requestId,
-      latencyMs: Date.now() - startedAt,
+      ttftMs,
+      latencyMs,
       usage,
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1372,7 +1481,20 @@ async function geminiStreamCompletion({
     return res;
   } catch (rawErr) {
     if (signal?.aborted) {
-      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      await trackUsage({
+        ...meta,
+        provider: 'gemini',
+        model,
+        requestId,
+        ttftMs,
+        latencyMs: Date.now() - startedAt,
+        usage,
+        error: cancelErr,
+        attemptNo: 1,
+        batchChars: payloadSize,
+      });
+      throw cancelErr;
     }
     const err = rawErr instanceof AiProviderError ? rawErr : normalizeGeminiError(rawErr, apiKey);
     await trackUsage({
@@ -1380,7 +1502,9 @@ async function geminiStreamCompletion({
       provider: 'gemini',
       model,
       requestId,
+      ttftMs,
       latencyMs: Date.now() - startedAt,
+      usage,
       error: err,
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1407,11 +1531,12 @@ async function streamAnthropic({
   onDelta,
   onStart,
   onUsage,
+  onBeforeFinalize,
 }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
-  const url = `${baseUrl || 'https://api.anthropic.com'}/v1/messages`;
+  const url = buildEndpointUrl(baseUrl, 'https://api.anthropic.com', '/v1/messages');
   const requestId = newRequestId();
   const startedAt = Date.now();
   const normalizedMessages = normalizeMultimodalMessages(messages);
@@ -1421,6 +1546,7 @@ async function streamAnthropic({
   const streamRes = await fetchStream(url, {
     method: 'POST',
     providerLabel: 'Anthropic',
+    apiKey,
     timeoutMs,
     signal,
     headers: {
@@ -1474,7 +1600,7 @@ async function streamAnthropic({
               onUsage?.(extractUsage('anthropic', rawUsage));
             }
           } else if (event === 'error') {
-            throw normalizeProviderError(502, JSON.stringify(parsed), 'Anthropic');
+            throw normalizeProviderError(502, JSON.stringify(parsed), 'Anthropic', undefined, apiKey);
           }
         } catch (e) {
           if (e instanceof AiProviderError) throw e;
@@ -1487,12 +1613,15 @@ async function streamAnthropic({
     }
 
     const usage = extractUsage('anthropic', rawUsage);
+    const latencyMs = Date.now() - startedAt;
+    onBeforeFinalize?.({ text: accumulatedText, model: responseModel, finishReason, ttftMs, usage, queueWaitMs: meta?.queueWaitMs ?? 0, latencyMs });
     await trackUsage({
       ...meta,
       provider: 'anthropic',
       model,
       requestId,
-      latencyMs: Date.now() - startedAt,
+      ttftMs,
+      latencyMs,
       usage,
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1510,14 +1639,29 @@ async function streamAnthropic({
     return res;
   } catch (err) {
     if (signal?.aborted) {
-      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      await trackUsage({
+        ...meta,
+        provider: 'anthropic',
+        model,
+        requestId,
+        ttftMs,
+        latencyMs: Date.now() - startedAt,
+        usage: rawUsage.input_tokens || rawUsage.output_tokens ? extractUsage('anthropic', rawUsage) : null,
+        error: cancelErr,
+        attemptNo: 1,
+        batchChars: payloadSize,
+      });
+      throw cancelErr;
     }
     await trackUsage({
       ...meta,
       provider: 'anthropic',
       model,
       requestId,
+      ttftMs,
       latencyMs: Date.now() - startedAt,
+      usage: rawUsage.input_tokens || rawUsage.output_tokens ? extractUsage('anthropic', rawUsage) : null,
       error: err instanceof AiProviderError ? err : { kind: 'network' },
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1546,12 +1690,13 @@ async function streamOpenAiStyle({
   onDelta,
   onStart,
   onUsage,
+  onBeforeFinalize,
 }) {
   if (signal?.aborted) {
     throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
   }
   const label = provider === 'groq' ? 'Groq' : 'OpenAI-compatible provider';
-  const url = `${baseUrl || PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai}/chat/completions`;
+  const url = buildEndpointUrl(baseUrl, PROVIDER_DEFAULT_BASE_URLS[provider] || PROVIDER_DEFAULT_BASE_URLS.openai, '/chat/completions');
   const requestId = newRequestId();
   const startedAt = Date.now();
   const normalizedMessages = normalizeMultimodalMessages(messages);
@@ -1561,6 +1706,7 @@ async function streamOpenAiStyle({
   const streamRes = await fetchStream(url, {
     method: 'POST',
     providerLabel: label,
+    apiKey,
     timeoutMs,
     signal,
     headers: {
@@ -1625,19 +1771,22 @@ async function streamOpenAiStyle({
       if (exhaustedReasoning) {
         throw new AiProviderError(
           `${label} spent its output-token budget on reasoning without producing visible text — raise the token budget or reduce item count`,
-          { status: 502, kind: 'provider', transient: true }
+          { status: 502, kind: 'provider', transient: false }
         );
       }
       throw new AiProviderError(`${label} returned an empty response — try again`, { status: 502, kind: 'provider', transient: true });
     }
 
     const usage = extractUsage(provider, rawUsage);
+    const latencyMs = Date.now() - startedAt;
+    onBeforeFinalize?.({ text: accumulatedText, model: responseModel, finishReason, ttftMs, usage, queueWaitMs: meta?.queueWaitMs ?? 0, latencyMs });
     await trackUsage({
       ...meta,
       provider,
       model,
       requestId,
-      latencyMs: Date.now() - startedAt,
+      ttftMs,
+      latencyMs,
       usage,
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1655,14 +1804,29 @@ async function streamOpenAiStyle({
     return res;
   } catch (err) {
     if (signal?.aborted) {
-      throw new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      await trackUsage({
+        ...meta,
+        provider,
+        model,
+        requestId,
+        ttftMs,
+        latencyMs: Date.now() - startedAt,
+        usage: extractUsage(provider, rawUsage),
+        error: cancelErr,
+        attemptNo: 1,
+        batchChars: payloadSize,
+      });
+      throw cancelErr;
     }
     await trackUsage({
       ...meta,
       provider,
       model,
       requestId,
+      ttftMs,
       latencyMs: Date.now() - startedAt,
+      usage: extractUsage(provider, rawUsage),
       error: err instanceof AiProviderError ? err : { kind: 'network' },
       attemptNo: 1,
       batchChars: payloadSize,
@@ -1700,6 +1864,7 @@ export async function streamCompletion(options) {
     onDelta,
     onStart,
     onUsage,
+    onBeforeFinalize,
   } = options ?? {};
 
   if (signal?.aborted) {
@@ -1711,18 +1876,18 @@ export async function streamCompletion(options) {
 
   if (provider === 'gemini') {
     return geminiStreamCompletion({
-      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal, onDelta, onStart, onUsage,
+      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, signal, onDelta, onStart, onUsage, onBeforeFinalize,
     });
   }
 
   if (provider === 'anthropic') {
     return streamAnthropic({
-      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, meta, signal, onDelta, onStart, onUsage,
+      apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, meta, signal, onDelta, onStart, onUsage, onBeforeFinalize,
     });
   }
 
   return streamOpenAiStyle({
-    provider, apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, reasoningEffort, signal, onDelta, onStart, onUsage,
+    provider, apiKey, model, baseUrl, messages, system, maxTokens, temperature, timeoutMs, json, meta, reasoningEffort, signal, onDelta, onStart, onUsage, onBeforeFinalize,
   });
 }
 
@@ -1734,20 +1899,51 @@ export async function streamCompletion(options) {
  * Gated through shared inference limiter to protect local GPUs from concurrency collapse.
  */
 export async function chatCompletion(options) {
-  const { release, queueWaitMs } = await defaultInferenceLimiter.acquire({
-    provider: options?.provider,
-    baseUrl: options?.baseUrl,
-    model: options?.model,
-    signal: options?.signal,
-    maxConcurrency: options?.maxConcurrency,
-  });
+  const acquireStartedAt = Date.now();
+  let slot;
+  try {
+    slot = await defaultInferenceLimiter.acquire({
+      provider: options?.provider,
+      baseUrl: options?.baseUrl,
+      model: options?.model,
+      isLocal: options?.isLocal,
+      priority: options?.priority,
+      signal: options?.signal,
+      maxConcurrency: options?.maxConcurrency,
+    });
+  } catch (err) {
+    if (err?.kind === 'cancelled') {
+      const cancelErr = new AiProviderError('Generation cancelled by user', { status: 499, kind: 'cancelled' });
+      await trackUsage({
+        ...options?.meta,
+        provider: options?.provider,
+        model: options?.model,
+        baseUrl: options?.baseUrl,
+        queueWaitMs: Date.now() - acquireStartedAt,
+        ttftMs: null,
+        latencyMs: 0,
+        usage: null,
+        error: cancelErr,
+        attemptNo: 1,
+        batchChars: payloadChars(options?.messages, options?.system),
+      });
+      throw cancelErr;
+    }
+    throw err;
+  }
+
+  const { release, queueWaitMs } = slot;
+  options?.onQueueReady?.({ queueWaitMs });
+  const optionsWithMeta = options?.meta
+    ? { ...options, meta: { ...options.meta, queueWaitMs, baseUrl: options?.baseUrl } }
+    : options;
 
   try {
     let result;
     if (options?.stream || options?.onDelta) {
-      result = await streamCompletion(options);
+      result = await streamCompletion(optionsWithMeta);
     } else {
-      result = await executeNonStreaming(options);
+      result = await executeNonStreaming(optionsWithMeta);
     }
     if (result && typeof result === 'object') {
       Object.defineProperty(result, 'queueWaitMs', {

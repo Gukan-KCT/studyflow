@@ -1,7 +1,17 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { config } from '../config.js';
 
 const skip = () => config.isTest;
+
+function envPositiveInt(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function userOrIpKey(req) {
+  if (req.user?.id) return `user:${req.user.id}`;
+  return ipKeyGenerator(req.ip ?? '127.0.0.1');
+}
 
 const base = {
   skip,
@@ -23,6 +33,31 @@ export const authLimiter = rateLimit({ ...base, windowMs: 15 * 60_000, limit: 20
 
 /** Expensive AI generation endpoints (summaries, flashcards, quizzes, chat). */
 export const aiLimiter = rateLimit({ ...base, windowMs: 15 * 60_000, limit: 60 });
+
+/**
+ * Per-user limiters for the Floating AI Personal Assistant chat.
+ * Keyed by authenticated userId so students behind shared campus/Wi-Fi NATs
+ * do not throttle each other, while still protecting against rapid client loops.
+ * Does not change `aiLimiter` for any other AI feature.
+ */
+export function createAssistantLimiters({
+  burstLimit = envPositiveInt('ASSISTANT_RATE_LIMIT_PER_MIN', 12),
+  windowLimit = envPositiveInt('ASSISTANT_RATE_LIMIT_PER_15M', 60),
+  skipFn = skip,
+} = {}) {
+  const shared = {
+    ...base,
+    skip: skipFn,
+    keyGenerator: userOrIpKey,
+    message: { error: { message: 'You are sending assistant messages too quickly. Please pause briefly and try again.' } },
+  };
+  return [
+    rateLimit({ ...shared, windowMs: 60_000, limit: burstLimit }),
+    rateLimit({ ...shared, windowMs: 15 * 60_000, limit: windowLimit }),
+  ];
+}
+
+export const assistantLimiter = createAssistantLimiters();
 
 /** File uploads. */
 export const uploadLimiter = rateLimit({ ...base, windowMs: 60 * 60_000, limit: 30 });

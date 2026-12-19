@@ -6,7 +6,7 @@ import { renderWithProviders, screen, waitFor, within } from './test/test-utils.
 import {
   clampOffset, dockSize, finishedTasks, isDrag, moodFor, pageKeyOf, pickOther, reactionsFor, suggestionsFor,
 } from './components/sprig/behavior.js';
-import { closeChat, getLive, openChat, resetStore, setFloating, tellSprig, useChat } from './components/sprig/store.js';
+import { adoptChatOwner, closeChat, getChat, getLive, openChat, resetStore, setFloating, tellSprig, useChat } from './components/sprig/store.js';
 import Companion from './components/tree/Companion.jsx';
 import AppLayout from './components/AppLayout.jsx';
 import { api } from './api.js';
@@ -367,5 +367,138 @@ describe('Sprig in the app', () => {
     open();
     expect(await screen.findByRole('button', { name: 'to tree' })).toBeInTheDocument();
     expect(screen.queryByTestId('sprig')).not.toBeInTheDocument();
+  });
+
+  it('clips oversized replies and enforces a total history char budget on outgoing requests', async () => {
+    const huge = 'H'.repeat(9000);
+    api.post.mockResolvedValueOnce({ reply: huge, links: [] }).mockResolvedValueOnce({ reply: 'Got it.', links: [] });
+    const { user } = open();
+    await screen.findByTestId('sprig');
+    click(sprite());
+    const box = await screen.findByLabelText('Message Pip');
+    await user.type(box, 'first{Enter}');
+    expect(await screen.findByText(huge)).toBeInTheDocument(); // full text stays visible
+    await user.type(box, 'second{Enter}');
+    expect(await screen.findByText('Got it.')).toBeInTheDocument();
+    const sentHistory = api.post.mock.calls[1][1].history;
+    expect(sentHistory[1].content).toHaveLength(4000);
+    expect(sentHistory[1].content.endsWith('…')).toBe(true);
+    expect(api.post.mock.calls[0][2].signal).toBeInstanceOf(AbortSignal);
+    expect(api.post.mock.calls[0][2].timeoutMs).toBe(130_000);
+  });
+
+  it('cancels an ongoing request and ignores stale late responses after cancel, logout, or account switch', async () => {
+    let resolveFirst;
+    let firstSignal;
+    api.post.mockImplementationOnce((_url, _body, opts) => {
+      firstSignal = opts.signal;
+      return new Promise((r) => { resolveFirst = r; });
+    });
+    const { user } = open();
+    await screen.findByTestId('sprig');
+    click(sprite());
+    const box = await screen.findByLabelText('Message Pip');
+    await user.type(box, 'cancel me{Enter}');
+    expect(screen.getByRole('status')).toHaveTextContent('Pip is looking that up');
+    await user.click(screen.getByRole('button', { name: 'Cancel request' }));
+    expect(firstSignal.aborted).toBe(true);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByText('cancel me')).not.toBeInTheDocument();
+    await act(async () => resolveFirst({ reply: 'LATE CANCELLED REPLY', links: [] }));
+    expect(screen.queryByText('LATE CANCELLED REPLY')).not.toBeInTheDocument();
+
+    // Account switch mid-flight: aborts u1 request and never writes u1 reply into u2 chat
+    let resolveU1;
+    let u1Signal;
+    api.post.mockImplementationOnce((_url, _body, opts) => {
+      u1Signal = opts.signal;
+      return new Promise((r) => { resolveU1 = r; });
+    });
+    await user.type(box, 'secret from u1{Enter}');
+    expect(u1Signal.aborted).toBe(false);
+    act(() => adoptChatOwner('u2'));
+    expect(u1Signal.aborted).toBe(true);
+    expect(getChat().owner).toBe('u2');
+    expect(getChat().messages).toEqual([]);
+    await act(async () => resolveU1({ reply: 'U1 PRIVATE REPLY', links: [] }));
+    expect(getChat().owner).toBe('u2');
+    expect(getChat().messages).toEqual([]);
+    expect(sessionStorage.getItem('studyflow-sprig-chat:u2')).toBeNull();
+
+    // Logout mid-flight: adoptChatOwner(null) aborts request and clears active state
+    act(() => { adoptChatOwner('u1'); openChat(); });
+    let resolveLogout;
+    let logoutSignal;
+    api.post.mockImplementationOnce((_url, _body, opts) => {
+      logoutSignal = opts.signal;
+      return new Promise((r) => { resolveLogout = r; });
+    });
+    await user.type(await screen.findByLabelText('Message Pip'), 'before logout{Enter}');
+    expect(logoutSignal.aborted).toBe(false);
+    act(() => adoptChatOwner(null));
+    expect(logoutSignal.aborted).toBe(true);
+    expect(getChat().owner).toBeNull();
+    expect(getChat().messages).toEqual([]);
+    await act(async () => resolveLogout({ reply: 'AFTER LOGOUT REPLY', links: [] }));
+    expect(getChat().messages).toEqual([]);
+  });
+
+  it('streams progressive deltas in one bubble, preserves partial output on Stop, and supports reset during streaming', async () => {
+    let emit;
+    let resolveStream;
+    let streamSignal;
+    api.stream = vi.fn((_url, _body, opts) => {
+      streamSignal = opts.signal;
+      emit = opts.onEvent;
+      return new Promise((r) => { resolveStream = r; });
+    });
+
+    try {
+      const { user } = open();
+      await screen.findByTestId('sprig');
+      click(sprite());
+      const box = await screen.findByLabelText('Message Pip');
+      await user.type(box, 'stream please{Enter}');
+      expect(screen.getByRole('status')).toHaveTextContent('Pip is looking that up');
+
+      act(() => emit({ event: 'delta', data: { delta: 'Hello ' } }));
+      expect(screen.getByRole('status')).toHaveTextContent('Streaming response');
+      expect(screen.getByText('Hello')).toBeInTheDocument();
+
+      act(() => emit({ event: 'delta', data: { delta: 'world!' } }));
+      expect(screen.getByText('Hello world!')).toBeInTheDocument();
+      // Only one user + one assistant bubble (no duplicates)
+      expect(getChat().messages).toHaveLength(2);
+
+      act(() => {
+        emit({ event: 'done', data: { reply: 'Hello world!', links: [{ label: 'Library', to: '/library' }] } });
+        resolveStream({ reply: 'Hello world!', links: [{ label: 'Library', to: '/library' }] });
+      });
+      const list = screen.getByTestId('sprig-chat-messages');
+      expect(await within(list).findByRole('link', { name: /Library/ })).toHaveAttribute('href', '/library');
+      expect(getChat().messages).toHaveLength(2);
+      expect(JSON.parse(sessionStorage.getItem('studyflow-sprig-chat:u1'))).toHaveLength(2);
+
+      // Stop mid-stream keeps partial streamed reply cleanly and aborts signal
+      await user.type(box, 'partial test{Enter}');
+      act(() => emit({ event: 'delta', data: { delta: 'Partial answer' } }));
+      await user.click(screen.getByRole('button', { name: 'Cancel request' }));
+      expect(streamSignal.aborted).toBe(true);
+      expect(screen.getByText('Partial answer')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      act(() => emit({ event: 'delta', data: { delta: ' STALE' } }));
+      expect(screen.queryByText(/STALE/)).not.toBeInTheDocument();
+
+      // Reset during streaming aborts and drops late chunks
+      await user.type(box, 'reset me{Enter}');
+      act(() => emit({ event: 'delta', data: { delta: 'Before reset' } }));
+      await user.click(screen.getByRole('button', { name: 'Start a new conversation' }));
+      expect(streamSignal.aborted).toBe(true);
+      expect(getChat().messages).toEqual([]);
+      act(() => emit({ event: 'delta', data: { delta: 'AFTER RESET' } }));
+      expect(getChat().messages).toEqual([]);
+    } finally {
+      delete api.stream;
+    }
   });
 });

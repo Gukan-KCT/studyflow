@@ -7,6 +7,7 @@ import {
 import { useAuth } from '../auth.jsx';
 import { ErrorBoundary } from './ui.jsx';
 import GenerationIndicator from './GenerationIndicator.jsx';
+import { adoptChatOwner } from './sprig/store.js';
 
 // The companion is an extra: loaded after the app, and never able to break it
 const Sprig = lazy(() => import('./sprig/Sprig.jsx'));
@@ -27,6 +28,7 @@ export default function AppLayout() {
 
   const handleLogout = async () => {
     await logout.mutateAsync();
+    adoptChatOwner(null);
     navigate('/login');
   };
 

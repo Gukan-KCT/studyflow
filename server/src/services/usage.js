@@ -86,26 +86,59 @@ export async function trackUsage(record) {
     reasoningTokens: null,
   };
 
+  const latencyMsValue = Math.max(0, Math.round(latencyMs ?? 0));
+  const requestIdValue = record.requestId ?? newRequestId();
+  const statusValue = error ? 'error' : 'success';
+  const errorKindValue = error?.kind ?? null;
+  const attemptNoValue = record.attemptNo ?? 1;
+  const queueWaitMsValue = record.queueWaitMs != null && Number.isFinite(Number(record.queueWaitMs))
+    ? Math.max(0, Math.round(Number(record.queueWaitMs)))
+    : null;
+  const ttftMsValue = record.ttftMs != null && Number.isFinite(Number(record.ttftMs))
+    ? Math.max(0, Math.round(Number(record.ttftMs)))
+    : null;
+
+  if (queueWaitMsValue != null || ttftMsValue != null || errorKindValue === 'cancelled') {
+    logger.info('ai inference telemetry', {
+      feature,
+      operationId,
+      requestId: requestIdValue,
+      provider,
+      model,
+      status: statusValue,
+      errorKind: errorKindValue,
+      queueWaitMs: queueWaitMsValue,
+      ttftMs: ttftMsValue,
+      latencyMs: latencyMsValue,
+      inputTokens: tokens.inputTokens,
+      outputTokens: tokens.outputTokens,
+      reasoningTokens: tokens.reasoningTokens,
+      attemptNo: attemptNoValue,
+    });
+  }
+
   try {
     await prisma.aiUsageLog.create({
       data: {
         userId,
         operationId,
-        requestId: record.requestId ?? newRequestId(),
+        requestId: requestIdValue,
         provider,
         model,
         feature,
-        status: error ? 'error' : 'success',
-        errorKind: error?.kind ?? null,
+        status: statusValue,
+        errorKind: errorKindValue,
         inputTokens: tokens.inputTokens,
         outputTokens: tokens.outputTokens,
         totalTokens: tokens.totalTokens,
         cachedTokens: tokens.cachedTokens,
         reasoningTokens: tokens.reasoningTokens,
         tokensEstimated: false, // provider-reported only; we never estimate
-        latencyMs: Math.max(0, Math.round(latencyMs ?? 0)),
-        costUsd: estimateCostUsd(provider, model, tokens),
-        attemptNo: record.attemptNo ?? 1,
+        latencyMs: latencyMsValue,
+        queueWaitMs: queueWaitMsValue,
+        ttftMs: ttftMsValue,
+        costUsd: estimateCostUsd(provider, model, tokens, { baseUrl: record.baseUrl }),
+        attemptNo: attemptNoValue,
         batchChars: record.batchChars ?? null,
       },
     });

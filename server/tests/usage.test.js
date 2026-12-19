@@ -11,6 +11,7 @@ vi.mock('../src/lib/prisma.js', () => ({
 const { extractUsage, trackUsage, newOperationId, newRequestId } = await import('../src/services/usage.js');
 const { estimateCostUsd, PRICING_META } = await import('../src/services/ai/pricing.js');
 const { prisma } = await import('../src/lib/prisma.js');
+const { logger } = await import('../src/logger.js');
 
 describe('extractUsage — provider-specific metadata', () => {
   it('parses OpenAI-style usage including cached and reasoning details', () => {
@@ -138,6 +139,50 @@ describe('trackUsage', () => {
     const op = newOperationId();
     expect(newRequestId()).not.toBe(newRequestId());
     expect(op).toBeTruthy();
+  });
+
+  it('keeps null queueWaitMs and ttftMs as null rather than coercing to 0 in telemetry logs', async () => {
+    const spy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      await trackUsage({
+        userId: 'u1',
+        feature: 'assistant',
+        operationId: 'op-null-ttft',
+        provider: 'openai-compatible',
+        model: 'm',
+        requestId: 'r-null-ttft',
+        latencyMs: 500,
+        queueWaitMs: null,
+        ttftMs: null,
+        error: { kind: 'cancelled' },
+      });
+      expect(spy).toHaveBeenCalledWith(
+        'ai inference telemetry',
+        expect.objectContaining({ queueWaitMs: null, ttftMs: null, errorKind: 'cancelled' })
+      );
+      const arg = prisma.aiUsageLog.create.mock.calls[0][0].data;
+      expect(arg.queueWaitMs).toBeNull();
+      expect(arg.ttftMs).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('persists numeric queueWaitMs and ttftMs columns into AiUsageLog', async () => {
+    await trackUsage({
+      userId: 'u1',
+      feature: 'assistant',
+      operationId: 'op-q-ttft',
+      provider: 'openai-compatible',
+      model: 'm',
+      requestId: 'r-q-ttft',
+      latencyMs: 1200,
+      queueWaitMs: 84.4,
+      ttftMs: 412.6,
+    });
+    const arg = prisma.aiUsageLog.create.mock.calls[0][0].data;
+    expect(arg.queueWaitMs).toBe(84);
+    expect(arg.ttftMs).toBe(413);
   });
 });
 //

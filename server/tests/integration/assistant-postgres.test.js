@@ -106,7 +106,8 @@ describe('Integration — the companion assistant', () => {
     // Only what the question needs, never another student's data, never the key
     expect(turn).not.toMatch(/Operating Systems|Documents in the Library/);
     expect(JSON.stringify(args.messages) + system).not.toMatch(/BOB SECRET|Bob Private|sk-never-in-a-prompt/);
-    expect(args).toMatchObject({ maxTokens: 8192, reasoningEffort: 'low', meta: { userId: users.ada.user.id, feature: 'assistant' } });
+    expect(args).toMatchObject({ maxTokens: 600, meta: { userId: users.ada.user.id, feature: 'assistant' } });
+    expect(args.reasoningEffort).toBeUndefined();
   });
 
   it('answers about documents, and links a document the reply names', async () => {
@@ -195,5 +196,208 @@ describe('Integration — the companion assistant', () => {
     expect(sent().messages).toHaveLength(11); // the last 10, then this question
     expect(sent().turn).toMatch(/\(UTC\)/);
     expect(ai.chatCompletion).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses reasoning options only for reasoning models and omits reasoningEffort on incompatible providers', async () => {
+    if (!ready) return;
+    ai.resolveAiConfig.mockResolvedValueOnce({
+      provider: 'openai-compatible',
+      model: 'ternary-bonsai-2-27b',
+      apiKey: 'sk-never-in-a-prompt-9999',
+      baseUrl: 'https://api.darkbloom.dev/v1',
+      isReasoning: true,
+    });
+    expect((await users.ada.chat({ message: 'hi' })).status).toBe(200);
+    expect(sent().args).toMatchObject({ maxTokens: 2048, reasoningEffort: 'low' });
+
+    ai.resolveAiConfig.mockResolvedValueOnce({
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      apiKey: 'AIzaTestSecret123456',
+      isReasoning: true,
+      reasoningEffort: 'medium',
+    });
+    expect((await users.ada.chat({ message: 'hi' })).status).toBe(200);
+    expect(sent().args.maxTokens).toBe(2048);
+    expect(sent().args.reasoningEffort).toBeUndefined();
+
+    ai.resolveAiConfig.mockResolvedValueOnce({
+      provider: 'openai-compatible',
+      model: 'google/gemma-4-31b-it',
+      apiKey: 'sk-never-in-a-prompt-9999',
+      baseUrl: 'https://router.requesty.ai/v1/',
+      isReasoning: false,
+    });
+    expect((await users.ada.chat({ message: 'hi' })).status).toBe(200);
+    expect(sent().args.maxTokens).toBe(2048);
+    expect(sent().args.reasoningEffort).toBeUndefined();
+  });
+
+  it('enforces a total history char budget while keeping follow-up continuity and accepts oversized history entries', async () => {
+    if (!ready) return;
+    const bulkyHistory = [
+      { role: 'user', content: 'What are my pending tasks? ' + 'x'.repeat(2500) },
+      { role: 'assistant', content: 'y'.repeat(2500) },
+      { role: 'user', content: 'Tell me more ' + 'z'.repeat(2500) },
+      { role: 'assistant', content: 'w'.repeat(2500) },
+      { role: 'user', content: 'Which one first?' },
+      { role: 'assistant', content: 'Finish OS lab report is overdue.' },
+    ];
+    const res = await users.ada.chat({ message: 'and its priority?', history: bulkyHistory });
+    expect(res.status).toBe(200);
+    const forwardedHistory = sent().messages.slice(0, -1);
+    const totalChars = forwardedHistory.reduce((sum, m) => sum + m.content.length, 0);
+    expect(totalChars).toBeLessThanOrEqual(8000);
+    expect(forwardedHistory[0].role).toBe('user');
+    expect(forwardedHistory.at(-1).content).toBe('Finish OS lab report is overdue.');
+
+    // Simulate an oversized assistant reply (>4000 chars) stored in session history
+    ai.chatCompletion.mockResolvedValueOnce({ text: 'R'.repeat(10_000) });
+    const first = await users.ada.chat({ message: 'long reply please' });
+    expect(first.status).toBe(200);
+    expect(first.body.reply).toHaveLength(10_000);
+
+    const followUp = await users.ada.chat({
+      message: 'summarise that briefly',
+      history: [
+        { role: 'user', content: 'long reply please' },
+        { role: 'assistant', content: first.body.reply },
+      ],
+    });
+    expect(followUp.status).toBe(200);
+    expect(sent().messages[1].content).toHaveLength(4000);
+    expect(sent().messages[1].content.endsWith('…')).toBe(true);
+  });
+
+  it('scrubs leaked API keys from provider errors and always releases the per-user lock', async () => {
+    if (!ready) return;
+    ai.chatCompletion.mockRejectedValueOnce(new Error('unexpected failure'));
+    expect((await users.ada.chat({ message: 'boom' })).status).toBe(500);
+    // Lock released via try/finally: next request succeeds
+    expect((await users.ada.chat({ message: 'recovered' })).status).toBe(200);
+
+    // Clear mock call count before asserting concurrent lock holds against a single call
+    ai.chatCompletion.mockClear();
+    let finish;
+    ai.chatCompletion.mockImplementationOnce(() => new Promise((r) => { finish = r; }));
+    const first = users.ada.chat({ message: 'first' }).then((r) => r);
+    await vi.waitFor(() => expect(ai.chatCompletion).toHaveBeenCalledTimes(1));
+    const dup = await users.ada.chat({ message: 'second' });
+    expect(dup.status).toBe(409);
+    finish({ text: 'First done.' });
+    expect((await first).status).toBe(200);
+    // After first finishes, lock is cleanly released
+    expect((await users.ada.chat({ message: 'after' })).status).toBe(200);
+
+    // Secret values never appear in error payloads
+    ai.chatCompletion.mockRejectedValueOnce(new AiProviderError('Rate limited for ***REDACTED***', { status: 429, kind: 'rate_limit' }));
+    const limited = await users.ada.chat({ message: 'limit check' });
+    expect(limited.status).toBe(429);
+    expect(JSON.stringify(limited.body)).not.toMatch(/sk-never-in-a-prompt-9999/);
+  });
+
+  it('reuses active aiConfig for usage/settings, omits completed tasks unless asked, and reflects live task updates on follow-ups', async () => {
+    if (!ready) return;
+    // Pending-only question skips Recently completed lines
+    const pendingRes = await users.ada.chat({ message: 'What are my pending tasks?', tz: 'UTC' });
+    expect(pendingRes.status).toBe(200);
+    expect(sent().turn).toMatch(/Tasks: 3 pending/);
+    expect(sent().turn).not.toMatch(/Recently completed:/);
+
+    // Asking about completed tasks includes Recently completed lines
+    const doneRes = await users.ada.chat({ message: 'Which tasks have I completed?', tz: 'UTC' });
+    expect(doneRes.status).toBe(200);
+    expect(sent().turn).toMatch(/Recently completed:/);
+    expect(sent().turn).toMatch(/Old essay/);
+
+    // Usage and Settings reuse active aiConfig instead of stale/empty Settings table
+    ai.resolveAiConfig.mockResolvedValueOnce({
+      provider: 'openai-compatible',
+      model: 'google/gemma-4-31b-it',
+      apiKey: 'sk-never-in-a-prompt-9999',
+      baseUrl: 'https://router.requesty.ai/v1',
+    });
+    const usageRes = await users.ada.chat({ message: 'How many tokens did I use today?', tz: 'UTC' });
+    expect(usageRes.status).toBe(200);
+    expect(usageRes.body.topics).toEqual(['usage']); // no false-positive 'tasks'
+    expect(sent().turn).toMatch(/AI provider: openai-compatible, model google\/gemma-4-31b-it/);
+    expect(sent().turn).not.toMatch(/Tasks:/);
+
+    // 3-turn follow-up reflects underlying DB change immediately
+    const taskToFinish = await db.studyTask.findFirst({ where: { userId: users.ada.user.id, title: 'Read chapter 4' } });
+    await db.studyTask.update({ where: { id: taskToFinish.id }, data: { status: 'COMPLETED', completedAt: new Date() } });
+    try {
+      const followRes = await users.ada.chat({
+        message: 'How hard is that one?',
+        history: [
+          { role: 'user', content: 'What are my pending tasks?' },
+          { role: 'assistant', content: 'You have 3 pending tasks.' },
+          { role: 'user', content: 'Which one should I finish first?' },
+          { role: 'assistant', content: 'Finish OS lab report.' },
+        ],
+        tz: 'UTC',
+      });
+      expect(followRes.status).toBe(200);
+      expect(followRes.body.topics).toEqual(['tasks']);
+      expect(sent().turn).toMatch(/Tasks: 2 pending/);
+      expect(sent().turn).toMatch(/2 completed in total/);
+    } finally {
+      await db.studyTask.update({ where: { id: taskToFinish.id }, data: { status: 'PENDING', completedAt: null } });
+    }
+  });
+
+  it('streams SSE events progressively with telemetry, passes priority=high, and handles mid-stream errors cleanly', async () => {
+    if (!ready) return;
+    ai.chatCompletion.mockImplementationOnce(async (opts) => {
+      expect(opts.priority).toBe('high');
+      expect(opts.stream).toBe(true);
+      opts.onQueueReady?.({ queueWaitMs: 12 });
+      opts.onStart?.({ ttftMs: 45, model: 'test-model' });
+      opts.onDelta?.('Hello ');
+      opts.onDelta?.('world! [ref](/documents/x)');
+      opts.onBeforeFinalize?.({
+        text: 'Hello world! [ref](/documents/x)',
+        model: 'test-model',
+        finishReason: 'stop',
+        ttftMs: 45,
+        latencyMs: 120,
+        queueWaitMs: 12,
+      });
+      return { text: 'Hello world! [ref](/documents/x)', model: 'test-model', ttftMs: 45, queueWaitMs: 12 };
+    });
+
+    const sseRes = await request(app)
+      .post('/api/assistant/chat')
+      .set('Cookie', `${COOKIE_NAME}=${issueSessionToken(users.ada.user)}`)
+      .set('Accept', 'text/event-stream')
+      .send({ message: 'hi there', stream: true });
+
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers['content-type']).toMatch(/text\/event-stream/);
+    expect(sseRes.headers['cache-control']).toMatch(/no-cache/);
+    expect(sseRes.headers['x-accel-buffering']).toBe('no');
+    expect(sseRes.text).toContain('event: status');
+    expect(sseRes.text).toContain('event: start');
+    expect(sseRes.text).toContain('event: delta');
+    expect(sseRes.text).toContain('event: done');
+    expect(sseRes.text).toContain('Hello world! ref');
+    expect(sseRes.text).toContain('"queueWaitMs":12');
+    expect(sseRes.text).toContain('"ttftMs":45');
+
+    // Error after headers sent emits `event: error` and releases lock
+    ai.chatCompletion.mockImplementationOnce(async (opts) => {
+      opts.onDelta?.('Partial');
+      throw new AiProviderError('Upstream dropped', { status: 502, kind: 'provider' });
+    });
+    const errRes = await request(app)
+      .post('/api/assistant/chat')
+      .set('Cookie', `${COOKIE_NAME}=${issueSessionToken(users.ada.user)}`)
+      .send({ message: 'break mid-stream', stream: true });
+    expect(errRes.status).toBe(200);
+    expect(errRes.text).toContain('event: error');
+    expect(errRes.text).toContain('Upstream dropped');
+
+    // Lock released after streamed error
+    expect((await users.ada.chat({ message: 'after error' })).status).toBe(200);
   });
 });

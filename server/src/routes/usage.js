@@ -47,16 +47,21 @@ usageRouter.get('/usage/overview', async (req, res, next) => {
     const f = FilterSchema.parse(req.query);
     const where = whereSql(req.user.id, f);
     const [totals] = await prisma.$queryRaw`
-      SELECT count(*)::int                                        AS requests,
-             count(*) FILTER (WHERE "status" = 'success')::int     AS success,
-             count(*) FILTER (WHERE "status" = 'error')::int       AS errors,
-             sum("inputTokens")::int                               AS "inputTokens",
-             sum("outputTokens")::int                              AS "outputTokens",
-             sum("totalTokens")::int                               AS "totalTokens",
-             sum("cachedTokens")::int                              AS "cachedTokens",
-             sum("reasoningTokens")::int                           AS "reasoningTokens",
-             round(avg("latencyMs"))::int                          AS "avgLatencyMs",
-             sum("costUsd")                                        AS "costUsd"
+      SELECT count(*)::int                                                                      AS requests,
+             count(*) FILTER (WHERE "status" = 'success')::int                                  AS success,
+             count(*) FILTER (WHERE "status" = 'error')::int                                    AS errors,
+             count(*) FILTER (WHERE "errorKind" = 'cancelled')::int                             AS cancelled,
+             count(*) FILTER (WHERE "status" = 'error' AND COALESCE("errorKind", '') <> 'cancelled')::int AS "failedNonCancelled",
+             sum("inputTokens")::int                                                            AS "inputTokens",
+             sum("outputTokens")::int                                                           AS "outputTokens",
+             sum("totalTokens")::int                                                            AS "totalTokens",
+             sum("cachedTokens")::int                                                           AS "cachedTokens",
+             sum("reasoningTokens")::int                                                        AS "reasoningTokens",
+             round(avg("latencyMs"))::int                                                       AS "avgLatencyMs",
+             round(avg("ttftMs"))::int                                                          AS "avgTtftMs",
+             round(avg("queueWaitMs"))::int                                                     AS "avgQueueWaitMs",
+             count(*) FILTER (WHERE "costUsd" IS NULL)::int                                     AS "unpricedRequests",
+             sum("costUsd")                                                                     AS "costUsd"
         FROM "AiUsageLog"
        WHERE ${where}`;
     res.json({
@@ -64,12 +69,17 @@ usageRouter.get('/usage/overview', async (req, res, next) => {
         requests: totals?.requests ?? 0,
         success: totals?.success ?? 0,
         errors: totals?.errors ?? 0,
+        cancelled: totals?.cancelled ?? 0,
+        failedNonCancelled: totals?.failedNonCancelled ?? 0,
         inputTokens: totals?.inputTokens ?? null,
         outputTokens: totals?.outputTokens ?? null,
         totalTokens: totals?.totalTokens ?? null,
         cachedTokens: totals?.cachedTokens ?? null,
         reasoningTokens: totals?.reasoningTokens ?? null,
         avgLatencyMs: totals?.avgLatencyMs ?? null,
+        avgTtftMs: totals?.avgTtftMs ?? null,
+        avgQueueWaitMs: totals?.avgQueueWaitMs ?? null,
+        unpricedRequests: totals?.unpricedRequests ?? 0,
         // sum() of only-null cost columns is null → cost unavailable
         costUsd: totals?.costUsd != null ? Number(totals.costUsd) : null,
       },
@@ -115,9 +125,15 @@ usageRouter.get('/usage/breakdown', async (req, res, next) => {
       SELECT ${DIMENSIONS[dim]} AS key,
              count(*)::int                 AS requests,
              count(*) FILTER (WHERE "status" = 'error')::int AS errors,
+             count(*) FILTER (WHERE "errorKind" = 'cancelled')::int AS cancelled,
              sum("inputTokens")::int       AS "inputTokens",
              sum("outputTokens")::int      AS "outputTokens",
              sum("totalTokens")::int       AS "totalTokens",
+             sum("cachedTokens")::int      AS "cachedTokens",
+             sum("reasoningTokens")::int   AS "reasoningTokens",
+             round(avg("latencyMs"))::int  AS "avgLatencyMs",
+             round(avg("ttftMs"))::int     AS "avgTtftMs",
+             round(avg("queueWaitMs"))::int AS "avgQueueWaitMs",
              sum("costUsd")                AS "costUsd"
         FROM "AiUsageLog"
        WHERE ${where}
@@ -144,7 +160,8 @@ usageRouter.get('/usage/history', async (req, res, next) => {
     const [rows, [countRow]] = await Promise.all([
       prisma.$queryRaw`
         SELECT "id", "createdAt", "provider", "model", "feature", "status", "errorKind",
-               "inputTokens", "outputTokens", "totalTokens", "latencyMs", "costUsd", "operationId", "requestId"
+               "inputTokens", "outputTokens", "totalTokens", "cachedTokens", "reasoningTokens",
+               "latencyMs", "queueWaitMs", "ttftMs", "attemptNo", "costUsd", "operationId", "requestId"
           FROM "AiUsageLog"
          WHERE ${where}
          ORDER BY "createdAt" DESC
@@ -175,7 +192,7 @@ usageRouter.get('/usage/export.csv', async (req, res, next) => {
     const rows = await prisma.$queryRaw`
       SELECT "createdAt", "provider", "model", "feature", "status", "errorKind",
              "inputTokens", "outputTokens", "totalTokens", "cachedTokens", "reasoningTokens",
-             "latencyMs", "costUsd", "operationId", "requestId"
+             "latencyMs", "queueWaitMs", "ttftMs", "attemptNo", "costUsd", "operationId", "requestId"
         FROM "AiUsageLog"
        WHERE ${where}
        ORDER BY "createdAt" DESC
@@ -183,14 +200,14 @@ usageRouter.get('/usage/export.csv', async (req, res, next) => {
     const header = [
       'timestamp', 'provider', 'model', 'feature', 'status', 'error_kind',
       'input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens', 'reasoning_tokens',
-      'latency_ms', 'cost_usd_estimate', 'operation_id', 'request_id',
+      'latency_ms', 'queue_wait_ms', 'ttft_ms', 'attempt_no', 'cost_usd_estimate', 'operation_id', 'request_id',
     ];
     const lines = [header.join(',')];
     for (const r of rows) {
       lines.push([
         r.createdAt?.toISOString(), r.provider, r.model, r.feature, r.status, r.errorKind,
         r.inputTokens, r.outputTokens, r.totalTokens, r.cachedTokens, r.reasoningTokens,
-        r.latencyMs, r.costUsd, r.operationId, r.requestId,
+        r.latencyMs, r.queueWaitMs, r.ttftMs, r.attemptNo, r.costUsd, r.operationId, r.requestId,
       ].map(csvEscape).join(','));
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');

@@ -200,8 +200,10 @@ model AiUsageLog {
   // false = provider-reported usage metadata; we never estimate from length
   tokensEstimated Boolean @default(false)
 
-  latencyMs Int
-  costUsd   Float? // estimate from the local pricing table; null when unknown
+  latencyMs   Int
+  queueWaitMs Int? // time waiting in InferenceLimiter before dispatch (null if unrecorded)
+  ttftMs      Int? // time to first visible content token for streams (null for non-streaming / pre-token abort)
+  costUsd     Float? // estimate from the local pricing table; null when unknown
 
   attemptNo  Int   @default(1) // 1-based: 2+ marks a retried attempt
   batchChars Int?  // combined message payload size (no content stored)

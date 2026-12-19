@@ -8,63 +8,45 @@
 export const PAGES = [
   {
     key: 'DASHBOARD', label: 'Dashboard', path: '/', match: /^\/?$/,
-    about: 'Overview of the student’s studies: greeting and quick actions (Progress, Start review, Upload document), '
-      + 'stat cards (cards due for review, review streak, quiz average, documents), a Learning journey timeline of recent '
-      + 'activity with filters, a Review activity chart, a Study tasks panel to add and tick off tasks, and “Up next” suggestions.',
+    about: 'Overview: quick actions (Progress, Start review, Upload document), stats (cards due, review streak, quiz average, documents), Learning journey timeline (filtered), Review activity chart, Study tasks panel, “Up next”.',
   },
   {
     key: 'TREE', label: 'My Tree', path: '/tree', match: /^\/tree\/?$/,
-    about: 'Gamified study tree. It grows only from completed tasks; reviews, quizzes and focus sessions earn XP for the level. '
-      + 'Tabs: My tree (the tree, its stage and milestones, the companion), My tasks (add, edit and complete tasks), Quests '
-      + '(daily and weekly missions, boss challenges), Focus (focus timer sessions), Achievements, Statistics, Leaderboard '
-      + '(opt-in, nickname only) and Collection (tree species, backgrounds and accessories bought with coins, and the Companion '
-      + 'settings: name, “Show next to my tree”, “Keep in the corner of every page”).',
+    about: 'Gamified tree (grows only from completed tasks; reviews, quizzes & focus earn XP/coins). Tabs: My tree (stage, milestones, companion), My tasks (add/edit/complete), Quests (daily/weekly missions, boss), Focus (timer), Achievements, Statistics, Leaderboard (opt-in, nickname only), Collection (species/backgrounds/accessories with coins; Companion: Name, Save, “Show next to my tree”, “Keep … in the corner of every page”).',
     tabs: { tree: 'My tree', tasks: 'My tasks', quests: 'Quests', focus: 'Focus', achievements: 'Achievements', stats: 'Statistics', leaderboard: 'Leaderboard', collection: 'Collection' },
   },
   {
     key: 'LIBRARY', label: 'Library', path: '/library', match: /^\/library\/?$/,
-    about: 'All uploaded documents with their processing status, grouped by subject folders in the Subjects sidebar '
-      + '(add, rename or delete subjects). Upload new files with the Upload button: PDF, DOCX, PPTX, TXT, MD, PNG, JPG or WEBP. '
-      + 'Open a document to study it, or delete it.',
+    about: 'All uploads with status, grouped by Subjects sidebar (add/rename/delete). Upload button: PDF, DOCX, PPTX, TXT, MD, PNG, JPG, WEBP. Open or delete docs.',
   },
   {
     key: 'DOCUMENT', label: 'Document', path: '/documents/:id', match: /^\/(?:library|documents)\/[^/]+\/?$/,
-    about: 'One document. Tabs: Document (the file itself), Study Guide, Summaries, Flashcards, Quizzes, Model Papers and '
-      + 'AI Tutor (questions answered from this document). The study tabs open once processing is Ready. '
-      + 'Statuses: Queued, Processing, Ready, Needs OCR (scanned file without text), Failed (can be reprocessed).',
+    about: 'One doc. Tabs (unlock when Ready): Document, Study Guide, Summaries, Flashcards (Study deck; ratings Again/Hard/Known/Easy), Quizzes, Model Papers, AI Tutor (doc content Q&A). Statuses: Queued, Processing, Ready, Needs OCR, Failed (reprocess).',
     tabs: { content: 'Document', guide: 'Study Guide', summary: 'Summaries', flashcards: 'Flashcards', quiz: 'Quizzes', 'model-papers': 'Model Papers', tutor: 'AI Tutor' },
   },
   {
     key: 'PROGRESS', label: 'Progress', path: '/progress', match: /^\/progress\/?$/,
-    about: 'Learning statistics: documents, decks, cards and quizzes, cards due, review streak, a 14-day Review activity chart '
-      + 'and Recent quiz attempts with scores.',
+    about: 'Stats (documents, decks, cards, quizzes, cards due, review streak), 14-day Review activity chart, Recent quiz attempts.',
   },
   {
     key: 'USAGE', label: 'Usage', path: '/usage', match: /^\/usage\/?$/,
-    about: 'AI usage of the student’s own provider: requests, errors, tokens, latency and estimated cost, Daily usage chart, '
-      + 'breakdowns By provider, By model and By feature, and a filterable Request history with CSV export. '
-      + 'StudyFlow sets no quota of its own; limits come from the AI provider.',
+    about: 'AI usage: requests, errors, tokens, latency, estimated cost, Daily usage chart, By provider/model/feature, Request history (CSV export). No StudyFlow quota; limits come from provider.',
   },
   {
     key: 'SETTINGS', label: 'Settings', path: '/settings', match: /^\/settings\/?$/,
-    about: 'Active AI Model (provider, model and API key; keys are stored encrypted and only a hint is shown; Test connection), '
-      + 'Saved model profiles, Theme (6 dark and 4 light themes, saved in this browser), Account, and Security & Background Jobs.',
+    about: 'Active AI Model (provider, model, encrypted key hint, Test connection), Saved model profiles, Theme (6 dark, 4 light, saved in browser), Account, Security & Background Jobs.',
   },
 ];
 
 export const HOW_TO = [
-  'Upload a document: Library → Upload (or Dashboard → Upload document), choose the file; it is processed automatically.',
-  'Change the theme: Settings → Theme, pick one of the dark or light themes. It applies at once.',
-  'Rename the companion: My Tree → Collection → Companion → Name, then Save.',
-  'Hide or show the companion: My Tree → Collection → Companion → “Keep … in the corner of every page” / “Show … next to my tree”.',
-  'Add or complete a task: Dashboard → Study tasks, or My Tree → My tasks. Only completed tasks grow the tree.',
-  'Review flashcards: open a document → Flashcards → Study deck; due cards come first, rated Again, Hard, Known or Easy, and the next review date adapts. '
-    + 'Dashboard → Start review opens the deck with the most cards due. Make a deck first from a document’s Flashcards tab.',
-  'Take a quiz: open a document → Quizzes. Results show in Progress → Recent quiz attempts.',
-  'Ask questions about a document’s content: open the document → AI Tutor.',
-  'Set up AI: Settings → Active AI Model, choose a provider, model and API key, then Test connection.',
-  'Check AI usage and cost: Usage.',
-  'Earn XP and coins: complete tasks, review cards, finish quizzes and focus sessions; spend coins in My Tree → Collection.',
+  'Upload: Library → Upload (or Dashboard → Upload document); processes automatically.',
+  'Theme: Settings → Theme (applies immediately).',
+  'Companion: My Tree → Collection → Companion → Name → Save / visibility switches.',
+  'Tasks: Dashboard → Study tasks or My Tree → My tasks.',
+  'Flashcards: doc → Flashcards → Study deck (Dashboard → Start review opens most due).',
+  'Quizzes: doc → Quizzes; scores in Progress → Recent quiz attempts.',
+  'Doc content Q&A: doc → AI Tutor.',
+  'AI setup & spend: Settings → Active AI Model → Test connection; check Usage.',
 ];
 
 /** The page a path belongs to, with the open tab where the page has tabs. */

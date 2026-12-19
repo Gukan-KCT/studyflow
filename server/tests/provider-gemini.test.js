@@ -308,5 +308,19 @@ describe('chatCompletion — gemini provider', () => {
     expect(err.message).toMatch(/different model/);
     expect(slow).toHaveBeenCalledTimes(1);
   });
+
+  it('does not retry MAX_TOKENS empty responses', async () => {
+    const generateContent = vi.fn().mockResolvedValue({
+      text: '',
+      candidates: [{ finishReason: 'MAX_TOKENS' }],
+      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 0, thoughtsTokenCount: 2048, totalTokenCount: 2148 },
+    });
+    GoogleGenAI.mockImplementation(() => ({ models: { generateContent } }));
+    const err = await chatCompletion(CFG).catch((e) => e);
+    expect(err).toBeInstanceOf(AiProviderError);
+    expect(err.transient).toBe(false);
+    expect(err.message).toMatch(/output-token budget/);
+    expect(generateContent).toHaveBeenCalledTimes(1);
+  });
 });
 //

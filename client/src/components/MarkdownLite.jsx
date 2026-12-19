@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, memo, useMemo } from 'react';
 
 /**
  * Tiny safe Markdown renderer for AI output: supports ##/### headings, bullet
@@ -24,7 +24,7 @@ function renderInline(text, keyBase) {
   });
 }
 
-export default function MarkdownLite({ content, className = '' }) {
+function parseMarkdownBlocks(content) {
   const lines = String(content ?? '').split('\n');
   const blocks = [];
   let list = null; // { type: 'ul'|'ol', items: [] }
@@ -163,6 +163,13 @@ export default function MarkdownLite({ content, className = '' }) {
   flushTable();
   flushCode(); // an unclosed fence (e.g. while streaming) still renders as code
 
-  return <div className={className}>{blocks}</div>;
+  return blocks;
 }
+
+const MarkdownLite = memo(function MarkdownLite({ content, className = '' }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+  return <div className={className}>{blocks}</div>;
+});
+
+export default MarkdownLite;
 //

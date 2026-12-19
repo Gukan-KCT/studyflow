@@ -131,6 +131,59 @@ describe('Inference Limiter Suite', () => {
       await expect(limiter.acquire({ ...cfg, signal: ac.signal })).rejects.toThrow('Inference cancelled by user');
       expect(limiter.getStatus(getEndpointKey(cfg))).toEqual({ active: 0, queued: 0 });
     });
+
+    it('prioritizes high-priority requests over queued background jobs without preempting active work', async () => {
+      const cfg = { provider: 'openai-compatible', baseUrl: 'http://localhost:11434/v1' };
+      const order = [];
+      const active = await limiter.acquire({ ...cfg, priority: 'normal' });
+      const bg1 = limiter.acquire({ ...cfg, priority: 'normal' }).then((s) => { order.push('bg1'); return s; });
+      const chat1 = limiter.acquire({ ...cfg, priority: 'high' }).then((s) => { order.push('chat1'); return s; });
+      const chat2 = limiter.acquire({ ...cfg, priority: 'high' }).then((s) => { order.push('chat2'); return s; });
+
+      expect(limiter.getQueueBreakdown(getEndpointKey(cfg))).toMatchObject({ active: 1, queued: 3, highQueued: 2, normalQueued: 1 });
+      active.release();
+      const s1 = await chat1;
+      s1.release();
+      const s2 = await chat2;
+      s2.release();
+      const s3 = await bg1;
+      s3.release();
+
+      expect(order).toEqual(['chat1', 'chat2', 'bg1']);
+      expect(limiter.getQueueBreakdown(getEndpointKey(cfg))).toMatchObject({ active: 0, queued: 0, highQueued: 0, normalQueued: 0 });
+    });
+
+    it('prevents starvation of normal background jobs after consecutive high-priority dispatches', async () => {
+      process.env.AI_HIGH_PRIORITY_BURST = '2';
+      const cfg = { provider: 'openai-compatible', baseUrl: 'http://localhost:11434/v1' };
+      const order = [];
+      const active = await limiter.acquire({ ...cfg, priority: 'normal' });
+      const bg1 = limiter.acquire({ ...cfg, priority: 'normal' }).then((s) => { order.push('bg1'); return s; });
+      const h1 = limiter.acquire({ ...cfg, priority: 'high' }).then((s) => { order.push('h1'); return s; });
+      const h2 = limiter.acquire({ ...cfg, priority: 'high' }).then((s) => { order.push('h2'); return s; });
+      const h3 = limiter.acquire({ ...cfg, priority: 'high' }).then((s) => { order.push('h3'); return s; });
+
+      active.release();
+      (await h1).release();
+      (await h2).release();
+      (await bg1).release();
+      (await h3).release();
+
+      expect(order).toEqual(['h1', 'h2', 'bg1', 'h3']);
+      delete process.env.AI_HIGH_PRIORITY_BURST;
+    });
+
+    it('respects explicit isLocal=true for non-loopback endpoints', async () => {
+      const cfg = { provider: 'openai-compatible', baseUrl: 'https://custom-local.example.test/v1', isLocal: true };
+      expect(effectiveProviderConcurrency(cfg)).toBe(1);
+      const s1 = await limiter.acquire(cfg);
+      let s2Ready = false;
+      const s2Promise = limiter.acquire(cfg).then((s) => { s2Ready = true; return s; });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(s2Ready).toBe(false);
+      s1.release();
+      (await s2Promise).release();
+    });
   });
 });
 

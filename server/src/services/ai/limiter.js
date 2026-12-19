@@ -102,33 +102,59 @@ export function effectiveProviderConcurrency({ provider, baseUrl, isLocal, maxCo
   return Number.isFinite(cloudLimit) && cloudLimit > 0 ? Math.floor(cloudLimit) : 2;
 }
 
+const DEFAULT_HIGH_PRIORITY_BURST = 3;
+
+function maxHighPriorityBurst() {
+  const raw = Number(process.env.AI_HIGH_PRIORITY_BURST);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_HIGH_PRIORITY_BURST;
+}
+
 export class InferenceLimiter {
   constructor() {
-    /** @type {Map<string, { active: number, queue: Array<{ resolve: Function, reject: Function, signal?: AbortSignal, enqueuedAt: number }> }>} */
+    /**
+     * @type {Map<string, {
+     *   active: number,
+     *   highQueue: Array<{ resolve: Function, reject: Function, signal?: AbortSignal, enqueuedAt: number, onAbort?: Function }>,
+     *   normalQueue: Array<{ resolve: Function, reject: Function, signal?: AbortSignal, enqueuedAt: number, onAbort?: Function }>,
+     *   highStreak: number,
+     * }>}
+     */
     this.pools = new Map();
   }
 
   _getPool(key) {
     let pool = this.pools.get(key);
     if (!pool) {
-      pool = { active: 0, queue: [] };
+      pool = { active: 0, highQueue: [], normalQueue: [], highStreak: 0 };
       this.pools.set(key, pool);
     }
     return pool;
   }
 
+  _pruneAborted(queue) {
+    while (queue.length > 0 && queue[0].signal?.aborted) {
+      const stale = queue.shift();
+      if (stale.onAbort && stale.signal) stale.signal.removeEventListener('abort', stale.onAbort);
+    }
+  }
+
   /**
    * Acquire an inference slot for the specified endpoint.
-   * Returns { release: Function, queueWaitMs: number }.
-   * Throws immediately if signal is aborted.
+   * `priority: 'high'` (interactive assistant chat) is dispatched ahead of
+   * `priority: 'normal'` (background batch jobs) with anti-starvation fairness:
+   * after `AI_HIGH_PRIORITY_BURST` (default 3) consecutive high-priority
+   * dispatches while normal work is waiting, one normal entry runs next.
+   * Already-running inference operations are never preempted.
+   * Returns { release: Function, queueWaitMs: number, priority: 'high' | 'normal' }.
    */
-  async acquire({ provider, baseUrl, model, isLocal, maxConcurrency, signal } = {}) {
+  async acquire({ provider, baseUrl, model, isLocal, maxConcurrency, priority = 'normal', signal } = {}) {
     if (signal?.aborted) {
       const err = new Error('Inference cancelled by user');
       err.kind = 'cancelled';
       throw err;
     }
 
+    const lane = priority === 'high' ? 'high' : 'normal';
     const key = getEndpointKey({ provider, baseUrl, model });
     const pool = this._getPool(key);
     const limit = effectiveProviderConcurrency({ provider, baseUrl, isLocal, maxConcurrency });
@@ -141,43 +167,48 @@ export class InferenceLimiter {
         released = true;
         this._dispatchNext(key);
       };
-      return { release, queueWaitMs: 0 };
+      return { release, queueWaitMs: 0, priority: lane };
     }
 
-    // Wait in queue
+    // Wait in priority queue (FIFO within each lane)
+    const queue = lane === 'high' ? pool.highQueue : pool.normalQueue;
     const enqueuedAt = Date.now();
     return new Promise((resolve, reject) => {
       const entry = {
         resolve: (queueWaitMs) => {
+          if (entry.onAbort && signal) signal.removeEventListener('abort', entry.onAbort);
           let released = false;
           const release = () => {
             if (released) return;
             released = true;
             this._dispatchNext(key);
           };
-          resolve({ release, queueWaitMs });
+          resolve({ release, queueWaitMs, priority: lane });
         },
         reject,
         signal,
         enqueuedAt,
+        onAbort: null,
       };
 
       const onAbort = () => {
-        const idx = pool.queue.indexOf(entry);
-        if (idx !== -1) {
-          pool.queue.splice(idx, 1);
+        const idx = queue.indexOf(entry);
+        if (idx !== -1) queue.splice(idx, 1);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (pool.active === 0 && pool.highQueue.length === 0 && pool.normalQueue.length === 0) {
+          this.pools.delete(key);
         }
-        signal.removeEventListener('abort', onAbort);
         const err = new Error('Inference cancelled by user');
         err.kind = 'cancelled';
         reject(err);
       };
+      entry.onAbort = onAbort;
 
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      pool.queue.push(entry);
+      queue.push(entry);
     });
   }
 
@@ -185,20 +216,38 @@ export class InferenceLimiter {
     const pool = this.pools.get(key);
     if (!pool) return;
 
-    while (pool.queue.length > 0) {
-      const next = pool.queue.shift();
-      if (next.signal?.aborted) {
-        // Skip aborted entries in queue
-        continue;
+    this._pruneAborted(pool.highQueue);
+    this._pruneAborted(pool.normalQueue);
+
+    const hasHigh = pool.highQueue.length > 0;
+    const hasNormal = pool.normalQueue.length > 0;
+
+    if (hasHigh || hasNormal) {
+      let next;
+      if (hasHigh && hasNormal) {
+        if (pool.highStreak >= maxHighPriorityBurst()) {
+          next = pool.normalQueue.shift();
+          pool.highStreak = 0;
+        } else {
+          next = pool.highQueue.shift();
+          pool.highStreak += 1;
+        }
+      } else if (hasHigh) {
+        next = pool.highQueue.shift();
+      } else {
+        next = pool.normalQueue.shift();
+        pool.highStreak = 0;
       }
+
       const queueWaitMs = Date.now() - next.enqueuedAt;
       next.resolve(queueWaitMs);
-      return; // Slot successfully handed off to queued item; active count remains the same
+      return; // Slot handed off directly; active count stays the same
     }
 
     // No waiting entries; release active slot
     pool.active = Math.max(0, pool.active - 1);
-    if (pool.active === 0 && pool.queue.length === 0) {
+    pool.highStreak = 0;
+    if (pool.active === 0 && pool.highQueue.length === 0 && pool.normalQueue.length === 0) {
       this.pools.delete(key);
     }
   }
@@ -208,14 +257,28 @@ export class InferenceLimiter {
     const pool = this.pools.get(key);
     return {
       active: pool?.active ?? 0,
-      queued: pool?.queue.length ?? 0,
+      queued: (pool?.highQueue.length ?? 0) + (pool?.normalQueue.length ?? 0),
+    };
+  }
+
+  /** Extended inspection utility including per-priority queue depths. */
+  getQueueBreakdown(key) {
+    const pool = this.pools.get(key);
+    const highQueued = pool?.highQueue.length ?? 0;
+    const normalQueued = pool?.normalQueue.length ?? 0;
+    return {
+      active: pool?.active ?? 0,
+      queued: highQueued + normalQueued,
+      highQueued,
+      normalQueued,
     };
   }
 
   /** Reset all pools (useful for tests). */
   reset() {
     for (const pool of this.pools.values()) {
-      for (const entry of pool.queue) {
+      for (const entry of [...pool.highQueue, ...pool.normalQueue]) {
+        if (entry.onAbort && entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
         const err = new Error('Inference limiter reset');
         err.kind = 'cancelled';
         entry.reject(err);

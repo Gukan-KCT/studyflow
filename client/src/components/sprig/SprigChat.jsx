@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import clsx from 'clsx';
 import { ArrowUpRight, Loader2, Minus, RotateCcw, Send } from 'lucide-react';
@@ -7,74 +7,262 @@ import { useTheme } from '../../theme/ThemeContext.jsx';
 import MarkdownLite from '../MarkdownLite.jsx';
 import LiveCompanion from './LiveCompanion.jsx';
 import { suggestionsFor } from './behavior.js';
-import { addMessage, clearChat, getChat, removeMessage, setPending, tellSprig, useChat } from './store.js';
+import {
+  addMessage,
+  attachChatRequestDraft,
+  attachChatRequestMessage,
+  beginChatRequest,
+  cancelChatRequest,
+  clearChat,
+  getChat,
+  isCurrentChatRequest,
+  releaseChatRequest,
+  removeMessage,
+  setPending,
+  setStreamPhase,
+  tellSprig,
+  updateMessage,
+  useChat,
+} from './store.js';
 
 const HISTORY = 10;
-const AI_TIMEOUT = 180_000; // slow and reasoning models can take a while
+const HISTORY_MESSAGE_CHAR_LIMIT = 4000;
+const HISTORY_CHAR_BUDGET = 8000;
+const AI_TIMEOUT = 130_000; // slightly above the server's 125s hard deadline
+
+function clipHistoryContent(content, maxChars = HISTORY_MESSAGE_CHAR_LIMIT) {
+  const str = String(content ?? '');
+  if (str.length <= maxChars) return str;
+  return `${str.slice(0, maxChars - 1)}…`;
+}
+
+export function buildOutgoingHistory(messages = []) {
+  const tail = messages.slice(-HISTORY);
+  const kept = [];
+  let used = 0;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const m = tail[i];
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const content = clipHistoryContent(m.content, HISTORY_MESSAGE_CHAR_LIMIT);
+    if (used + content.length > HISTORY_CHAR_BUDGET) break;
+    kept.push({ role: m.role, content });
+    used += content.length;
+  }
+  kept.reverse();
+  while (kept.length > 0 && kept[0].role === 'assistant') kept.shift();
+  return kept;
+}
 
 /** Ask Sprig: send the message with the page on screen and the recent conversation. */
 export function useAsk() {
   const { pathname, search } = useLocation();
   const { theme } = useTheme() ?? {};
-  return async (text) => {
+  const ctxRef = useRef({ pathname, search, theme });
+  ctxRef.current = { pathname, search, theme };
+  return useCallback(async (text) => {
+    const { pathname: curPath, search: curSearch, theme: curTheme } = ctxRef.current;
     const message = text.trim();
     const chat = getChat();
     if (!message || chat.pending) return; // one at a time: no double sends
-    const history = chat.messages.slice(-HISTORY).map(({ role, content }) => ({ role, content }));
+    const token = beginChatRequest();
+    if (!token) return;
+    const history = buildOutgoingHistory(chat.messages);
     const sent = addMessage({ role: 'user', content: message });
-    setPending(true);
+    attachChatRequestMessage(token, sent);
+    setPending(true, null, 'waiting');
     tellSprig('sent'); // a small nod: it heard you
-    try {
-      const res = await api.post('/assistant/chat', {
-        message,
-        history,
-        page: { path: pathname, search },
-        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-        theme: theme ? { name: theme.name, mode: theme.mode } : null,
-      }, { timeoutMs: AI_TIMEOUT });
-      addMessage({ role: 'assistant', content: res.reply, links: res.links ?? [] });
+    let draftId = null;
+    let streamedText = '';
+    let finalized = false;
+    const body = {
+      message,
+      history,
+      page: { path: curPath, search: curSearch },
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      theme: curTheme ? { name: curTheme.name, mode: curTheme.mode } : null,
+    };
+    const applyFinalReply = (payload) => {
+      if (!payload || finalized || !isCurrentChatRequest(token)) return;
+      finalized = true;
+      if (draftId) {
+        updateMessage(draftId, { content: payload.reply, links: payload.links ?? [] }, { persist: true });
+      } else {
+        draftId = addMessage({ role: 'assistant', content: payload.reply, links: payload.links ?? [] });
+        attachChatRequestDraft(token, draftId, Boolean(payload.reply?.trim()));
+      }
       setPending(false);
       tellSprig('reply');
+    };
+    try {
+      if (typeof api.stream === 'function') {
+        const res = await api.stream(
+          '/assistant/chat',
+          { ...body, stream: true },
+          {
+            timeoutMs: AI_TIMEOUT,
+            signal: token.signal,
+            onEvent: ({ event, data }) => {
+              if (!isCurrentChatRequest(token)) return;
+              if (event === 'delta' && typeof data?.delta === 'string' && data.delta.length > 0) {
+                streamedText += data.delta;
+                if (!draftId) {
+                  draftId = addMessage({ role: 'assistant', content: streamedText, links: [] }, { persist: false });
+                  setStreamPhase('streaming');
+                } else {
+                  updateMessage(draftId, { content: streamedText }, { persist: false });
+                }
+                attachChatRequestDraft(token, draftId, Boolean(streamedText.trim()));
+              } else if (event === 'done') {
+                applyFinalReply(data);
+              }
+            },
+          }
+        );
+        if (!isCurrentChatRequest(token)) return;
+        applyFinalReply(res);
+        if (!finalized) {
+          if (draftId && streamedText.trim()) {
+            updateMessage(draftId, { content: streamedText }, { persist: true });
+            setPending(false);
+          } else {
+            if (draftId) removeMessage(draftId);
+            removeMessage(sent);
+            setPending(false, { message: 'Stream ended before a response finished.', retry: message });
+          }
+        }
+      } else {
+        const res = await api.post('/assistant/chat', body, { timeoutMs: AI_TIMEOUT, signal: token.signal });
+        if (!isCurrentChatRequest(token)) return;
+        applyFinalReply(res);
+      }
     } catch (err) {
+      if (!isCurrentChatRequest(token) || err?.name === 'AbortError') return;
+      if (draftId && streamedText.trim()) {
+        // Keep partial content already displayed, persist it, and surface the error
+        updateMessage(draftId, { content: streamedText }, { persist: true });
+        setPending(false, { message: err?.message || 'Connection interrupted', retry: null });
+        return;
+      }
+      if (draftId) removeMessage(draftId);
       removeMessage(sent); // shown again when it is retried, never twice
       setPending(false, { message: err?.message || 'Something went wrong', retry: message });
+    } finally {
+      releaseChatRequest(token);
     }
-  };
+  }, []);
 }
+
+const ChatHeader = memo(function ChatHeader({ name, level, formName, form, equipped, hasMessages, onClose, titleId }) {
+  return (
+    <header className="flex shrink-0 items-center gap-2.5 border-b border-slate-200 px-3 py-2.5">
+      <svg viewBox="-15 -46.5 30 30" className="size-10 shrink-0 rounded-xl bg-indigo-50" aria-hidden>
+        <LiveCompanion form={form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair} onActivate={() => tellSprig('poke')} />
+      </svg>
+      <div className="min-w-0 flex-1">
+        <h2 id={titleId} className="truncate text-sm font-bold text-slate-900">{name}</h2>
+        <p className="truncate text-[11px] text-slate-500">Level {level} · {formName} · your StudyFlow assistant</p>
+      </div>
+      {hasMessages && (
+        <button type="button" onClick={clearChat} title="Start a new conversation" aria-label="Start a new conversation" className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+          <RotateCcw aria-hidden className="size-4" />
+        </button>
+      )}
+      <button type="button" onClick={onClose} title="Minimise" aria-label={`Minimise chat with ${name}`} className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+        <Minus aria-hidden className="size-4" />
+      </button>
+    </header>
+  );
+});
+
+const ChatSuggestions = memo(function ChatSuggestions({ pathname, disabled, onSelect }) {
+  const items = useMemo(() => suggestionsFor(pathname), [pathname]);
+  return (
+    <div className="flex flex-wrap gap-1.5" aria-label="Suggestions">
+      {items.map((q) => (
+        <button key={q} type="button" onClick={() => onSelect(q)} disabled={disabled} className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 hover:border-indigo-300 hover:text-indigo-700">
+          {q}
+        </button>
+      ))}
+    </div>
+  );
+});
+
+const ChatMessage = memo(function ChatMessage({ message: m }) {
+  return (
+    <div className={clsx('flex', m.role === 'user' ? 'justify-end' : 'justify-start')}>
+      <div className={clsx('max-w-[88%] rounded-2xl px-3 py-2 text-sm', m.role === 'user' ? 'rounded-tr-sm bg-indigo-600 text-white' : 'rounded-tl-sm border border-slate-200 bg-white text-slate-800')}>
+        {m.role === 'user' ? <p className="whitespace-pre-wrap break-words">{m.content}</p> : <MarkdownLite content={m.content} className="sg-chat-md break-words" />}
+        {m.links?.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {m.links.map((l) => (
+              <Link key={l.to} to={l.to} className="inline-flex max-w-full items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100">
+                <span className="truncate">{l.label}</span><ArrowUpRight aria-hidden className="size-3 shrink-0" />
+              </Link>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const ChatComposer = memo(function ChatComposer({ name, pending, onSend }) {
+  const [text, setText] = useState('');
+  const input = useRef(null);
+  const inputId = useId();
+  useEffect(() => { input.current?.focus(); }, []);
+
+  const submit = () => {
+    if (getChat().pending || !text.trim()) return;
+    onSend(text);
+    setText('');
+  };
+
+  return (
+    <form className="flex shrink-0 items-end gap-2 border-t border-slate-200 p-2.5" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+      <label htmlFor={inputId} className="sr-only">Message {name}</label>
+      <textarea
+        id={inputId} ref={input} rows={1} value={text} maxLength={1000}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
+        placeholder={`Ask ${name}…`}
+        className="max-h-24 min-h-9 flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+      />
+      <button type="submit" disabled={pending || !text.trim()} aria-label="Send" className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50">
+        {pending ? <Loader2 aria-hidden className="size-4 animate-spin" /> : <Send aria-hidden className="size-4" />}
+      </button>
+    </form>
+  );
+});
 
 /**
  * The chat with Sprig: a small window above it. The page behind stays open,
  * interactive and scrollable; only the message list scrolls inside the window.
  */
-export default function SprigChat({ name, level, formName, form, equipped = {}, right, bottom, onClose }) {
+const SprigChat = memo(function SprigChat({ name, level, formName, form, equipped = {}, right, bottom, onClose }) {
   const chat = useChat();
   const ask = useAsk();
   const { pathname } = useLocation();
-  const [text, setText] = useState('');
   const list = useRef(null);
-  const input = useRef(null);
   const stick = useRef(true);
-  const inputId = useId();
   const titleId = useId();
-
-  useEffect(() => { input.current?.focus(); }, []);
 
   // Follow new messages, unless the student scrolled up to read older ones
   const onScroll = () => {
     const el = list.current;
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
   };
+  const lastContentLength = chat.messages.at(-1)?.content?.length ?? 0;
   useEffect(() => {
     const el = list.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [chat.messages.length, chat.pending, chat.error]);
+  }, [chat.messages.length, lastContentLength, chat.pending, chat.streamPhase, chat.error]);
 
-  const send = (value) => {
+  const send = useCallback((value) => {
     if (getChat().pending) return;
     stick.current = true;
-    ask(value ?? text);
-    if (value == null) setText('');
-  };
+    ask(value);
+  }, [ask]);
   const retry = () => {
     const last = chat.error?.retry;
     setPending(false);
@@ -91,55 +279,42 @@ export default function SprigChat({ name, level, formName, form, equipped = {}, 
       onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}
       data-testid="sprig-chat"
     >
-      <header className="flex shrink-0 items-center gap-2.5 border-b border-slate-200 px-3 py-2.5">
-        <svg viewBox="-15 -46.5 30 30" className="size-10 shrink-0 rounded-xl bg-indigo-50" aria-hidden>
-          <LiveCompanion form={form} accessory={equipped.accessory} outfit={equipped.outfit} hair={equipped.hair} onActivate={() => tellSprig('poke')} />
-        </svg>
-        <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="truncate text-sm font-bold text-slate-900">{name}</h2>
-          <p className="truncate text-[11px] text-slate-500">Level {level} · {formName} · your StudyFlow assistant</p>
-        </div>
-        {chat.messages.length > 0 && (
-          <button type="button" onClick={clearChat} disabled={chat.pending} title="Start a new conversation" aria-label="Start a new conversation" className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40">
-            <RotateCcw aria-hidden className="size-4" />
-          </button>
-        )}
-        <button type="button" onClick={onClose} title="Minimise" aria-label={`Minimise chat with ${name}`} className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
-          <Minus aria-hidden className="size-4" />
-        </button>
-      </header>
+      <ChatHeader
+        name={name}
+        level={level}
+        formName={formName}
+        form={form}
+        equipped={equipped}
+        hasMessages={chat.messages.length > 0}
+        onClose={onClose}
+        titleId={titleId}
+      />
 
       <div ref={list} onScroll={onScroll} className="sg-chat-list" aria-live="polite" data-testid="sprig-chat-messages">
         <div className="max-w-[88%] rounded-2xl rounded-tl-sm border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800">
           Hi! I’m {name}, your StudyFlow assistant. Ask me about your tasks, documents, progress or where to find anything.
         </div>
         {chat.messages.length === 0 && (
-          <div className="flex flex-wrap gap-1.5" aria-label="Suggestions">
-            {suggestionsFor(pathname).map((q) => (
-              <button key={q} type="button" onClick={() => send(q)} disabled={chat.pending} className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 hover:border-indigo-300 hover:text-indigo-700">
-                {q}
-              </button>
-            ))}
-          </div>
+          <ChatSuggestions pathname={pathname} disabled={chat.pending} onSelect={send} />
         )}
         {chat.messages.map((m) => (
-          <div key={m.id} className={clsx('flex', m.role === 'user' ? 'justify-end' : 'justify-start')}>
-            <div className={clsx('max-w-[88%] rounded-2xl px-3 py-2 text-sm', m.role === 'user' ? 'rounded-tr-sm bg-indigo-600 text-white' : 'rounded-tl-sm border border-slate-200 bg-white text-slate-800')}>
-              {m.role === 'user' ? <p className="whitespace-pre-wrap break-words">{m.content}</p> : <MarkdownLite content={m.content} className="sg-chat-md break-words" />}
-              {m.links?.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {m.links.map((l) => (
-                    <Link key={l.to} to={l.to} className="inline-flex max-w-full items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100">
-                      <span className="truncate">{l.label}</span><ArrowUpRight aria-hidden className="size-3 shrink-0" />
-                    </Link>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+          <ChatMessage key={m.id} message={m} />
         ))}
-        {chat.pending && (
-          <p className="flex items-center gap-2 text-xs text-slate-500" role="status"><Loader2 aria-hidden className="size-3.5 animate-spin" />{name} is looking that up…</p>
+        {chat.pending && chat.streamPhase !== 'streaming' && (
+          <div className="flex items-center justify-between gap-2">
+            <p className="flex items-center gap-2 text-xs text-slate-500" role="status"><Loader2 aria-hidden className="size-3.5 animate-spin" />{name} is looking that up…</p>
+            <button type="button" onClick={cancelChatRequest} aria-label="Cancel request" className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800">
+              Stop
+            </button>
+          </div>
+        )}
+        {chat.pending && chat.streamPhase === 'streaming' && (
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] text-slate-400" role="status">Streaming response…</p>
+            <button type="button" onClick={cancelChatRequest} aria-label="Cancel request" className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800">
+              Stop
+            </button>
+          </div>
         )}
         {chat.error && (
           <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
@@ -149,19 +324,9 @@ export default function SprigChat({ name, level, formName, form, equipped = {}, 
         )}
       </div>
 
-      <form className="flex shrink-0 items-end gap-2 border-t border-slate-200 p-2.5" onSubmit={(e) => { e.preventDefault(); send(); }}>
-        <label htmlFor={inputId} className="sr-only">Message {name}</label>
-        <textarea
-          id={inputId} ref={input} rows={1} value={text} maxLength={1000}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
-          placeholder={`Ask ${name}…`}
-          className="max-h-24 min-h-9 flex-1 resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-        />
-        <button type="submit" disabled={chat.pending || !text.trim()} aria-label="Send" className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50">
-          {chat.pending ? <Loader2 aria-hidden className="size-4 animate-spin" /> : <Send aria-hidden className="size-4" />}
-        </button>
-      </form>
+      <ChatComposer name={name} pending={chat.pending} onSend={send} />
     </section>
   );
-}
+});
+
+export default SprigChat;

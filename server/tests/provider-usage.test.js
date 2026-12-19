@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 process.env.NODE_ENV = 'test';
@@ -11,7 +12,7 @@ vi.mock('../src/lib/prisma.js', () => ({
   waitForDatabase: vi.fn(),
 }));
 
-const { chatCompletion } = await import('../src/services/ai/provider.js');
+const { chatCompletion, normalizeBaseUrl } = await import('../src/services/ai/provider.js');
 const { prisma } = await import('../src/lib/prisma.js');
 
 const META = { userId: 'u1', feature: 'summaries', operationId: 'op-fixed' };
@@ -124,6 +125,193 @@ describe('provider adapter telemetry (per-attempt, exactly once)', () => {
     fetchMock.mockResolvedValue(okWithUsage({ prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }));
     await chatCompletion(CFG);
     expect(prisma.aiUsageLog.create).not.toHaveBeenCalled();
+  });
+
+  it('does not retry reasoning exhaustion or length-cut empty output and records consumed tokens including reasoningTokens', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          model: 'ternary-bonsai-2-27b',
+          choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
+          usage: {
+            prompt_tokens: 900,
+            completion_tokens: 2048,
+            total_tokens: 2948,
+            completion_tokens_details: { reasoning_tokens: 2048 },
+          },
+        }),
+    });
+    const err = await chatCompletion({
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.darkbloom.dev/v1',
+      apiKey: 'sk-test-secret-123456',
+      model: 'ternary-bonsai-2-27b',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: { userId: 'u1', feature: 'assistant', operationId: 'op-exhaust' },
+    }).catch((e) => e);
+
+    expect(err.transient).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(prisma.aiUsageLog.create).toHaveBeenCalledTimes(1);
+    const arg = prisma.aiUsageLog.create.mock.calls[0][0].data;
+    expect(arg.status).toBe('error');
+    expect(arg.inputTokens).toBe(900);
+    expect(arg.outputTokens).toBe(2048);
+    expect(arg.totalTokens).toBe(2948);
+    expect(arg.reasoningTokens).toBe(2048);
+  });
+
+  it('does not retry reasoning exhaustion even without finish_reason=length when all output tokens were reasoning', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          model: 'ternary-bonsai-2-27b',
+          choices: [{ index: 0, message: { role: 'assistant', content: '   ' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 300,
+            completion_tokens: 512,
+            total_tokens: 812,
+            completion_tokens_details: { reasoning_tokens: 512 },
+          },
+        }),
+    });
+    const err = await chatCompletion({
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.darkbloom.dev/v1',
+      apiKey: 'sk-test-secret-123456',
+      model: 'ternary-bonsai-2-27b',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: { userId: 'u1', feature: 'assistant', operationId: 'op-exhaust-2' },
+    }).catch((e) => e);
+
+    expect(err.transient).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(prisma.aiUsageLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.aiUsageLog.create.mock.calls[0][0].data.reasoningTokens).toBe(512);
+  });
+
+  it('scrubs echoed API keys and bearer tokens from provider error messages', async () => {
+    const secret = 'custom-secret-key-987654';
+    fetchMock.mockResolvedValue(
+      httpError(429, `Rate limit for ${secret}, Authorization: Bearer sk-proj-abcdef12345678, key=AIzaSyDummyKey123456789`)
+    );
+    const err = await chatCompletion({ ...CFG, apiKey: secret, meta: META }).catch((e) => e);
+    expect(err.message).not.toContain(secret);
+    expect(err.message).not.toContain('sk-proj-abcdef12345678');
+    expect(err.message).not.toContain('AIzaSyDummyKey123456789');
+    expect(err.message).toContain('***REDACTED***');
+  });
+
+  it('normalizes trailing slashes in base URLs without corrupting paths or query params', async () => {
+    expect(normalizeBaseUrl('https://api.darkbloom.dev/v1/')).toBe('https://api.darkbloom.dev/v1');
+    expect(normalizeBaseUrl('https://api.darkbloom.dev/v1///')).toBe('https://api.darkbloom.dev/v1');
+    expect(normalizeBaseUrl('https://api.darkbloom.dev/v1')).toBe('https://api.darkbloom.dev/v1');
+    expect(normalizeBaseUrl('http://localhost:11434/')).toBe('http://localhost:11434');
+    expect(normalizeBaseUrl('https://proxy.example.com/v1/?api-version=2025-01')).toBe(
+      'https://proxy.example.com/v1?api-version=2025-01'
+    );
+
+    fetchMock.mockResolvedValue(okWithUsage({ prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }));
+    await chatCompletion({ ...CFG, baseUrl: 'https://api.darkbloom.dev/v1///' });
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.darkbloom.dev/v1/chat/completions');
+
+    fetchMock.mockResolvedValue(okWithUsage({ prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }));
+    await chatCompletion({ ...CFG, baseUrl: 'https://proxy.example.com/v1/?api-version=2025-01' });
+    expect(fetchMock.mock.calls[1][0]).toBe('https://proxy.example.com/v1/chat/completions?api-version=2025-01');
+  });
+
+  it('clears the outer deadline timer after success, failure, and cancellation', async () => {
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+
+    // Success
+    fetchMock.mockResolvedValueOnce(okWithUsage({ prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 }));
+    await chatCompletion({ ...CFG, timeoutMs: 30_000 });
+    expect(clearSpy.mock.calls.length).toBeGreaterThanOrEqual(2); // inner + outer
+
+    // Failure (non-retryable 401)
+    clearSpy.mockClear();
+    fetchMock.mockResolvedValueOnce(httpError(401, 'Invalid API key'));
+    await chatCompletion({ ...CFG, timeoutMs: 30_000 }).catch(() => {});
+    expect(clearSpy.mock.calls.length).toBeGreaterThanOrEqual(2); // inner + outer
+
+    // Cancellation
+    clearSpy.mockClear();
+    const ac = new AbortController();
+    fetchMock.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+      setTimeout(() => ac.abort(), 5);
+    }));
+    await chatCompletion({ ...CFG, timeoutMs: 30_000, signal: ac.signal }).catch(() => {});
+    expect(clearSpy.mock.calls.length).toBeGreaterThanOrEqual(2); // inner + outer
+
+    clearSpy.mockRestore();
+  });
+
+  it('calls onBeforeFinalize before awaiting usage write on streams and logs cancelled streams with queue/ttft telemetry', async () => {
+    const order = [];
+    prisma.aiUsageLog.create.mockImplementationOnce(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      order.push('usage-persisted');
+      return {};
+    });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: Readable.from([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    });
+
+    const result = await chatCompletion({
+      ...CFG,
+      stream: true,
+      priority: 'high',
+      meta: { userId: 'u1', feature: 'assistant', operationId: 'op-stream-1' },
+      onDelta: () => {},
+      onBeforeFinalize: () => order.push('done-emitted'),
+    });
+    expect(result.text).toBe('Hi!');
+    expect(order).toEqual(['done-emitted', 'usage-persisted']);
+    expect(prisma.aiUsageLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.aiUsageLog.create.mock.calls[0][0].data.totalTokens).toBe(12);
+
+    // Aborted stream records errorKind: 'cancelled'
+    prisma.aiUsageLog.create.mockClear();
+    const ac = new AbortController();
+    async function* slowStream() {
+      yield 'data: {"choices":[{"delta":{"content":"First"}}]}\n\n';
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: Readable.from(slowStream()),
+    });
+    await chatCompletion({
+      ...CFG,
+      stream: true,
+      priority: 'high',
+      signal: ac.signal,
+      meta: { userId: 'u1', feature: 'assistant', operationId: 'op-stream-cancel' },
+    }).catch(() => {});
+    expect(prisma.aiUsageLog.create).toHaveBeenCalledTimes(1);
+    const cancelRow = prisma.aiUsageLog.create.mock.calls[0][0].data;
+    expect(cancelRow.status).toBe('error');
+    expect(cancelRow.errorKind).toBe('cancelled');
   });
 });
 //

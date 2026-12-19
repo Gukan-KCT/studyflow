@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import Companion from '../tree/Companion.jsx';
 import { useLive } from './store.js';
 
@@ -7,7 +8,7 @@ import { useLive } from './store.js';
  * floating companion in the bottom-right corner and nowhere else. A caller
  * may pass `onActivate` for a small reaction (never the chat).
  */
-export default function LiveCompanion({ form, celebrating, onActivate, ...props }) {
+const LiveCompanion = memo(function LiveCompanion({ form, celebrating, onActivate, ...props }) {
   const live = useLive();
   const companion = (
     <Companion
@@ -21,4 +22,6 @@ export default function LiveCompanion({ form, celebrating, onActivate, ...props 
       {companion}
     </g>
   );
-}
+});
+
+export default LiveCompanion;

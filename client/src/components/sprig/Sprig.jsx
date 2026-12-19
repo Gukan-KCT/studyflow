@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'react-router-dom';
 import clsx from 'clsx';
@@ -16,7 +16,7 @@ import Parachute, { chuteFrame } from './Parachute.jsx';
 import Jetpack, { jetFrame } from './Jetpack.jsx';
 import { MODE, PHASE, dragDirection } from './flights.js';
 import SprigChat from './SprigChat.jsx';
-import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, tellSprig, toggleChat, useChat, useFloating } from './store.js';
+import { adoptChatOwner, closeChat, onSprig, publishLive, resetLive, tellSprig, toggleChat, useChatOpen, useFloating } from './store.js';
 import './sprig.css';
 
 function useMedia(query) {
@@ -30,9 +30,20 @@ function useViewport() {
   const read = () => ({ w: window.innerWidth, h: window.innerHeight });
   const [view, setView] = useState(read);
   useEffect(() => {
-    const on = () => setView(read());
-    window.addEventListener('resize', on);
-    return () => window.removeEventListener('resize', on);
+    let rafId = 0;
+    const onResize = () => {
+      if (rafId) return;
+      rafId = frame(() => {
+        rafId = 0;
+        const next = read();
+        setView((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
+      });
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (rafId) cancelFrame(rafId);
+    };
   }, []);
   return view;
 }
@@ -74,12 +85,11 @@ const BUBBLE_MS = 4200;
  * It is also the first-run guide (components/guide): on a page the student has not
  * toured yet it walks to each section in turn and explains it, then comes home.
  */
-function Stage({ overview, tasks, user }) {
+const Stage = memo(function Stage({ overview, tasks, user, view }) {
   const qc = useQueryClient();
   const { pathname } = useLocation();
   const reduced = useMedia('(prefers-reduced-motion: reduce)');
-  const view = useViewport();
-  const chat = useChat();
+  const chatOpen = useChatOpen();
   const { size, gap } = dockSize(view.w);
   const form = overview.companion.form;
   const name = overview.profile.companionName;
@@ -211,8 +221,17 @@ function Stage({ overview, tasks, user }) {
 
   useEffect(() => {
     let id = 0;
+    let disposed = false;
+    let lastMoverTransform = '';
+    const blinkTimers = new Set();
+    const scheduleBlink = (fn, ms) => {
+      const t = setTimeout(() => { blinkTimers.delete(t); fn(); }, ms);
+      blinkTimers.add(t);
+    };
     let blinkAt = performance.now() + 2500;
     const tick = () => {
+      id = 0;
+      if (disposed || document.hidden) return;
       const now = performance.now(); // the same clock as every pointer event
       const m = motion.current;
       // Compared with what was last shown, so changes made outside the loop (a drag let go into a flight, a flight cut short) count too
@@ -248,7 +267,13 @@ function Stage({ overview, tasks, user }) {
         done?.done.forEach((fn) => fn());
       }
       const el = mover.current;
-      if (el) el.style.transform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
+      if (el) {
+        const nextTransform = `translate3d(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px, 0) rotate(${at.r.toFixed(2)}deg)`;
+        if (nextTransform !== lastMoverTransform) {
+          lastMoverTransform = nextTransform;
+          el.style.transform = nextTransform;
+        }
+      }
       // The parachute, the jetpack's flames and the squash of a flight: only this corner companion's own drawing
       const c = chute.current;
       if (c && open) {
@@ -283,19 +308,41 @@ function Stage({ overview, tasks, user }) {
       if (sp && !reduced && now >= blinkAt) {
         const twice = Math.random() < 0.18;
         sp.setAttribute('data-blink', '');
-        setTimeout(() => sp.removeAttribute('data-blink'), 130);
+        scheduleBlink(() => { if (sp.isConnected) sp.removeAttribute('data-blink'); }, 130);
         if (twice) {
-          setTimeout(() => sp.setAttribute('data-blink', ''), 260);
-          setTimeout(() => sp.removeAttribute('data-blink'), 390);
+          scheduleBlink(() => { if (sp.isConnected) sp.setAttribute('data-blink', ''); }, 260);
+          scheduleBlink(() => { if (sp.isConnected) sp.removeAttribute('data-blink'); }, 390);
         }
         blinkAt = now + 2600 + Math.random() * 4200;
       }
       id = frame(tick);
     };
-    id = frame(tick);
+    const startLoop = () => {
+      if (disposed || document.hidden || id) return;
+      const now = performance.now();
+      if (motion.current) motion.current.now = now;
+      if (blinkAt < now) blinkAt = now + 1200 + Math.random() * 2000;
+      id = frame(tick);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (id) { cancelFrame(id); id = 0; }
+      } else {
+        startLoop();
+      }
+    };
+    startLoop();
     const onMove = (e) => { pointer.current = { x: e.clientX, y: e.clientY }; };
     window.addEventListener('pointermove', onMove, { passive: true });
-    return () => { cancelFrame(id); window.removeEventListener('pointermove', onMove); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      disposed = true;
+      if (id) cancelFrame(id);
+      blinkTimers.forEach(clearTimeout);
+      blinkTimers.clear();
+      window.removeEventListener('pointermove', onMove);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [reduced]);
 
   /* ── The guide's hold on Sprig: walk somewhere, stay there, come home, act ── */
@@ -334,7 +381,7 @@ function Stage({ overview, tasks, user }) {
     // `set` is stable and `after` only uses refs, so the body is made once
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [set, showPhase]);
-  const tour = useTour({ user, view, size, gap, reduced, chatOpen: chat.open, avatar });
+  const tour = useTour({ user, view, size, gap, reduced, chatOpen, avatar });
 
   /* ── Click or drag ── */
   const press = useRef(null);
@@ -388,7 +435,7 @@ function Stage({ overview, tasks, user }) {
       letGo(dragDirection(e.clientX - p.x, e.clientY - p.y)); // from the pointer's own travel
       return;
     }
-    if (!chat.open) react({ kind: 'open' });
+    if (!chatOpen) react({ kind: 'open' });
     toggleChat();
   };
   const onPointerCancel = () => {
@@ -400,15 +447,15 @@ function Stage({ overview, tasks, user }) {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       if (tour.running) { tour.focusBubble(); return; }
-      if (!chat.open) react({ kind: 'open' });
+      if (!chatOpen) react({ kind: 'open' });
       toggleChat();
     }
   };
 
   // The chat opening (from anywhere) brings a flying Sprig straight home
   useEffect(() => {
-    if (chat.open) land(motion.current);
-  }, [chat.open]);
+    if (chatOpen) land(motion.current);
+  }, [chatOpen]);
 
   // Leave room under the page content, so the last buttons can scroll clear of Sprig
   useEffect(() => {
@@ -436,10 +483,10 @@ function Stage({ overview, tasks, user }) {
             ref={sprite}
             role="button"
             tabIndex={0}
-            aria-expanded={chat.open}
+            aria-expanded={chatOpen}
             aria-label={tour.running
               ? `${name}, your StudyFlow guide. Press Enter to go to the tour.`
-              : `${name}, your StudyFlow assistant. Press Enter to ${chat.open ? 'close' : 'open'} the chat.`}
+              : `${name}, your StudyFlow assistant. Press Enter to ${chatOpen ? 'close' : 'open'} the chat.`}
             title={tour.running ? `${name} · showing you around` : `${name} · click to chat, drag to play`}
             className="sg-sprite"
             onPointerDown={onPointerDown}
@@ -465,7 +512,7 @@ function Stage({ overview, tasks, user }) {
           </div>
           {/* Speed lines on the trailing side while it glides sideways */}
           <div className="sg-streaks" aria-hidden><i /><i /><i /></div>
-          {look.bubble && !chat.open && !moving && !tour.running && (
+          {look.bubble && !chatOpen && !moving && !tour.running && (
             <div className="sg-bubble" role="status">{look.bubble}</div>
           )}
         </div>
@@ -473,19 +520,19 @@ function Stage({ overview, tasks, user }) {
     <TourOverlay tour={tour} view={view} name={name} reduced={reduced} />
     </>
   );
-}
+});
 
 /**
  * When the floating companion is switched off, a small still button keeps its
  * place in the corner, so the chat is always one click away.
  */
-function CornerButton({ name, form, equipped, gap }) {
-  const chat = useChat();
+const CornerButton = memo(function CornerButton({ name, form, equipped, gap }) {
+  const chatOpen = useChatOpen();
   return (
     <button
       type="button" className="sg-mini no-print" data-testid="sprig-mini" style={{ right: gap, bottom: gap }}
-      aria-expanded={chat.open} aria-label={`${name}, your StudyFlow assistant. ${chat.open ? 'Close' : 'Open'} the chat.`} title={`Chat with ${name}`}
-      onClick={() => { if (!chat.open) tellSprig('open'); toggleChat(); }}
+      aria-expanded={chatOpen} aria-label={`${name}, your StudyFlow assistant. ${chatOpen ? 'Close' : 'Open'} the chat.`} title={`Chat with ${name}`}
+      onClick={() => { if (!chatOpen) tellSprig('open'); toggleChat(); }}
     >
       {/* Head and shoulders: 20 art pixels on 40 screen pixels */}
       <svg viewBox="-15 -46.5 30 30" width="40" height="40" aria-hidden>
@@ -493,7 +540,7 @@ function CornerButton({ name, form, equipped, gap }) {
       </svg>
     </button>
   );
-}
+});
 
 const MINI = 48;
 
@@ -507,25 +554,25 @@ export default function Sprig() {
   const overview = useOverview();
   const tasks = useTasks();
   const floating = useFloating();
-  const chat = useChat();
+  const chatOpen = useChatOpen();
   const view = useViewport();
+  const close = useCallback(() => {
+    closeChat();
+    document.querySelector('[data-testid="sprig"] .sg-sprite, [data-testid="sprig-mini"]')?.focus();
+  }, []);
   const data = overview.data;
   if (!data) return null;
   const { size, gap } = dockSize(view.w);
-  const close = () => {
-    closeChat();
-    document.querySelector('[data-testid="sprig"] .sg-sprite, [data-testid="sprig-mini"]')?.focus();
-  };
   return (
     <>
-      {chat.open && (
+      {chatOpen && (
         <SprigChat
           name={data.profile.companionName} level={data.level.level} formName={data.companion.formName} form={data.companion.form} equipped={data.equipped}
           right={gap} bottom={gap + (floating ? size : MINI) + 12} onClose={close}
         />
       )}
       {floating
-        ? <Stage key={user?.id ?? 'guest'} overview={data} tasks={tasks.data?.tasks} user={user} />
+        ? <Stage key={user?.id ?? 'guest'} overview={data} tasks={tasks.data?.tasks} user={user} view={view} />
         : <CornerButton name={data.profile.companionName} form={data.companion.form} equipped={data.equipped} gap={gap} />}
     </>
   );
